@@ -297,10 +297,35 @@ describe("DictationRows", () => {
     h.setEndpoint(endpoint({ host: "api.groq.com", is_consented: false }));
     const { container } = renderRows();
     const consent = container.querySelector("[data-consent='dictation']")!;
-    expect(consent.textContent).toContain("What you dictate is sent to api.groq.com.");
+    expect(consent.textContent).toContain(
+      "The audio you dictate and the end of the text heard so far are sent to api.groq.com with your API key.",
+    );
     fireEvent.click(container.querySelector("[data-action='dictation-consent']")!);
     await waitFor(() => expect(h.store.consentHost).toHaveBeenCalledTimes(1));
     await waitFor(() => expect(h.getConfig).toHaveBeenCalledTimes(1));
+  });
+
+  it("names no key in the consent where the service takes none and none is stored", () => {
+    h.setEndpoint(endpoint({ host: "192.168.1.20", is_consented: false, needs_key: false }));
+    const { container } = renderRows();
+    expect(container.querySelector("[data-consent='dictation']")!.textContent).toContain(
+      "The audio you dictate and the end of the text heard so far are sent to 192.168.1.20.",
+    );
+  });
+
+  it("names the key in the consent where a stored key goes with the audio", () => {
+    h.setEndpoint(
+      endpoint({
+        host: "192.168.1.20",
+        is_consented: false,
+        needs_key: false,
+        key: { is_set: true, memory_only: false },
+      }),
+    );
+    const { container } = renderRows();
+    expect(container.querySelector("[data-consent='dictation']")!.textContent).toContain(
+      "The audio you dictate and the end of the text heard so far are sent to 192.168.1.20 with your API key.",
+    );
   });
 
   it("says when the consent could not be recorded", async () => {
@@ -389,12 +414,59 @@ describe("DictationRows", () => {
     const toggle = container.querySelector<HTMLButtonElement>("[data-setting='dictation_clean_up']")!;
     await waitFor(() =>
       expect(row(container, "dictation.clean_up")?.textContent).toContain(
-        "Sends the text to api.deepseek.com.",
+        "Sends the text you dictate to api.deepseek.com with your API key.",
       ),
     );
     expect(toggle.disabled).toBe(false);
     fireEvent.click(toggle);
     await waitFor(() => expect(savedDictation().clean_up).toBe(true));
+  });
+
+  it("names a local network connection on the clean-up row, and the key only when one goes", async () => {
+    h.aiEndpointState.mockResolvedValue(
+      aiReady({
+        host: "192.168.1.20",
+        host_port: "192.168.1.20:11434",
+        is_private_network: true,
+        key_state: { is_set: false, memory_only: false },
+        sends_key: false,
+      }),
+    );
+    const first = renderRows();
+    await waitFor(() =>
+      expect(row(first.container, "dictation.clean_up")?.textContent).toContain(
+        "Sends the text you dictate to 192.168.1.20:11434 on your local network.",
+      ),
+    );
+    cleanup();
+    h.aiEndpointState.mockResolvedValue(
+      aiReady({ host: "192.168.1.20", host_port: "192.168.1.20:11434", is_private_network: true }),
+    );
+    const second = renderRows();
+    await waitFor(() =>
+      expect(row(second.container, "dictation.clean_up")?.textContent).toContain(
+        "Sends the text you dictate to 192.168.1.20:11434 on your local network with your API key.",
+      ),
+    );
+  });
+
+  it("names a server on this computer on the clean-up row without a key", async () => {
+    h.aiEndpointState.mockResolvedValue(
+      aiReady({
+        host: "localhost",
+        host_port: "localhost:11434",
+        is_hosted: false,
+        is_consented: false,
+        key_state: { is_set: false, memory_only: false },
+        sends_key: false,
+      }),
+    );
+    const { container } = renderRows();
+    await waitFor(() =>
+      expect(row(container, "dictation.clean_up")?.textContent).toContain(
+        "Sends the text you dictate to localhost:11434.",
+      ),
+    );
   });
 
   it("says clean-up runs here for Apple's model", async () => {

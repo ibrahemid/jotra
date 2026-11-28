@@ -35,11 +35,12 @@ use rmcp::{ErrorData, Peer, RoleServer, ServerHandler, ServiceExt};
 use serde::Deserialize;
 
 use jotra_core::mcp_dialect::{Dialect, OPEN_IN_APP_TOOL};
+use jotra_core::note_history::MAX_NOTE_BYTES as VERSIONED_BYTES;
 
 use crate::consent::ClientId;
 use crate::tools::{
     file_resource_prefix, file_resource_uri, index_resource_uri, resource_target, ResourceTarget,
-    ToolError, ToolHost, MAX_RESULTS,
+    ToolError, ToolHost, VersionsKept, MAX_RESULTS,
 };
 
 /// How many notes or hits a call answers with when the client named no number.
@@ -61,7 +62,63 @@ const INSTRUCTIONS: &str = "Reads and writes the notes in the user's Jotra folde
      file. {open_tool} shows a file to the user in Jotra, and answers with open_url, a \
      jotra:// link you can hand them. get_context answers the file open in Jotra and what \
      the user selected in it, when the user lets this program see it. The folder index resource lists every file with its title, tags and \
-     links. Jotra keeps the text every write replaces. Nothing here deletes a note.";
+     links. {versions} Nothing here deletes a note.";
+
+/// Where [`INSTRUCTIONS`] and the write tools' descriptions say what a write
+/// does to the text it replaces, filled from [`ToolHost::versions_kept`] each
+/// time the server describes itself: the app can move its folder while the
+/// server runs.
+const VERSIONS_SLOT: &str = "{versions}";
+
+/// The largest text the version store keeps, from the ceiling it applies
+/// ([`jotra_core::note_history::is_versionable`]).
+fn version_ceiling() -> String {
+    const MB: u64 = 1024 * 1024;
+    let bytes = VERSIONED_BYTES;
+    if bytes.is_multiple_of(MB) {
+        format!("{} MB ({bytes} bytes)", bytes / MB)
+    } else {
+        format!("{bytes} bytes")
+    }
+}
+
+/// What a write does to the text it replaces, on a host that keeps `kept`,
+/// and every case in which the write's `version_kept` answers false.
+fn versions_sentence(kept: &VersionsKept) -> String {
+    let ceiling = version_ceiling();
+    let (kept_in, outside) = match kept {
+        VersionsKept::Every => (String::new(), String::new()),
+        VersionsKept::Under(folder) => (
+            format!(
+                ", in the files under {folder}/; a write to any other file replaces its text for \
+                 good"
+            ),
+            format!("a file outside {folder}/, "),
+        ),
+        VersionsKept::Never => {
+            return "This server keeps no versions: a write replaces the text for good.".to_string()
+        }
+    };
+    format!(
+        "Jotra keeps the text a write replaces as a version, up to {ceiling}{kept_in}. Each \
+         write answers version_kept: true when Jotra kept the text it replaced; false for a new \
+         file, a write that leaves the file as it was, a replaced text over that size, \
+         {outside}or a version Jotra could not store."
+    )
+}
+
+/// `tool` with [`VERSIONS_SLOT`] in its description filled for `kept`.
+fn described(mut tool: Tool, kept: &VersionsKept) -> Tool {
+    let filled = tool
+        .description
+        .as_deref()
+        .filter(|description| description.contains(VERSIONS_SLOT))
+        .map(|description| description.replace(VERSIONS_SLOT, &versions_sentence(kept)));
+    if let Some(filled) = filled {
+        tool.description = Some(filled.into());
+    }
+    tool
+}
 
 /// Arguments to `list_notes`.
 #[derive(Debug, Clone, Default, Deserialize, schemars::JsonSchema)]
@@ -115,8 +172,8 @@ pub struct WriteNoteArgs {
     pub expected_hash: Option<String>,
     /// Replace whatever the note holds now without comparing it with
     /// anything you read. The only way to write a note you have not read in
-    /// this session; not allowed with expected_hash. Jotra keeps the text it
-    /// replaces and its activity list names the overwrite.
+    /// this session; not allowed with expected_hash. Jotra's activity list
+    /// names the overwrite.
     #[serde(default)]
     pub overwrite: bool,
 }
@@ -226,14 +283,26 @@ impl JotraServer {
     }
 
     /// The tools this server lists: every route but the open tool's name the
-    /// dialect leaves unlisted.
+    /// dialect leaves unlisted, each saying what a write keeps on this host.
     fn listed_tools(&self) -> Vec<Tool> {
         let unlisted = self.dialect.unlisted_open_tool();
+        let kept = self.host.versions_kept();
         self.tool_router
             .list_all()
             .into_iter()
             .filter(|tool| tool.name != unlisted)
+            .map(|tool| described(tool, &kept))
             .collect()
+    }
+
+    /// What the server tells a client about itself, for this host.
+    fn instructions(&self) -> String {
+        INSTRUCTIONS
+            .replace(OPEN_TOOL_SLOT, self.dialect.listed_open_tool())
+            .replace(
+                VERSIONS_SLOT,
+                &versions_sentence(&self.host.versions_kept()),
+            )
     }
 
     /// Runs `body` against the host on the blocking pool, as `peer`'s call.
@@ -398,7 +467,7 @@ impl JotraServer {
         description = "Replace the text of a note that already exists. Read it first: a note \
             edited since you read it is left alone, with your text written beside it unless \
             Jotra asks before your writes, and a note you have not read is refused unless you \
-            pass overwrite. Jotra keeps the text every write replaces.",
+            pass overwrite. {versions}",
         annotations(
             read_only_hint = false,
             destructive_hint = true,
@@ -471,8 +540,8 @@ impl JotraServer {
     #[tool(
         name = "append_note",
         description = "Add text to the end of a note that already exists, on lines of its \
-            own, without sending the note back. Jotra keeps the text the note held. Answers \
-            with open_url, a jotra:// link that shows the note in Jotra.",
+            own, without sending the note back. {versions} Answers with open_url, a jotra:// \
+            link that shows the note in Jotra.",
         annotations(
             read_only_hint = false,
             destructive_hint = false,
@@ -495,8 +564,8 @@ impl JotraServer {
         name = "replace_in_note",
         description = "Replace one passage of a note: old_text, exactly as the note holds \
             it and found once, becomes new_text. Text the note does not hold, or holds more \
-            than once, is refused and nothing is written. Jotra keeps the text the note held. \
-            Answers with the line the new text starts on and open_url.",
+            than once, is refused and nothing is written. {versions} Answers with the line the \
+            new text starts on and open_url.",
         annotations(
             read_only_hint = false,
             destructive_hint = true,
@@ -632,7 +701,14 @@ impl ServerHandler for JotraServer {
             self.dialect.server_name(),
             env!("CARGO_PKG_VERSION"),
         ))
-        .with_instructions(INSTRUCTIONS.replace(OPEN_TOOL_SLOT, self.dialect.listed_open_tool()))
+        .with_instructions(self.instructions())
+    }
+
+    fn get_tool(&self, name: &str) -> Option<Tool> {
+        self.tool_router
+            .get(name)
+            .cloned()
+            .map(|tool| described(tool, &self.host.versions_kept()))
     }
 
     /// Every tool route but the open tool's unlisted name, with the cache
@@ -1001,6 +1077,115 @@ mod tests {
         assert!(
             schema.contains("unless Jotra asks before your writes, which writes nothing"),
             "{schema}"
+        );
+    }
+
+    /// A server over `served` for an app whose notes folder is `app_folder`.
+    fn server_serving(served: &std::path::Path, app_folder: &std::path::Path) -> JotraServer {
+        let jotra = served.join(".jotra-test");
+        std::fs::create_dir_all(&jotra).expect("the data folder");
+        JotraServer::new(
+            ToolHost::open(
+                served,
+                &jotra.join("jotra.db"),
+                &jotra,
+                Box::new(FixedAppFolder(app_folder.to_path_buf())),
+                Box::new(DenyAll),
+            )
+            .expect("host"),
+        )
+    }
+
+    const WRITE_TOOLS_SAYING_WHAT_A_WRITE_KEEPS: [&str; 3] =
+        ["write_note", "append_note", "replace_in_note"];
+
+    /// Asserts the instructions and each write tool's description, listed and
+    /// fetched by name, carry `sentence` and leave no slot unfilled.
+    fn assert_says_what_a_write_keeps(server: &JotraServer, sentence: &str) {
+        let instructions = server.get_info().instructions.unwrap_or_default();
+        assert!(instructions.contains(sentence), "{instructions}");
+        assert!(!instructions.contains(VERSIONS_SLOT), "{instructions}");
+        let listed = server.listed_tools();
+        for name in WRITE_TOOLS_SAYING_WHAT_A_WRITE_KEEPS {
+            let tool = listed
+                .iter()
+                .find(|tool| tool.name == name)
+                .unwrap_or_else(|| panic!("{name} is listed"));
+            let description = tool.description.as_deref().unwrap_or_default();
+            assert!(description.contains(sentence), "{name}: {description}");
+            let fetched = server.get_tool(name).expect("the tool by name");
+            assert_eq!(fetched.description, tool.description, "{name}");
+        }
+        for tool in &listed {
+            let description = tool.description.as_deref().unwrap_or_default();
+            assert!(!description.contains(VERSIONS_SLOT), "{}", tool.name);
+        }
+    }
+
+    /// The ceiling as the version store applies it, spelled from the constant.
+    fn ceiling_from_the_store() -> String {
+        let bytes = jotra_core::note_history::MAX_NOTE_BYTES;
+        assert!(
+            jotra_core::note_history::is_versionable(bytes)
+                && !jotra_core::note_history::is_versionable(bytes + 1)
+        );
+        format!("{} MB ({bytes} bytes)", bytes / (1024 * 1024))
+    }
+
+    #[test]
+    fn a_server_on_the_apps_folder_says_what_a_write_keeps_up_to_the_stores_ceiling() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let server = JotraServer::new(host(dir.path(), true));
+        let ceiling = ceiling_from_the_store();
+
+        assert_says_what_a_write_keeps(
+            &server,
+            &format!(
+                "Jotra keeps the text a write replaces as a version, up to {ceiling}. Each write \
+                 answers version_kept: true when Jotra kept the text it replaced; false for a new \
+                 file, a write that leaves the file as it was, a replaced text over that size, or \
+                 a version Jotra could not store."
+            ),
+        );
+    }
+
+    #[test]
+    fn a_server_on_a_folder_apart_from_the_apps_says_a_write_replaces_the_text_for_good() {
+        let served = tempfile::TempDir::new().expect("temp dir");
+        let app = tempfile::TempDir::new().expect("temp dir");
+        let server = server_serving(served.path(), app.path());
+
+        assert_says_what_a_write_keeps(
+            &server,
+            "This server keeps no versions: a write replaces the text for good.",
+        );
+        let instructions = server.get_info().instructions.unwrap_or_default();
+        assert!(!instructions.contains("Jotra keeps"), "{instructions}");
+        assert!(!instructions.contains("version_kept"), "{instructions}");
+        for tool in server.listed_tools() {
+            let description = tool.description.as_deref().unwrap_or_default();
+            assert!(!description.contains("Jotra keeps"), "{}", tool.name);
+        }
+    }
+
+    #[test]
+    fn a_server_on_a_folder_holding_the_apps_names_where_a_write_keeps_the_text() {
+        let served = tempfile::TempDir::new().expect("temp dir");
+        let app = served.path().join("Notes");
+        std::fs::create_dir_all(&app).expect("the app's folder");
+        let server = server_serving(served.path(), &app);
+
+        let ceiling = ceiling_from_the_store();
+
+        assert_says_what_a_write_keeps(
+            &server,
+            &format!(
+                "Jotra keeps the text a write replaces as a version, up to {ceiling}, in the files \
+                 under Notes/; a write to any other file replaces its text for good. Each write \
+                 answers version_kept: true when Jotra kept the text it replaced; false for a new \
+                 file, a write that leaves the file as it was, a replaced text over that size, a \
+                 file outside Notes/, or a version Jotra could not store."
+            ),
         );
     }
 

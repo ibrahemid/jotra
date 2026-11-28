@@ -25,6 +25,7 @@ use std::time::SystemTime;
 
 use chrono::{DateTime, Utc};
 use jotra_core::hash::Sha256Digest;
+use jotra_core::note_history::is_versionable;
 use jotra_core::notes::guard::{decide_save, is_not_downloaded, DiskState, SaveDecision};
 use jotra_core::notes::line_ending::LineEnding;
 use jotra_core::notes::WriteOrigin;
@@ -129,11 +130,14 @@ pub type HistoryHook<'a> = Option<&'a dyn Fn(WriteCapture<'_>)>;
 /// A failure is logged and swallowed. A save that landed has landed, and a
 /// version store that could not keep a copy of it is not a reason to tell the
 /// user their text did not reach the disk.
-pub fn history_hook(store: &NoteHistoryStore, capture: WriteCapture<'_>) {
+///
+/// Answers what the store kept of the write ([`HistoryKept`]).
+pub fn history_hook(store: &NoteHistoryStore, capture: WriteCapture<'_>) -> HistoryKept {
     let Some(note) = store.key_for(capture.target) else {
-        return;
+        return HistoryKept::default();
     };
     let now = SystemTime::now();
+    let mut replaced_kept = false;
     if let Some(before) = capture.before {
         // A moment earlier, so the two read in the order they happened.
         let earlier = now
@@ -142,12 +146,15 @@ pub fn history_hook(store: &NoteHistoryStore, capture: WriteCapture<'_>) {
         let digest = capture
             .before_hash
             .unwrap_or_else(|| jotra_core::hash::sha256_bytes(before));
-        if let Err(e) = store.capture_replaced_hashed(&note, before, digest, earlier) {
-            warn!(
+        match store.capture_replaced_hashed(&note, before, digest, earlier) {
+            // Within the ceiling, keeping nothing means the newest version
+            // already is this text.
+            Ok(_) => replaced_kept = is_versionable(before.len() as u64),
+            Err(e) => warn!(
                 note = %file_name_only(&capture.target.to_string_lossy()),
                 error = %e,
-                "what the note held before this write could not be kept"
-            );
+                "what the file held before this write could not be kept"
+            ),
         }
     }
     if let Err(e) = store.capture_hashed(
@@ -163,6 +170,19 @@ pub fn history_hook(store: &NoteHistoryStore, capture: WriteCapture<'_>) {
             "this version of the note could not be kept"
         );
     }
+    HistoryKept {
+        replaced: replaced_kept,
+    }
+}
+
+/// What [`history_hook`] kept of one write.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct HistoryKept {
+    /// The store holds what the file held before the write, as a version of
+    /// its own or as the version it already had: false for a file that was
+    /// not there, a note the store does not key, a text over the size ceiling
+    /// and a capture that failed.
+    pub replaced: bool,
 }
 
 /// Binds [`history_hook`] to a store, for a caller that keeps versions.
@@ -171,7 +191,9 @@ pub fn history_hook(store: &NoteHistoryStore, capture: WriteCapture<'_>) {
 /// and `keep.as_ref().map(|hook| hook as &dyn Fn(WriteCapture<'_>))`: the
 /// closure has to be owned by the caller for the write to borrow it.
 pub fn keep_versions(store: &NoteHistoryStore) -> impl Fn(WriteCapture<'_>) + '_ {
-    move |capture| history_hook(store, capture)
+    move |capture| {
+        history_hook(store, capture);
+    }
 }
 
 /// One write of a note's file, and everything the guard needs to judge it.

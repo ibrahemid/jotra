@@ -8,6 +8,7 @@ import { configStore } from "../../stores/global/config";
 import { openSettings } from "../SettingsModal/SettingsModal";
 import { openConnectionControl } from "./ChatConnectionControl";
 import { isImeComposing } from "../../lib/ime";
+import { CHAT_MODEL_HELP } from "../../lib/ai-sends";
 
 /** The local runtimes the probe answers for, by provider id. */
 const RUNTIMES: { id: keyof LocalProbe; label: string }[] = [
@@ -105,10 +106,7 @@ export default function ChatReadiness() {
           <div class="chat-readiness-body">
             <p class="chat-readiness-text">{readiness().message}</p>
             <Show when={readiness().state === "no_model"}>
-              <p class="chat-readiness-help">
-                Chat sends what you attach to a model you choose: one on this computer, or a provider
-                with your key.
-              </p>
+              <p class="chat-readiness-help">{CHAT_MODEL_HELP}</p>
             </Show>
           </div>
           <Switch

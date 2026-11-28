@@ -16,6 +16,7 @@ import { REWRITE_ONLY_MESSAGE } from "../stores/global/ai-providers";
 import { windowRegistry } from "../stores/global/window-registry";
 import type { ChatEndpointState } from "../services/tauri";
 import { BASE_URL_RULE } from "./ai";
+import { allowCoversText, consentRouteOf, destination } from "../lib/ai-sends";
 
 export const CHAT_TOGGLE_COMMAND_ID = "chat.toggle";
 
@@ -32,7 +33,7 @@ export function noteCount(count: number): string {
   return count === 1 ? "1 file" : `${count} files`;
 }
 
-/** What the dialog says is being sent, and where.
+/** What the dialog says is being sent, and where, and what Send allows.
  *
  * One file is named, because a person agreeing to send a file wants to know
  * which one. A set is counted, and a message with no file says only that the
@@ -44,15 +45,15 @@ export function sendNotice(
   privateNetwork = false,
   sendsKey = false,
 ) {
-  const how = !privateNetwork
-    ? "with your API key"
-    : sendsKey
-      ? "on your local network with your API key"
-      : "on your local network";
+  const where = destination(
+    host,
+    consentRouteOf({ is_private_network: privateNetwork, sends_key: sendsKey }),
+  );
+  const covers = allowCoversText("chat");
   if (attachments.length === 0) {
     return {
       title: `Send this message to ${host}?`,
-      message: `This message goes to ${host} ${how}.`,
+      message: `This message goes to ${where}. ${covers}`,
     };
   }
   const bytes = byteLabel(totalBytes(attachments));
@@ -60,12 +61,12 @@ export function sendNotice(
     const name = noteName(attachments[0].key ?? attachments[0].path);
     return {
       title: `Send ${name} to ${host}?`,
-      message: `${name} (${bytes}) and this message go to ${host} ${how}.`,
+      message: `${name} (${bytes}) and this message go to ${where}. ${covers}`,
     };
   }
   return {
     title: `Send files to ${host}?`,
-    message: `${attachments.length} files (${bytes}) and this message go to ${host} ${how}.`,
+    message: `${attachments.length} files (${bytes}) and this message go to ${where}. ${covers}`,
   };
 }
 
