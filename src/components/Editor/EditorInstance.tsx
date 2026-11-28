@@ -88,6 +88,7 @@ import { openLanguagePicker } from "./LanguagePicker";
 import { openEncodingPicker } from "./EncodingPicker";
 import {
   editorTierForContent,
+  editorTierForDocument,
   featuresFor,
   isLargeTier,
   longestLineOfDocument,
@@ -1040,7 +1041,7 @@ export default function EditorInstance(props: Props) {
       twin = ed.liveDocElsewhere(buffer.id);
     }
     if (twin !== null) {
-      showLoaded(buffer, twin.toString(), false, twin);
+      showLoaded(buffer, languageHeadOf(twin), false, twin);
       return;
     }
     // A note that may not write is read from what the store kept, never from
@@ -1087,8 +1088,8 @@ export default function EditorInstance(props: Props) {
 
   // Puts the text a load decided on in the view. `twin` is the other pane's
   // document of the same note, which this pane's view then shares. `kept` is
-  // the tab's own state, checked against the file without reading it, and
-  // `content` is then the start of its document.
+  // the tab's own state, checked against the file without reading it. With
+  // either, `content` is the start of that document.
   function showLoaded(
     buffer: BufferDocument,
     content: string,
@@ -1104,7 +1105,8 @@ export default function EditorInstance(props: Props) {
     // Mode is content-aware: byte size drives the large-file tiers, and a
     // file with a line over the per-line limit opens as LongLines, whose
     // features follow its longest line (see editor/large-file.ts).
-    const tier = restored ?? editorTierForContent(buffer, content);
+    const tier =
+      restored ?? (twin !== null ? editorTierForDocument(buffer, twin) : editorTierForContent(buffer, content));
     ed.setLargeFileMode(tier.mode.kind === "Normal" ? null : tier.mode);
     ed.setLongestLine(tier.longest);
     ed.recordTier(buffer.id, tier.mode);

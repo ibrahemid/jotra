@@ -33,6 +33,8 @@ export interface LineMeasure {
   newline: boolean;
   /** One space in the line's font. */
   newlineWidth: number;
+  /** How far the text reaches the scroller's scrollable sides; a newline box stays inside. */
+  extent: Span;
   /** Where an empty line starts (its caret position), when known. */
   emptyStart: number | null;
 }
@@ -162,13 +164,16 @@ export function mergeSpans(selected: readonly Box[], unselected: readonly Box[])
 
 /**
  * The newline box at a line's end edge, kept inside the line's box unless the
- * text already runs past it, where the box follows the text.
+ * text already runs past it, where the box follows the text up to the text's
+ * extent, so selecting never widens what the scroller can scroll to.
  */
-function newlineSpan(edge: number, rtl: boolean, width: number, content: Box, follow: boolean): Span | null {
-  const past = follow && (rtl ? edge < content.left - TOUCH_PX : edge > content.right + TOUCH_PX);
+function newlineSpan(edge: number, rtl: boolean, width: number, content: Box, follow: Span | null): Span | null {
+  const past = follow !== null && (rtl ? edge < content.left - TOUCH_PX : edge > content.right + TOUCH_PX);
   const left = rtl ? edge - width : edge;
   const right = rtl ? edge : edge + width;
-  const span = past ? { left, right } : { left: Math.max(content.left, left), right: Math.min(content.right, right) };
+  const span = past
+    ? { left: Math.max(follow.left, left), right: Math.min(follow.right, right) }
+    : { left: Math.max(content.left, left), right: Math.min(content.right, right) };
   return span.right - span.left >= MIN_BOX_WIDTH ? span : null;
 }
 
@@ -211,7 +216,7 @@ export function piecesForLine(line: LineMeasure, column: Span): Box[] {
   if (items.length === 0) {
     if (!line.newline) return [];
     const start = line.emptyStart ?? (line.rtl ? content.right : content.left);
-    const span = newlineSpan(start, line.rtl, line.newlineWidth, content, false);
+    const span = newlineSpan(start, line.rtl, line.newlineWidth, content, null);
     return span ? clipToColumn([{ ...span, top: content.top, bottom: content.bottom }], column) : [];
   }
 
@@ -226,7 +231,7 @@ export function piecesForLine(line: LineMeasure, column: Span): Box[] {
     if (line.newline && index === rows.length - 1) {
       const boxes = row.items.map((item) => item.box);
       const edge = line.rtl ? leftmost(boxes) : rightmost(boxes);
-      const span = newlineSpan(edge, line.rtl, line.newlineWidth, content, !line.wraps);
+      const span = newlineSpan(edge, line.rtl, line.newlineWidth, content, line.wraps ? null : line.extent);
       if (span) spans = addSpan(spans, span);
     }
     for (const span of spans) {

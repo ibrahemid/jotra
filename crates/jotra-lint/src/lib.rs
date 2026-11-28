@@ -58,7 +58,8 @@ pub struct LintConfig {
     /// English variant the spell checker validates against.
     pub dialect: Dialect,
     /// Words the user has chosen never to flag. Matched case-sensitively
-    /// against the stored form first, then case-insensitively.
+    /// against the stored form first, then case-insensitively; a possessive
+    /// matches the word it is formed from.
     pub ignored_words: Vec<String>,
 }
 

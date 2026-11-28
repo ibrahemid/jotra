@@ -1,7 +1,7 @@
 // Singleton state — Jotra is single-window.
 import { createSignal } from "solid-js";
 import * as tauri from "../../services/tauri";
-import { dirname } from "../../lib/path";
+import { dirname, isSameOrInside } from "../../lib/path";
 import { createFolderListing } from "./folder-listing";
 
 const [root, setRoot] = createSignal<string | null>(null);
@@ -44,6 +44,42 @@ function handleSwept(): void {
   for (const dirPath of listing.askedPaths()) void listing.loadDir(dirPath);
 }
 
+// The deepest folder the tree has listed that holds `path`, `path` itself when
+// it is one.
+function listedFolderOf(path: string, base: string): string | null {
+  if (!isSameOrInside(path, base)) return null;
+  let current = path;
+  for (;;) {
+    if (listing.asked(current)) return current;
+    if (current === base) return null;
+    const parent = dirname(current);
+    if (parent === current || !isSameOrInside(parent, base)) return null;
+    current = parent;
+  }
+}
+
+/**
+ * Jotra wrote these notes itself (`notes:indexed`), ahead of the folder
+ * watcher's report of them: each listed folder holding one is read again,
+ * once. A path naming a listed folder (the notes folder, for a walk or a
+ * move) reads it and every listed folder under it again.
+ */
+function handleIndexed(paths: readonly string[]): void {
+  const base = root();
+  if (!base) return;
+  const folders = new Set<string>();
+  for (const path of paths) {
+    const folder = listedFolderOf(path, base);
+    if (folder === null) continue;
+    folders.add(folder);
+    if (folder !== path) continue;
+    for (const asked of listing.askedPaths()) {
+      if (isSameOrInside(asked, folder)) folders.add(asked);
+    }
+  }
+  for (const folder of folders) void listing.loadDir(folder);
+}
+
 async function revealEntry(path: string): Promise<void> {
   await tauri.showWorkspaceEntryInFileManager(path);
 }
@@ -61,4 +97,5 @@ export const workspaceStore = {
   revealEntry,
   handleChanged,
   handleSwept,
+  handleIndexed,
 };

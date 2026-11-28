@@ -74,6 +74,14 @@ export const SCENARIOS = [
     spec: { name: "prose-5.1MiB.txt", kind: "prose", size: Math.round(5.1 * MiB) },
   },
   {
+    id: "prose-5.1MiB-split",
+    tier: "LargeFile",
+    opensAs: "LargeFile",
+    afterAudit: true,
+    split: true,
+    spec: { name: "prose-5.1MiB.txt", kind: "prose", size: Math.round(5.1 * MiB) },
+  },
+  {
     id: "log-200k",
     tier: "LargeFile",
     opensAs: "LargeFile",
@@ -143,6 +151,7 @@ export const BUDGETS = {
   "prose-1MiB-split": { firstPaintMs: 80, heapMiB: 4, jumpToEndMs: 55, typingP50Ms: 40, typingP95Ms: 60, typingMaxMs: 100, idleTaskMs: 100, findKeyP50Ms: 35, findKeyMaxMs: 100, findSettleMs: 485, findTaskMs: 100, findTypingP50Ms: 45, findTypingMaxMs: 100, findTypingTaskMs: 100 },
   "json-1line-5MiB": { firstPaintMs: 260, heapMiB: 4, jumpToEndMs: 60, typingP50Ms: 70, typingP95Ms: 85, typingMaxMs: 110, idleTaskMs: 100, findKeyP50Ms: 35, findKeyMaxMs: 100, findSettleMs: 465, findTaskMs: 100, findTypingP50Ms: 120, findTypingMaxMs: 150, findTypingTaskMs: 100 },
   "prose-5.1MiB": { firstPaintMs: 120, heapMiB: 11, jumpToEndMs: 55, typingP50Ms: 35, typingP95Ms: 55, typingMaxMs: 100, idleTaskMs: 100, findKeyP50Ms: 35, findKeyMaxMs: 100, findSettleMs: 465, findTaskMs: 100, findTypingP50Ms: 55, findTypingMaxMs: 100, findTypingTaskMs: 100 },
+  "prose-5.1MiB-split": { firstPaintMs: 120, heapMiB: 11, jumpToEndMs: 55, typingP50Ms: 35, typingP95Ms: 55, typingMaxMs: 100, idleTaskMs: 100, findKeyP50Ms: 35, findKeyMaxMs: 100, findSettleMs: 465, findTaskMs: 100, findTypingP50Ms: 55, findTypingMaxMs: 100, findTypingTaskMs: 100 },
   "log-200k": { firstPaintMs: 305, heapMiB: 41, jumpToEndMs: 55, typingP50Ms: 40, typingP95Ms: 60, typingMaxMs: 210, idleTaskMs: 210, findKeyP50Ms: 35, findKeyMaxMs: 100, findSettleMs: 465, findTaskMs: 100, findTypingP50Ms: 45, findTypingMaxMs: 240, findTypingTaskMs: 240 },
   "log-450k": { firstPaintMs: 655, heapMiB: 91, jumpToEndMs: 60, typingP50Ms: 40, typingP95Ms: 65, typingMaxMs: 490, idleTaskMs: 490, findKeyP50Ms: 40, findKeyMaxMs: 100, findSettleMs: 635, findTaskMs: 100, findTypingP50Ms: 45, findTypingMaxMs: 580, findTypingTaskMs: 580 },
   "prose-50MiB": { firstPaintMs: 980, heapMiB: 101, jumpToEndMs: 70, typingP50Ms: 35, typingP95Ms: 60, typingMaxMs: 530, idleTaskMs: 530, findKeyP50Ms: 40, findKeyMaxMs: 100, findSettleMs: 950, findTaskMs: 100, findTypingP50Ms: 35, findTypingMaxMs: 630, findTypingTaskMs: 630 },
@@ -158,6 +167,9 @@ export const TOGGLE_BUDGETS = { coldP95Ms: 250, warmP95Ms: 80 };
 // targets were measured on.
 export const FIND_RATE = {
   scenarios: ["prose-50MiB", "prose-300MiB", "log-300MiB-counts"],
+  // A rare word, an absent one, and an absent one made of letters common
+  // enough that the search cannot skip ahead to its rarest letter.
+  words: ["zebrafish", "qxjzv", "tattoo"],
   runs: 3,
   budgetMsPerMiB: 1.6,
 };
@@ -314,6 +326,39 @@ export function tabSwitchProblems({ before, after, ipcCalls, bigCalls }) {
   return problems;
 }
 
+/**
+ * Where the selection painted, from `selectionGeometry`'s measure of each
+ * editor: one layer paints it, and every piece stays out of the gutter and
+ * within the text of the lines it covers, plus a newline box. A line that
+ * does not wrap runs past the column, and its pieces with it.
+ */
+export function selectionProblems(editors) {
+  const problems = [];
+  for (const { wraps, column, layers, pieces, lines } of editors) {
+    if (layers > 1) problems.push(`${layers} layers paint the selection`);
+    for (const rect of pieces) {
+      if (rect.left < column.left - 0.5 || (wraps && rect.right > column.right + 0.5)) {
+        problems.push(
+          `a selection piece paints into the gutter: ${Math.round(rect.left)} to ${Math.round(rect.right)}, the column ${Math.round(column.left)} to ${Math.round(column.right)}`,
+        );
+        continue;
+      }
+      const past = lines.find(
+        (line) =>
+          line.textLeft !== null &&
+          Math.min(line.bottom, rect.bottom) - Math.max(line.top, rect.top) > 1 &&
+          (rect.right > line.textRight + line.slack || rect.left < line.textLeft - line.slack),
+      );
+      if (past) {
+        problems.push(
+          `a selection piece runs past its line's text: ${Math.round(rect.left)} to ${Math.round(rect.right)}, the text ${Math.round(past.textLeft)} to ${Math.round(past.textRight)}`,
+        );
+      }
+    }
+  }
+  return [...new Set(problems)].slice(0, 5);
+}
+
 export function median(values) {
   if (values.length === 0) return null;
   const sorted = [...values].sort((a, b) => a - b);
@@ -336,6 +381,18 @@ export function maximum(values) {
 // started in it.
 export function filterTasksStartedIn(tasks, from, to) {
   return tasks.filter((task) => task.start >= from && task.start < to);
+}
+
+export const IDLE_WINDOW_MS = 3500;
+
+// The window after typing opens when the last key's frame lands, on the
+// page's clock, so the work the last key sets off counts however late the
+// driver's next call comes; null when no key was recorded.
+export function idleTasks(tasks, keys, windowMs = IDLE_WINDOW_MS) {
+  const last = keys.at(-1);
+  if (!last) return null;
+  const from = last.at + last.ms;
+  return filterTasksStartedIn(tasks, from, from + windowMs);
 }
 
 export function overBudget(scenarioId, measured, budgets = BUDGETS) {

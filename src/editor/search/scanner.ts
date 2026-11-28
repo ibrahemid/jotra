@@ -26,6 +26,12 @@ export interface ReadSink {
   readonly watchFrom: number;
   match(from: number, to: number): boolean;
   free(at: Resume): boolean;
+  /**
+   * The reading picked up at `since`, or anywhere after it through `to` with
+   * no empty match passed over, finds what it found from `since`. Reported
+   * where the gaps between matches are not otherwise points to pick up from.
+   */
+  span(since: Resume, to: number): void;
 }
 
 export interface ChainReader {
@@ -85,13 +91,22 @@ const LINE_BREAK = 10;
 const MULTILINE_PATTERN = /\\[sWDnr]|\n|\r|\[\^/;
 const REGEXP_FLAGS = "gmu";
 
-/** SearchQuery.unquote: what the string the person typed searches for. */
-export function unquoteSearch(query: SearchQuery): string {
+function unquote(query: SearchQuery, text: string): string {
   return query.literal
-    ? query.search
-    : query.search.replace(/\\([nrt\\])/g, (_, ch: string) =>
+    ? text
+    : text.replace(/\\([nrt\\])/g, (_, ch: string) =>
         ch === "n" ? "\n" : ch === "r" ? "\r" : ch === "t" ? "\t" : "\\",
       );
+}
+
+/** SearchQuery.unquote: what the string the person typed searches for. */
+export function unquoteSearch(query: SearchQuery): string {
+  return unquote(query, query.search);
+}
+
+/** What a string query puts in place of each match. */
+export function unquoteReplacement(query: SearchQuery): string {
+  return unquote(query, query.replace);
 }
 
 export function wordCharsKey(state: EditorState): string {
@@ -133,7 +148,7 @@ const charAfter = (str: string, index: number) => str.slice(index, findClusterBr
  * The whole-word test `SearchCursor` runs on a string match, given the chunk
  * of the document the cursor was reading when the match completed.
  */
-function makeWordTest(doc: Text, categorizer: Categorizer) {
+export function makeWordTest(doc: Text, categorizer: Categorizer) {
   return (from: number, to: number, chunk: string, chunkStart: number): boolean => {
     let buf = chunk;
     let bufPos = chunkStart;
@@ -212,6 +227,24 @@ class CodePointFold {
 const FOLD_CASE_SENSITIVE = new CodePointFold(false);
 const FOLD_CASE_INSENSITIVE = new CodePointFold(true);
 
+/** A string query as `SearchCursor` compares it. */
+export function foldQuery(query: SearchQuery): string {
+  return (query.caseSensitive ? FOLD_CASE_SENSITIVE : FOLD_CASE_INSENSITIVE).fold(unquoteSearch(query));
+}
+
+/** Document text as `SearchCursor` reads it: each code point folded on its own. */
+export function foldCodePoints(text: string, caseSensitive: boolean): string {
+  const fold = caseSensitive ? FOLD_CASE_SENSITIVE : FOLD_CASE_INSENSITIVE;
+  let folded = "";
+  for (let i = 0; i < text.length; ) {
+    const code = codePointAt(text, i);
+    const size = codePointSize(code);
+    folded += code < 0x10000 && fold.isUnchanged(code) ? text[i] : fold.folding(code, text.slice(i, i + size));
+    i += size;
+  }
+  return folded;
+}
+
 /** The index of the first non-ASCII code unit in `text` at or after `from`, or the text's length. */
 function nextNonAscii(pattern: RegExp, text: string, from: number): number {
   pattern.lastIndex = from;
@@ -229,7 +262,7 @@ function skipAscii(pattern: RegExp, text: string, i: number): number {
 // any other as common as `u`.
 const LETTERS_BY_FREQUENCY = "etaoinshrdlcumwfgypbvkjxqz";
 // Past one candidate per this many characters read, the regular expression reads on instead.
-const ANCHOR_DENSITY = 64;
+export const ANCHOR_DENSITY = 64;
 
 interface Anchor {
   /** Where the character stands in the query. */
@@ -893,7 +926,9 @@ const MOVED = 1;
 const END = 2;
 const STOP = 3;
 const FAIL = 4;
-type Step = typeof MATCH | typeof MOVED | typeof END | typeof STOP | typeof FAIL;
+/** A match that was not taken, stepped over as a cursor reading by lines does. */
+const SKIPPED = 5;
+type Step = typeof MATCH | typeof MOVED | typeof END | typeof STOP | typeof FAIL | typeof SKIPPED;
 
 /**
  * A regular expression read over one stretch of the document (a line, or the
@@ -998,7 +1033,7 @@ class RegexRun {
     this.pos = next;
     this.skipEmpty = taken && next === to;
     this.size = window;
-    return taken ? MATCH : MOVED;
+    return taken ? MATCH : SKIPPED;
   }
 
   private holds(): boolean {
@@ -1117,14 +1152,18 @@ class LineReader implements ChainReader {
 
 class LineRegexKind implements LineKind {
   private readonly run: RegexRun;
+  private readonly reportsSpans: boolean;
 
   constructor(re: RegExp, test: RegexpTest | null, doc: Text, private readonly limits: ScanLimits) {
     this.run = new RegexRun(re, false, test, doc, limits);
+    this.reportsSpans = test !== null;
   }
 
   readLine(text: string, lineFrom: number, at: Resume, sink: ReadSink, reader: LineReader): boolean {
     const run = this.run;
     const long = text.length > this.limits.longLine;
+    const spans = long && this.reportsSpans;
+    let since = at;
     run.begin(lineFrom, lineFrom + text.length, long ? null : text, at);
     for (;;) {
       const step = run.step();
@@ -1133,12 +1172,21 @@ class LineRegexKind implements LineKind {
         return false;
       }
       if (step === END) {
+        if (spans) sink.span(since, lineFrom + text.length);
         // An empty match at the line's end carries the cursor past any low
         // surrogate the next line starts with.
         reader.resume = { pos: run.pos, skipEmpty: false };
         return true;
       }
       reader.resume = { pos: run.pos, skipEmpty: run.skipEmpty };
+      if (spans) {
+        if (step === MOVED) {
+          sink.span(since, run.pos);
+        } else {
+          sink.span(since, run.from);
+          since = reader.resume;
+        }
+      }
       if (step === MATCH) {
         if (!sink.match(run.from, run.to)) return false;
         if (run.pos >= sink.watchFrom && !sink.free(reader.resume)) return false;

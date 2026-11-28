@@ -109,9 +109,11 @@ pub(crate) fn dictionary(dialect: Dialect) -> Option<&'static Dictionary> {
 pub(crate) const NGRAM_SEARCHES_PER_CHECK: usize = 32;
 
 /// Corrections for `word`, most likely first. Edit-based candidates come
-/// first; the slow ngram search over the whole word list runs only when they
-/// find nothing and `ngram_budget` allows, which it then decrements. `None`
-/// when the search was needed but the budget was spent. Results are
+/// first: for a word written with a capital first letter, those of its
+/// lowercase form, capitalised, ahead of its own, so `Teh` gets `The` as `teh`
+/// gets `the`. The slow ngram search over the whole word list runs only when
+/// they find nothing and `ngram_budget` allows, which it then decrements.
+/// `None` when the search was needed but the budget was spent. Results are
 /// remembered per dialect between calls.
 pub(crate) fn suggestions_for(
     dictionary: &Dictionary,
@@ -129,11 +131,21 @@ pub(crate) fn suggestions_for(
         return Some(hit.clone());
     }
 
+    let suggester = dictionary.suggester().with_ngram_suggestions(false);
     let mut found = Vec::new();
-    dictionary
-        .suggester()
-        .with_ngram_suggestions(false)
-        .suggest(word, &mut found);
+    if is_capitalised(word) {
+        let mut lowered = Vec::new();
+        suggester.suggest(&word.to_lowercase(), &mut lowered);
+        let mut own = Vec::new();
+        suggester.suggest(word, &mut own);
+        for candidate in lowered.iter().map(|c| capitalise_first(c)).chain(own) {
+            if !found.contains(&candidate) {
+                found.push(candidate);
+            }
+        }
+    } else {
+        suggester.suggest(word, &mut found);
+    }
     if found.is_empty() {
         if *ngram_budget == 0 {
             return None;
@@ -157,14 +169,55 @@ pub(crate) fn has_internal_uppercase(word: &str) -> bool {
     word.chars().skip(1).any(char::is_uppercase)
 }
 
+/// True when `word` starts with an uppercase letter and has no other.
+fn is_capitalised(word: &str) -> bool {
+    word.chars().next().is_some_and(char::is_uppercase) && !has_internal_uppercase(word)
+}
+
+/// `word` with its first character uppercased.
+fn capitalise_first(word: &str) -> String {
+    let mut chars = word.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().chain(chars).collect(),
+        None => String::new(),
+    }
+}
+
+/// True when `candidate` is a name: capitalised, and its lowercase form is not
+/// a word of `dictionary`.
+fn is_a_name(dictionary: &Dictionary, candidate: &str) -> bool {
+    is_capitalised(candidate) && !dictionary.check(&candidate.to_lowercase())
+}
+
+/// `word` without a possessive ending, `'s` or `’s`.
+fn without_possessive(word: &str) -> &str {
+    for ending in ["'s", "\u{2019}s"] {
+        if let Some(base) = word.strip_suffix(ending) {
+            if !base.is_empty() {
+                return base;
+            }
+        }
+    }
+    word
+}
+
 /// True when `word` is on the ignore list, matching the stored form
-/// case-sensitively first, then case-insensitively.
+/// case-sensitively first, then case-insensitively. A possessive matches the
+/// word it is formed from, either way round: `Ibra` on the list covers
+/// `Ibra's`, and `Ibra's` covers `Ibra`.
 pub(crate) fn is_ignored(word: &str, ignored: &[String]) -> bool {
-    if ignored.iter().any(|w| w == word) {
+    let base = without_possessive(word);
+    if ignored
+        .iter()
+        .any(|w| w == word || without_possessive(w) == base)
+    {
         return true;
     }
     let lower = word.to_lowercase();
-    ignored.iter().any(|w| w.to_lowercase() == lower)
+    let lower_base = base.to_lowercase();
+    ignored
+        .iter()
+        .any(|w| w.to_lowercase() == lower || without_possessive(w).to_lowercase() == lower_base)
 }
 
 /// True when `a` becomes `b` through exactly one edit: one character
@@ -241,7 +294,9 @@ pub(crate) fn lint(
         if all.is_empty() {
             continue;
         }
-        let confident = all.len() == 1 && is_one_edit_apart(word, &all[0]);
+        let confident = all.len() == 1
+            && is_one_edit_apart(word, &all[0])
+            && !(is_capitalised(word) && is_a_name(dictionary, &all[0]));
         let suggestions: Vec<String> = all.iter().take(MAX_SUGGESTIONS).cloned().collect();
         let message = if suggestions.len() == 1 {
             format!("Did you mean `{}`?", suggestions[0])

@@ -16,7 +16,7 @@ use tracing::warn;
 
 use crate::commands::config::mutate_config;
 use crate::commands::offload::{run_blocking, ERR_COMMAND_STOPPED};
-use crate::state::AppState;
+use crate::state::{AppState, SearchLane};
 use crate::watcher::handler::start_workspace_watcher;
 use crate::workspace_index::{self, IndexStatus};
 
@@ -320,13 +320,15 @@ pub fn run_content_search(
     Ok(outcome)
 }
 
-/// Streams content-search hits over `on_batch`. Bumps the search generation so
-/// an in-flight older search is cancelled at its next check; the final batch
-/// carries the [`GrepOutcome`] with the caps the UI must surface (ADR-026).
+/// Streams content-search hits over `on_batch`. Bumps `lane`'s search
+/// generation so an in-flight older search from the same place is cancelled at
+/// its next check; the final batch carries the [`GrepOutcome`] with the caps the
+/// UI must surface (ADR-026).
 #[tauri::command]
 pub async fn search_workspace_content(
     state: State<'_, AppState>,
     query: String,
+    lane: SearchLane,
     on_batch: Channel<SearchBatch>,
 ) -> Result<(), String> {
     let root = state
@@ -335,7 +337,7 @@ pub async fn search_workspace_content(
         .map_err(|e| e.to_string())?
         .clone()
         .ok_or("no workspace folder is open")?;
-    let counter = state.search_generation.clone();
+    let counter = state.search_generations.counter(lane);
 
     let emit: Arc<dyn Fn(SearchBatch) + Send + Sync> = Arc::new(move |batch| {
         let _ = on_batch.send(batch);

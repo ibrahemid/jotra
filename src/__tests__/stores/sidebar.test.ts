@@ -358,7 +358,12 @@ describe("sidebar-store (per-window factory)", () => {
       sidebarStore.setSearchQuery("render");
       await vi.advanceTimersByTimeAsync(200);
 
-      expect(folders.streamContent).toHaveBeenCalledWith("render", expect.any(Function), expect.any(AbortSignal));
+      expect(folders.streamContent).toHaveBeenCalledWith(
+        "render",
+        expect.any(Function),
+        expect.any(AbortSignal),
+        "sidebar",
+      );
       expect(sidebarStore.searchedFolder()).toBe("/Users/me/code/app");
       expect(sidebarStore.folderHits().map((h) => h.path)).toEqual(["src/main.rs"]);
       expect(sidebarStore.folderStatus()).toBe("done");

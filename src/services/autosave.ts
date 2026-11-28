@@ -191,7 +191,8 @@ const inFlightContent = new Map<string, () => string>();
 // is kept: the change set a large-tier save sends is made against exactly
 // this document, and Rust applies it only while the file's text still has
 // this digest and its bytes are the ones Jotra last read or wrote. A write that
-// lands carrying anything else, or through a writer of its own, drops it.
+// lands carrying anything else, through a writer of its own, or for a note
+// whose writes go whole, drops it.
 const landedTexts = new Map<string, LandedText>();
 
 /**
@@ -767,7 +768,12 @@ async function writeQueued(bufferId: string, queued: QueuedContent): Promise<Sav
       : sendChanges(bufferId, queued, changes, whole));
     lastFailedContent.delete(bufferId);
     retryAttempts.delete(bufferId);
-    if (typeof queued.source === "object" && queued.writer === undefined && diskHash !== null) {
+    if (
+      typeof queued.source === "object" &&
+      queued.writer === undefined &&
+      queued.encodeChanges !== undefined &&
+      diskHash !== null
+    ) {
       landedTexts.set(bufferId, { doc: queued.source, digest: diskHash });
     } else {
       landedTexts.delete(bufferId);

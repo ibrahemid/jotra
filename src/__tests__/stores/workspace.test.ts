@@ -182,4 +182,51 @@ describe("workspaceStore", () => {
     workspaceStore.handleSwept();
     expect(mockedList).not.toHaveBeenCalled();
   });
+
+  async function openWithListed(...dirs: string[]) {
+    mockedPick.mockResolvedValue("/ws");
+    await workspaceStore.openFolder();
+    mockedList.mockResolvedValue({ entries: [], unreadable: 0 });
+    for (const dir of dirs) await workspaceStore.loadDir(dir);
+    mockedList.mockClear();
+  }
+
+  function listedAgain(): string[] {
+    return mockedList.mock.calls.map(([dir]) => dir).sort();
+  }
+
+  it("lists a folder again, once, when Jotra writes notes into it", async () => {
+    await openWithListed("/ws", "/ws/notes", "/ws/src");
+    mockedList.mockResolvedValue({ entries: [entry("new.md", "/ws/notes")], unreadable: 0 });
+
+    workspaceStore.handleIndexed(["/ws/notes/new.md", "/ws/notes/other.md"]);
+
+    await vi.waitFor(() => expect(workspaceStore.entriesFor("/ws/notes")).toHaveLength(1));
+    expect(listedAgain()).toEqual(["/ws/notes"]);
+  });
+
+  it("lists the nearest listed folder for a note in a folder the tree has not opened", async () => {
+    await openWithListed("/ws", "/ws/notes");
+
+    workspaceStore.handleIndexed(["/ws/notes/daily/2026/today.md"]);
+
+    await vi.waitFor(() => expect(listedAgain()).toEqual(["/ws/notes"]));
+  });
+
+  it("lists a folder Jotra walked or moved notes in, and the listed folders under it", async () => {
+    await openWithListed("/ws", "/ws/notes", "/ws/notes/a", "/ws/src");
+
+    workspaceStore.handleIndexed(["/ws/notes"]);
+
+    await vi.waitFor(() => expect(listedAgain()).toEqual(["/ws/notes", "/ws/notes/a"]));
+  });
+
+  it("lists nothing for notes outside the open folder, or with no folder open", async () => {
+    workspaceStore.handleIndexed(["/ws/notes/new.md"]);
+    expect(mockedList).not.toHaveBeenCalled();
+
+    await openWithListed("/ws");
+    workspaceStore.handleIndexed(["/elsewhere/notes/new.md", "/wsx/new.md"]);
+    expect(mockedList).not.toHaveBeenCalled();
+  });
 });

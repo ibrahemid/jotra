@@ -82,7 +82,7 @@ describe("installIpc", () => {
       return null;
     });
     const batches: unknown[] = [];
-    await searchWorkspaceContent("compost", (batch) => batches.push(batch));
+    await searchWorkspaceContent("compost", (batch) => batches.push(batch), "palette");
     expect(batches).toEqual([
       { generation: 0, hits: [] },
       { generation: 1, hits: [] },

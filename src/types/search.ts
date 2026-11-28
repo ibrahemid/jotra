@@ -47,6 +47,12 @@ export interface GrepOutcome {
   skipped_not_downloaded: number;
 }
 
+/**
+ * Where a folder's text is searched from. Each place keeps its own content
+ * search, so a query typed in one never stops the other's walk.
+ */
+export type SearchLane = "palette" | "sidebar";
+
 export interface SearchBatch {
   generation: number;
   hits: ContentHit[];
