@@ -4,17 +4,119 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
-## [Unreleased]
+## [1.1.0] - 2026-11-28
 
-Writ is now called Jotra. An existing install keeps its files, settings and connected programs.
+Writ is now called Jotra. An existing install keeps its files, settings and connected programs. Images paste and drop into a Markdown file, and the Dictation app types what you say at the cursor.
+
+### Added
+
+- Pasting an image or a copied image file into a Markdown file, or dropping image files on it, saves the image in an `assets` folder beside the file and links it at the cursor or the drop point; Settings, General, Image folder names another folder. An image already inside the file's folder is linked where it is. Each image is a PNG, JPEG, GIF, WebP, BMP, AVIF or SVG file of 16 MB or less.
+- In Inline, an image from a web address shows its host and a Load image button until you click it; Settings, Editor, Load web images loads them without the click, except images on this computer or the local network. Web images are fetched over https, and an image on this computer or a device on your own network loads over http, and only when you click.
+- Settings, Editor, Line length sets how wide prose runs while Reading width is on: Narrow, Medium, the width it had before, or Wide.
+- Fold at the cursor and Unfold at the cursor are in the command palette and in Settings, Shortcuts, where their keys can be changed: Cmd+Option+[ and Cmd+Option+] (Ctrl+Shift+[ and Ctrl+Shift+] on Windows and Linux).
+- A save refused because the file's encoding cannot hold a character offers Save as UTF-8 on the bar that reports it, which writes the file in UTF-8 and keeps it in UTF-8 from then on.
+- The toast that follows a spelling fix has Undo until the file changes again.
+- Dictation, an app in Settings, Apps, types what you say at the cursor. Cmd+Shift+. (Ctrl+Shift+. on Windows and Linux) or Dictate in the Edit menu starts and stops it, each phrase is inserted when you pause as its own undo step, and Escape stops at once and discards what is not inserted yet.
+- On macOS 26 or later, Dictation can transcribe on the Mac and send no audio anywhere; its speech model downloads the first time, and the status bar shows how far along it is.
+- Dictation can send audio to OpenAI, Groq or any OpenAI-compatible server; audio leaves this computer only for a host you choose Allow for in Settings, and allowing a host for Chat or Rewrite does not allow it for Dictation. With Chat or Rewrite on and the same provider and address as the AI connection, Dictation uses that connection's key, and a custom server's key is kept for its address.
+- Dictation's Language is Automatic until you choose one: the API engine then detects each phrase's language, and on the Mac it means the system language.
+- With Clean up with the AI connection on, each phrase goes through the AI connection to fix punctuation and misheard words before it is inserted; when that fails, the phrase is inserted as heard, and the first failure in a session shows a notice.
+- While Dictation listens, the status bar shows the microphone's level and how long it has been on, and a click there stops it. Hiding Jotra on macOS, hiding, minimizing or closing its window, or a minute without speech stops it the same way, keeping what was said; on Linux under Wayland a minimized window keeps listening.
+- The graph of the whole folder names the open, chosen and hovered files and, where there is room, the files linked to the chosen or hovered one, and names more files as you zoom in, the most linked first. Hovering or choosing a file lights its links and fades the others, and hovering shows the file's folder and its number of links.
+- In the same view each top-level folder's files gather together, and files with no links are drawn smaller and faint, with an Unlinked files switch that hides them.
+- The first setup has Skip for now on its Apps step, which continues with every app off, and each setup step shows its place, as in 1 of 2.
+- A program waiting for approval can be given the open file with Let it see the open file, beside Approve reading and Approve reading and writing.
+- `jotra new`, `jotra append` and `jotra today --append` take `-` to wait for piped text however long it takes. Without it, a pipe that stays open and sends nothing for 5 seconds ends the command with exit code 1 and nothing written, where the command waited for the pipe to close.
+- On Linux, `jotra://` and `writ://` links open Jotra from the deb and the AppImage, and the AppImage takes those links when no other program handles them.
+- Each release has the source offer for the system libraries inside the AppImage as a file of its own, `Jotra_<version>_amd64.AppImage.source-offer.md`.
 
 ### Changed
 
-- The app is named Jotra and its command is `jotra`. `writ` runs the same command.
+- The app is named Jotra and its command is `jotra`. A `writ` command installed before keeps running it, and the deb, AUR and Windows packages and `install.sh` install both names.
 - An install that started as Writ keeps its data folder `~/.writ` and its notes folder `~/Writ`; a new install uses `~/.jotra` and `~/Jotra`. Nothing is moved.
 - `jotra://` links and `JOTRA_*` variables work, and `writ://` links and `WRIT_*` variables keep working.
-- A program connected under the name `writ` keeps that name and the tool `open_in_writ`; a new connection is named `jotra`.
+- A program connected under the name `writ` keeps that name and the tool `open_in_writ`, and so does the Claude Desktop extension; any other new connection is named `jotra`.
 - The Homebrew cask is `jotra` in the same tap (`brew install --cask ibrahemid/writ/jotra`), and `brew update` moves an installed `writ` cask to it. The winget id `ibrahemid.Writ` and the AUR package `writ-bin` stay.
+- On macOS, after the update from Writ, a Dock pin of the app reads Jotra in its place and opens it with no second tile, the old app leaves the Dock's recent apps, and on macOS 15 and earlier the Launchpad entry reads Jotra; the Dock restarts once for it.
+- The setup screen's Apps step shows the apps as cards, each with its icon, its sentence, where it lives and its switch.
+- On Linux, Jotra needs ALSA's library to start, even with Dictation off: the deb and AUR packages depend on it, and the AppImage takes it from the system (`libasound2t64` or `libasound2` on Debian and Ubuntu, `alsa-lib` on Arch and Fedora).
+- Dragging the empty part of the tab bar moves the window.
+- The tooltips of a tab's Close button and of the Preview layout switch show their shortcut in key style.
+- The fold control beside a heading reads Fold section and Unfold section, where it read Fold line.
+- In Inline, typing inside a large Markdown table no longer rebuilds the table on each key.
+- Split right on a large file opens the second pane without building the file's whole text again.
+- `@` lists the files of Jotra's folder by name in the command palette and in Search Everywhere, under the folder's name, and a file name matches whether its accents are composed or decomposed.
+- A word added to the dictionary also covers its possessive, and the other way round: Jotra covers Jotra's.
+- An applied chat proposal keeps its Undo when the conversation is opened again, after a restart too, while the file still holds what Apply wrote and the version before it is kept. A file outside the notes folder, which offered Open only, offers Undo while its tab is open, until Jotra quits. The card says "Applied." and the toast names the file.
+- A chat proposal for a file outside the notes folder whose tab is closed says "Open the file to apply this." with Open, and Apply waits until the file is open.
+- Where you allow a host, the text says what Chat, Rewrite, dictation clean-up and Dictation each send, and that allowing it for Chat or Rewrite also allows it for the other and for clean-up; the app cards in Settings, Apps and in the setup screen say what each app sends.
+- A connected program's `open_in_jotra` or `reveal` call that starts Jotra answers within 5 seconds, where it could wait 30, and the file opens once Jotra is up.
+- The Activity panel says whether a program's `today` call found today's file, made it or added to it, where every such call read as used.
+- A connected program's write answers, and the `--json` answers of `jotra append` and `jotra today --append`, carry `version_kept`, which says whether Jotra kept the replaced text as a version; a program is told versions are kept up to 2 MB, where it was told every write's replaced text is kept.
+- On Linux, making Jotra the default app for Source code covers JSX and Swift files where the system's MIME database has those types.
+
+### Fixed
+
+- Switching back to a long Markdown tab with code, tables or math could put the view a line or more from where it was; it comes back at the same place now.
+- Cmd+S (Ctrl+S on Windows and Linux) pressed while an autosave was being written showed Saved in the status bar before the text you saved reached the file; Saved waits for that write now.
+- The fold chevron of a right-to-left heading sat on its left; it sits on the right now.
+- When the diagram renderer did not load, a Mermaid diagram in Inline said "This diagram has an error." until its text changed; it says "The diagram renderer did not load." now and is tried again on a later scroll or edit.
+- Switching between light and dark made a Mermaid diagram in Inline change height once while it was drawn again; it keeps its height now.
+- After a tab was dragged to the other pane, the next Enter or Space on a tab did nothing; it selects the tab now. The divider between split panes told a screen reader it moves from 15 to 85 percent while the panes stop at 20 and 80; it says 20 to 80 now.
+- In a large file, Enter in Find held up the window while it read up to a far match, and Replace All read the whole file again; for plain text, both use the matches Find has counted now.
+- With Whole word on, an edit in a line over 64 KB made Find read the line again from its start; it reads only around the edit now.
+- A misspelling with a capital first letter, such as Teh, gets its lowercase form's corrections first now, capitalised, as in The, and the spelling review no longer fixes a capitalised word whose only correction is a name.
+- A UTF-8 file with one damaged byte opened in a guessed encoding, which garbled its other accented letters; the tab says it is not UTF-8 text now and points to the encoding in the status bar.
+- A file that starts with a byte order mark and holds NUL characters opened as text; it is handled as a binary file now.
+- A restored tab whose large file was on a drive that was not connected at launch opened without asking once the drive was back; it asks first now, as for any file over that size.
+- A connected program's write to a file in another encoding, such as Windows-1252, was saved as UTF-8, and the file's tab then reloaded garbled; the write keeps the file's encoding now, and one the encoding cannot hold is refused.
+- Rename with Update links left the links in a file in another encoding unchanged; it updates them and keeps the file's encoding now.
+- After an internal error on a background task, saving and closing tabs failed until Jotra restarted; they keep working now.
+- Shortly after launch, Jotra could stop responding for a few seconds while it compacted a large database; the compaction gives way to the app's own work now.
+- When the version history was over its size limit, it could drop the text a file held before your latest editing session while newer versions from that session stayed; that text goes only after them now.
+- Moving the notes folder could leave full copies in the new folder when the move failed at its last step, and leave Jotra on the emptied old folder when it could not switch to the new one; a failed move now puts back every file it had finished moving, and the old folder stays the notes folder.
+- On Windows, renaming or creating a file, or moving the notes folder to another drive, failed at once when another program, such as a virus scanner, had the file open; it is tried again for a moment now, as a save is.
+- On FAT, exFAT and HFS+ drives, an edit another program made to an open file that kept its size and landed inside one tick of the drive's clock went unnoticed, by the watcher and on switching back to the tab; Jotra reads the file to check now.
+- On macOS, when the watcher for a newly added folder failed to start, Jotra stopped seeing changes other programs made in every watched folder; the running watcher keeps going now, and the new folder is checked at intervals until its watcher starts.
+- A file outside the notes folder in another encoding, such as Windows-1252, could not go to Chat: the send was refused as not text. It is sent now, Apply on its proposal writes it, and Undo puts back the file's bytes with their line endings and byte order mark.
+- A chat proposal for an attached file whose name holds a double quote, an `&` or a line break could miss that file; it names the file now.
+- For an https address on your local network with a saved API key, the consent text in Chat, Rewrite and Settings left out that the key goes with the text; it says so now.
+- Opening the chat pane could bring up the system's password prompt for the saved API key; the pane no longer reads the key as it opens.
+- A local runtime that requires its own API key, as Jan can, read as not running; it reads as running now, and the connection line says it asks for a key, which Jotra does not send to a server on this computer.
+- On macOS 26, a Rewrite on Apple Intelligence that stopped answering ran until Discard; after 2 minutes without an answer it ends with "The on-device model stopped answering. Try again."
+- A config.toml carried over from a Mac with Apple Intelligence as the provider left the provider list in Settings with nothing chosen on a machine without it; the list shows that provider now, and the connection line says why this machine cannot use it.
+- Choosing a folder in the graph's legend left a file it fades chosen, so Enter opened a file drawn faint; that file is no longer chosen. A file the graph could not open closed the graph; the graph stays up now and says what went wrong.
+- A search of Jotra's folder showed Arabic in its results without the harakat and with letter variants respelled, and marked nothing for a Chinese, Japanese or Korean query under three characters; results show the line as written now, with each match marked.
+- A search of Jotra's folder for one Chinese, Japanese or Korean character found nothing; it finds the files that hold it now.
+- A text search in Search Everywhere stopped one running in the sidebar's search field, and the other way round; each stops only its own earlier search now.
+- A text search in Search Everywhere waited for every pending save, so a save to a network share that stopped answering kept it from showing results; it waits a second at most now and searches what is on disk.
+- A save that failed on a full disk says the disk is full now, and when the setup screen cannot save its answers, the line under Continue says why: the settings folder cannot be written, the disk is full, or the disk stopped responding.
+- With a syntax error in config.toml, the app started on the default notes folder and the `jotra` command wrote into it; both use the folder the file names now.
+- After a hand edit of config.toml, the notice about values Jotra could not use kept naming the earlier ones when a reload stopped on another; it names the current ones now.
+- A setting changed just before quitting could be lost; it is written before Jotra quits now.
+- Quitting while a save could not finish, as on a network share that stopped answering, could lose the text that save held; Jotra keeps it before it quits now.
+- Move… in Settings, General, Folder said "Could not move the folder" for every refusal; it says why now.
+- When Settings could not save a changed Show and hide Jotra or quick capture shortcut, the system kept the new keys while the settings kept the old ones; the system goes back to the old keys now.
+- A quick capture shortcut set in config.toml to the keys of Show and hide Jotra was reported as taken by another app; Settings, Shortcuts says Show and hide Jotra uses this shortcut now.
+- When a command and a command of an app that is off had the same shortcut, the shortcut could run the one that is off; it runs the other now.
+- Text typed in the quick capture note and not yet added was lost at quit; the note shows it again after the next launch.
+- Open at login follows a hand edit of `general.launch_at_login` in config.toml now, and a change to the login item in the system's settings shows in Open at login from the next launch.
+- On macOS, turning on Open at login in a Jotra opened from a disk image made a login item that started nothing once the image was ejected; the choice is kept now, and the login item is made when Jotra runs from where it is installed.
+- On macOS, Window > Zoom beeped and left the window as it was; it maximizes and restores the window now.
+- A menu item chosen while Jotra was still starting, such as one under Edit, Transform, did nothing; it runs once Jotra is ready now.
+- When more notices arrived than fit, an error could be pushed out before it was read; notices that are not errors make room first now.
+- Files hidden with Remove from Recent or Clear Recent came back when Jotra quit while the Undo toast showed; they stay hidden now.
+- While an update notice was on screen, the background update check could make Install do nothing for a few seconds; the check is skipped while a notice shows now.
+- Log lines that carried an error's own text could still name a file by its full path; such a path is cut to the file name now.
+- A program allowed to write could write inside `.obsidian`, `.git` and other folders Jotra skips, or under a temporary file name; such a write is refused now with nothing written.
+- With Ask first on, a write from Codex waited up to 5 minutes for an answer, past the 60 seconds Codex waits for a call; Codex's writes wait under a minute now.
+- A write held for your answer under Ask first was discarded when you opened a dialog of your own meanwhile; it is asked again once that dialog is answered.
+- `jotra --wait` on a file Jotra would not open, such as a binary or oversized file, and on a file whose tab was renamed, waited until Jotra quit; the first returns at once now, and the second follows the renamed tab.
+- `jotra new` wrote piped text with LF line endings, and two at once with the same text landed in one file; the file keeps the text's line endings now, and each gets a file of its own.
+- `jotra append` with blank piped text created an empty file under a name no file had; it creates nothing now.
+- On Linux, Settings, Integrations, Terminal command in a deb install looked for `/usr/local/bin/jotra` and said the command was missing; it shows the `/usr/bin/jotra` the package installs now.
+- On Linux, the `jotra` command that Settings installs from an AppImage could not start Jotra to open a file; it starts the AppImage Jotra last ran from now.
+- When OpenSSL runs in FIPS mode, `install.sh` reported that the release signature did not match Jotra's release key; it asks for minisign now.
 
 ## [1.0.1] - 2026-10-27
 
