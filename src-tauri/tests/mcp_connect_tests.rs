@@ -281,17 +281,18 @@ fn a_server_that_never_answers_is_stopped_at_the_deadline() {
 }
 
 #[cfg(unix)]
-mod a_clients_own_command {
-    use std::os::unix::fs::PermissionsExt;
+#[path = "support/executable.rs"]
+mod executable;
 
+#[cfg(unix)]
+mod a_clients_own_command {
     use super::*;
     use jotra_tauri_lib::commands::mcp_connect::{add_with_client_inner, find_program};
 
     /// A folder holding an executable `name` that runs `body`.
     fn program(folder: &Path, name: &str, body: &str) -> PathBuf {
         let path = folder.join(name);
-        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).expect("script");
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        executable::write_executable(&path, &format!("#!/bin/sh\n{body}\n"));
         path
     }
 
