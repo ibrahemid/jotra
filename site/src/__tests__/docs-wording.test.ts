@@ -58,6 +58,13 @@ describe('docs and guide sentences checked against the app', () => {
     expect(guide).toContain(
       'A program that starts the server with <code>JOTRA_NOTES_DIR</code> naming another folder writes there with no version kept.',
     );
+    expect(read('crates', 'jotra-mcp', 'src', 'server.rs')).toContain(
+      'This server keeps no versions: a write replaces the text for good.',
+    );
+    expect(page('docs', 'apps.astro')).toContain("a write to a file outside Jotra's folder keeps no version.");
+    expect(read('docs', 'FEATURES.md')).toContain(
+      "a server started with `JOTRA_NOTES_DIR` naming a folder outside Jotra's keeps none, and its instructions and write tools say so.",
+    );
   });
 
   it('quotes the Markdown opens in setting by the title Settings shows', () => {

@@ -34,7 +34,7 @@ approve the program there. Until then no tool call is answered.";
 /// The environment `jotra mcp` reads, printed after its help.
 pub const ENV_HELP: &str = "\
 Environment:
-  JOTRA_NOTES_DIR  The folder to read, overriding the setting.
+  JOTRA_NOTES_DIR  The folder to read and write, overriding the setting.
   JOTRA_DATA_DIR   The folder holding jotra.db and config.toml.";
 
 /// The app's notes folder, resolved from its settings at every write the

@@ -281,7 +281,7 @@ async fn a_served_session_writes_the_note_the_client_named() {
     let (read_half, mut writer) = tokio::io::split(client);
     let mut reader = BufReader::new(read_half).lines();
 
-    call(
+    let initialized = call(
         &mut writer,
         &mut reader,
         serde_json::json!({
@@ -301,6 +301,21 @@ async fn a_served_session_writes_the_note_the_client_named() {
         serde_json::json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }),
     )
     .await;
+    let instructions = initialized["result"]["instructions"]
+        .as_str()
+        .expect("instructions");
+    let ceiling = jotra_core::note_history::MAX_NOTE_BYTES;
+    assert!(
+        instructions.contains(&format!(
+            "Jotra keeps the text a write replaces as a version, up to {} MB ({ceiling} bytes).",
+            ceiling / (1024 * 1024)
+        )),
+        "{instructions}"
+    );
+    assert!(
+        instructions.contains("a replaced text over that size"),
+        "{instructions}"
+    );
 
     let read = call(
         &mut writer,
@@ -358,6 +373,104 @@ async fn a_served_session_writes_the_note_the_client_named() {
         .as_str()
         .expect("a path")
         .ends_with("Launch.md"));
+    assert_eq!(receipt["version_kept"], serde_json::Value::Bool(true));
+
+    drop(writer);
+    drop(reader);
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(10), served).await;
+}
+
+#[tokio::test]
+async fn a_server_on_a_folder_apart_from_the_apps_says_and_answers_that_it_keeps_no_version() {
+    let fixture = fixture();
+    let app_folder = tempfile::TempDir::new().expect("the app's folder");
+    approved_host(&fixture);
+    let jotra_dir = fixture.db.parent().expect("the data folder");
+    let host = ToolHost::open(
+        &fixture.notes,
+        &fixture.db,
+        jotra_dir,
+        Box::new(FixedAppFolder(app_folder.path().to_path_buf())),
+        Box::new(ConfigGate::new(jotra_dir)),
+    )
+    .expect("host");
+
+    let (client, server) = tokio::io::duplex(256 * 1024);
+    let served = tokio::spawn(jotra_mcp::server::serve_on(host, Dialect::Current, server));
+
+    let (read_half, mut writer) = tokio::io::split(client);
+    let mut reader = BufReader::new(read_half).lines();
+
+    let initialized = call(
+        &mut writer,
+        &mut reader,
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": PROTOCOL_VERSION,
+                "capabilities": {},
+                "clientInfo": { "name": "Test Client", "version": "1.0.0" }
+            }
+        }),
+    )
+    .await;
+    send(
+        &mut writer,
+        serde_json::json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }),
+    )
+    .await;
+    let no_versions = "This server keeps no versions: a write replaces the text for good.";
+    let instructions = initialized["result"]["instructions"]
+        .as_str()
+        .expect("instructions");
+    assert!(instructions.contains(no_versions), "{instructions}");
+    assert!(!instructions.contains("Jotra keeps"), "{instructions}");
+
+    let listed = call(
+        &mut writer,
+        &mut reader,
+        serde_json::json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" }),
+    )
+    .await;
+    let tools = listed["result"]["tools"].as_array().expect("the tools");
+    for name in ["write_note", "append_note", "replace_in_note"] {
+        let tool = tools
+            .iter()
+            .find(|tool| tool["name"] == name)
+            .unwrap_or_else(|| panic!("{name} is listed"));
+        let description = tool["description"].as_str().expect("a description");
+        assert!(description.contains(no_versions), "{name}: {description}");
+        assert!(
+            !description.contains("Jotra keeps"),
+            "{name}: {description}"
+        );
+    }
+
+    let appended = call(
+        &mut writer,
+        &mut reader,
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "append_note",
+                "arguments": { "path": "Launch.md", "text": "one more line" }
+            }
+        }),
+    )
+    .await;
+    let receipt: serde_json::Value = serde_json::from_str(
+        appended["result"]["content"][0]["text"]
+            .as_str()
+            .expect("one text block"),
+    )
+    .expect("json");
+    assert_eq!(receipt["changed"], serde_json::Value::Bool(true));
+    assert_eq!(receipt["version_kept"], serde_json::Value::Bool(false));
+    assert!(!jotra_dir.join("history.db").exists());
 
     drop(writer);
     drop(reader);
@@ -558,6 +671,48 @@ async fn an_unread_note_is_refused_with_how_to_go_on_and_an_overwrite_lands() {
     drop(writer);
     drop(reader);
     let _ = tokio::time::timeout(std::time::Duration::from_secs(10), served).await;
+}
+
+#[tokio::test]
+async fn an_overwrite_answers_a_version_kept_up_to_the_ceiling_and_none_past_it() {
+    let fixture = fixture();
+    let ceiling = jotra_core::note_history::MAX_NOTE_BYTES as usize;
+    std::fs::write(fixture.notes.join("At.md"), "a".repeat(ceiling)).expect("a file at it");
+    std::fs::write(fixture.notes.join("Over.md"), "a".repeat(ceiling + 1)).expect("one past it");
+    let (mut writer, mut reader, _) = session(approved_host(&fixture)).await;
+
+    for (id, path, kept) in [(2, "At.md", true), (3, "Over.md", false)] {
+        let written = call(
+            &mut writer,
+            &mut reader,
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "tools/call",
+                "params": {
+                    "name": "write_note",
+                    "arguments": { "path": path, "content": "short\n", "overwrite": true }
+                }
+            }),
+        )
+        .await;
+        let receipt: serde_json::Value = serde_json::from_str(
+            written["result"]["content"][0]["text"]
+                .as_str()
+                .expect("one text block"),
+        )
+        .expect("json");
+        assert_eq!(receipt["changed"], serde_json::Value::Bool(true), "{path}");
+        assert_eq!(
+            receipt["version_kept"],
+            serde_json::Value::Bool(kept),
+            "{path}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(fixture.notes.join(path)).expect("read it back"),
+            "short\n"
+        );
+    }
 }
 
 /// Opens a session as `Test Client` and returns the two halves.

@@ -95,9 +95,20 @@ describe("nothing is sent until every blocker is cleared", () => {
     await runRewriteAction("polish");
     const request = mocks.requestConfirm.mock.calls[0][0];
     expect(request.title).toContain("api.deepseek.com");
+    expect(request.message).toBe(
+      "The text you rewrite and any instruction you type for it are sent with your API key. Jotra also sends the key on its own to check the host is reachable. The check sends no text. Send allows this host from now on for Chat and dictation clean-up too, when they are on. Chat sends your messages, the conversation's earlier messages, and the text of each file it can read, the file in front included. It names a file in your folder by its path there, and a file outside your folder by its name and the name of the folder that holds it. Dictation clean-up sends the text you dictate.",
+    );
     expect(request.defaultAction).toBe("cancel");
     expect(mocks.consentHost).toHaveBeenCalledTimes(1);
     expect(mocks.start).toHaveBeenCalledTimes(1);
+  });
+
+  it("says on the sheet that Send allows the host for Chat and dictation clean-up too, and what each sends", async () => {
+    mocks.endpointState.mockResolvedValue(endpoint({ is_consented: false }));
+    await runRewriteAction("polish");
+    expect(mocks.requestConfirm.mock.calls[0][0].message).toContain(
+      "Send allows this host from now on for Chat and dictation clean-up too, when they are on. Chat sends your messages, the conversation's earlier messages, and the text of each file it can read, the file in front included. It names a file in your folder by its path there, and a file outside your folder by its name and the name of the folder that holds it. Dictation clean-up sends the text you dictate.",
+    );
   });
 
   it("sends nothing when the user declines", async () => {
@@ -156,7 +167,9 @@ describe("nothing is sent until every blocker is cleared", () => {
     expect(mocks.requestConfirm).toHaveBeenCalledTimes(1);
     const sheet = mocks.requestConfirm.mock.calls[0][0];
     expect(sheet.title).toBe("Send text to api.deepseek.com?");
-    expect(sheet.message).toContain("the whole document (120 characters)");
+    expect(sheet.message).toBe(
+      "No text is selected, so the whole document (120 characters) and any instruction you type for it are sent with your API key. Jotra also sends the key on its own to check the host is reachable. The check sends no text. Send allows this host from now on for Chat and dictation clean-up too, when they are on. Chat sends your messages, the conversation's earlier messages, and the text of each file it can read, the file in front included. It names a file in your folder by its path there, and a file outside your folder by its name and the name of the folder that holds it. Dictation clean-up sends the text you dictate.",
+    );
     expect(mocks.consentHost).toHaveBeenCalledTimes(1);
     expect(mocks.start).toHaveBeenCalledTimes(1);
   });
@@ -244,7 +257,7 @@ describe("nothing is sent until every blocker is cleared", () => {
     mocks.consentHost.mockResolvedValue(endpoint({ ...lan, is_consented: true }));
     await runRewriteAction("polish");
     expect(mocks.requestConfirm.mock.calls[0][0].message).toBe(
-      "The text you rewrite is sent to this address on your local network with your API key. Jotra also sends the key on its own to check the address is reachable. The check sends no text.",
+      "The text you rewrite and any instruction you type for it are sent to this address on your local network with your API key. Jotra also sends the key on its own to check the address is reachable. The check sends no text. Send allows this host from now on for Chat and dictation clean-up too, when they are on. Chat sends your messages, the conversation's earlier messages, and the text of each file it can read, the file in front included. It names a file in your folder by its path there, and a file outside your folder by its name and the name of the folder that holds it. Dictation clean-up sends the text you dictate.",
     );
   });
 

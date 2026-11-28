@@ -131,6 +131,7 @@ pub enum Command {
         json: bool,
     },
     /// Add piped stdin to the end of a file, keeping a version of what it held
+    /// when the file is in the app's notes folder
     Append {
         /// A path, or the name of a file in your folder; a name nothing has
         /// yet is created

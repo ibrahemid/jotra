@@ -251,16 +251,37 @@ fn receipt_outcome(json: bool, receipt: &jotra_core::notes::host::WriteReceipt) 
                 "bytes": receipt.bytes,
                 "hash": receipt.hash,
                 "changed": receipt.changed,
+                "version_kept": receipt.version_kept,
             })
         ));
     }
     Outcome::ok(format!("{}\n", receipt.path))
 }
 
+/// The receipt for blank text appended to `name`, which no file has: the file
+/// the name would be created as, holding nothing, with nothing written.
+fn unwritten_receipt(
+    host: &NoteHostImpl<'_>,
+    name: &str,
+) -> Option<jotra_core::notes::host::WriteReceipt> {
+    let (stem, extension) =
+        jotra_core::notes::requested_note_name(name, host.default_extension().as_str())?;
+    Some(jotra_core::notes::host::WriteReceipt {
+        path: jotra_storage::notes_index::index_key(
+            &host.notes_root().join(format!("{stem}.{extension}")),
+        ),
+        bytes: 0,
+        hash: jotra_core::hash::sha256_hex(b""),
+        changed: false,
+        version_kept: false,
+    })
+}
+
 /// `jotra append <file>`: piped text added to the end of the file.
 ///
 /// A name no file has yet is created in the notes folder holding the text, so
-/// a script appending to one log needs no first step.
+/// a script appending to one log needs no first step. Blank text creates
+/// nothing, as it adds nothing to a file that is there.
 pub fn append(arg: &str, json: bool, ctx: &Context) -> Outcome {
     let text = match piped("append", ctx) {
         Ok(text) => text,
@@ -273,7 +294,12 @@ pub fn append(arg: &str, json: bool, ctx: &Context) -> Outcome {
     let file = match resolve_file(arg, ctx) {
         Ok(file) => file,
         Err(_) if is_bare_name(arg) => {
-            let entry = jotra_core::capture::capture_entry(text).unwrap_or_default();
+            let Some(entry) = jotra_core::capture::capture_entry(text) else {
+                return match unwritten_receipt(&host, arg) {
+                    Some(receipt) => receipt_outcome(json, &receipt),
+                    None => Outcome::failed(host_failure(&HostError::NameEmpty, ctx)),
+                };
+            };
             let content = jotra_core::capture::append_entry("", &entry);
             return match host.create_note(arg, &content, WriteOrigin::Cli) {
                 Ok(receipt) => receipt_outcome(json, &receipt),
@@ -333,10 +359,10 @@ pub fn today(append: bool, open: bool, json: bool, ctx: &Context) -> Outcome {
             Err(error) => return Outcome::failed(plain_storage_reason(&error)),
         };
         let attempt = match (at, text) {
-            (TodaysFileAt::Existing(path), None) => Ok((path, false, false)),
+            (TodaysFileAt::Existing(path), None) => Ok((path, false, false, false)),
             (TodaysFileAt::Existing(path), Some(text)) => host
                 .append_note(&path.to_string_lossy(), text, WriteOrigin::Cli)
-                .map(|receipt| (path, false, receipt.changed)),
+                .map(|receipt| (path, false, receipt.changed, receipt.version_kept)),
             (TodaysFileAt::Missing(path), text) => {
                 let name = path
                     .file_name()
@@ -348,7 +374,14 @@ pub fn today(append: bool, open: bool, json: bool, ctx: &Context) -> Outcome {
                     .unwrap_or_default();
                 let changed = !entry.is_empty();
                 host.create_note(&name, &entry, WriteOrigin::Cli)
-                    .map(|receipt| (PathBuf::from(receipt.path), true, changed))
+                    .map(|receipt| {
+                        (
+                            PathBuf::from(receipt.path),
+                            true,
+                            changed,
+                            receipt.version_kept,
+                        )
+                    })
             }
         };
         match attempt {
@@ -360,7 +393,7 @@ pub fn today(append: bool, open: bool, json: bool, ctx: &Context) -> Outcome {
             Err(error) => return Outcome::failed(host_failure(&error, ctx)),
         }
     }
-    let Some((path, created, changed)) = written else {
+    let Some((path, created, changed, version_kept)) = written else {
         return Outcome::failed(
             "today's file was made by something else at the same moment; run it again".to_string(),
         );
@@ -372,6 +405,7 @@ pub fn today(append: bool, open: bool, json: bool, ctx: &Context) -> Outcome {
                 "note": path.to_string_lossy(),
                 "created": created,
                 "changed": changed,
+                "version_kept": version_kept,
             })
         ))
     } else {

@@ -33,7 +33,7 @@ use crate::buffer_store::{dataless_flags, read_disk_state, read_disk_state_and_b
 use crate::database::migrations::binary_schema_version;
 use crate::errors::StorageError;
 use crate::guarded::{
-    create_note_guarded, keep_versions, write_note_guarded, ConflictPolicy, CreateNote, DiskRead,
+    create_note_guarded, history_hook, write_note_guarded, ConflictPolicy, CreateNote, DiskRead,
     GuardedWrite, TakenName, WriteCapture,
 };
 use crate::note_history::NoteHistoryStore;
@@ -69,6 +69,13 @@ pub struct NoteHostImpl<'a> {
 struct Reviewer<'a> {
     review: &'a dyn WriteReview,
     program: String,
+}
+
+/// A guarded write that landed, and what the version store kept of it.
+struct LandedWrite {
+    outcome: crate::guarded::WriteOutcome,
+    /// The version store holds what the write replaced.
+    version_kept: bool,
 }
 
 impl std::fmt::Debug for NoteHostImpl<'_> {
@@ -319,6 +326,9 @@ impl<'a> NoteHostImpl<'a> {
     /// the compare and the rename, and no ignore stamp, so the running app
     /// hears the write through its folder watcher as it hears any other
     /// program's (ADR-033).
+    ///
+    /// Answers the outcome and whether the version store holds what the
+    /// write replaced.
     fn write_guarded(
         &self,
         file: &Path,
@@ -327,7 +337,7 @@ impl<'a> NoteHostImpl<'a> {
         on_disk: Option<DiskState>,
         on_conflict: ConflictPolicy,
         origin: WriteOrigin,
-    ) -> Result<crate::guarded::WriteOutcome, StorageError> {
+    ) -> Result<LandedWrite, StorageError> {
         if let Some(history) = self.history {
             // The capture after the write finds the note by its path, so a note
             // renamed since the store last saw it is moved to its new path
@@ -340,8 +350,14 @@ impl<'a> NoteHostImpl<'a> {
                 );
             }
         }
-        let keep = self.history.map(keep_versions);
-        write_note_guarded(
+        let replaced_kept = std::cell::Cell::new(false);
+        let keep = self.history.map(|store| {
+            let replaced_kept = &replaced_kept;
+            move |capture: WriteCapture<'_>| {
+                replaced_kept.set(history_hook(store, capture).replaced);
+            }
+        });
+        let outcome = write_note_guarded(
             GuardedWrite {
                 target: file,
                 bytes,
@@ -356,7 +372,11 @@ impl<'a> NoteHostImpl<'a> {
                 lock: self.write_lock.as_ref(),
             },
             None,
-        )
+        )?;
+        Ok(LandedWrite {
+            outcome,
+            version_kept: replaced_kept.get(),
+        })
     }
 
     /// The digest a write is judged against, settled before the file is asked
@@ -477,7 +497,10 @@ impl<'a> NoteHostImpl<'a> {
             ConflictPolicy::RefuseOnly,
             origin.clone(),
         ) {
-            Ok(outcome) => {
+            Ok(LandedWrite {
+                outcome,
+                version_kept,
+            }) => {
                 let key = notes_index::index_key(file);
                 self.saw(&key, outcome.disk_state.hash);
                 Ok(Some(WriteReceipt {
@@ -485,6 +508,7 @@ impl<'a> NoteHostImpl<'a> {
                     bytes: outcome.disk_state.size,
                     hash: digest_hex(outcome.disk_state.hash),
                     changed: true,
+                    version_kept,
                 }))
             }
             // A change the person applied is the change they saw; built again
@@ -550,7 +574,10 @@ impl<'a> NoteHostImpl<'a> {
             ConflictPolicy::RefuseOnly,
             origin.clone(),
         ) {
-            Ok(outcome) => {
+            Ok(LandedWrite {
+                outcome,
+                version_kept,
+            }) => {
                 let key = notes_index::index_key(file);
                 self.saw(&key, outcome.disk_state.hash);
                 Ok(Some(PassageReceipt {
@@ -560,6 +587,7 @@ impl<'a> NoteHostImpl<'a> {
                         hash: digest_hex(outcome.disk_state.hash),
                         changed: outcome.decision
                             != jotra_core::notes::guard::SaveDecision::AlreadyIdentical,
+                        version_kept,
                     },
                     line: replaced.line,
                 }))
@@ -958,7 +986,10 @@ impl NoteHost for NoteHostImpl<'_> {
             }),
             None => on_disk,
         };
-        let outcome = self
+        let LandedWrite {
+            outcome,
+            version_kept,
+        } = self
             .write_guarded(
                 &file,
                 &written,
@@ -979,6 +1010,7 @@ impl NoteHost for NoteHostImpl<'_> {
             // alone. Reporting that as a write is what lets a caller tell
             // somebody their change landed when nothing happened.
             changed: outcome.decision != jotra_core::notes::guard::SaveDecision::AlreadyIdentical,
+            version_kept,
         })
     }
 
@@ -1050,7 +1082,10 @@ impl NoteHost for NoteHostImpl<'_> {
             },
             None => on_disk,
         };
-        let outcome = self
+        let LandedWrite {
+            outcome,
+            version_kept,
+        } = self
             .write_guarded(
                 &file,
                 &written,
@@ -1066,6 +1101,7 @@ impl NoteHost for NoteHostImpl<'_> {
             bytes: outcome.disk_state.size,
             hash: digest_hex(outcome.disk_state.hash),
             changed: outcome.decision != jotra_core::notes::guard::SaveDecision::AlreadyIdentical,
+            version_kept,
         })
     }
 
@@ -1097,6 +1133,7 @@ impl NoteHost for NoteHostImpl<'_> {
                 bytes: state.size,
                 hash: digest_hex(state.hash),
                 changed: false,
+                version_kept: false,
             });
         };
         for _ in 0..APPEND_ATTEMPTS {
@@ -1199,6 +1236,7 @@ impl NoteHost for NoteHostImpl<'_> {
             hash: digest_hex(state.hash),
             // A note that did not exist a moment ago holds new bytes.
             changed: true,
+            version_kept: false,
         })
     }
 

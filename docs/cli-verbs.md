@@ -28,7 +28,9 @@ so a configured folder that is not there is still the folder named, and the
 verb that needs it says it could not be read.
 
 The index is opened read-only. The command runs no migration, writes no row and
-creates no database. Reading a WAL database does make SQLite create the `-shm`
+creates no database. Only the app builds the index, so on a machine where Jotra
+has not run, `links`, `backlinks`, `properties`, `tags` and `search` exit 1 and
+say to open Jotra once. Reading a WAL database does make SQLite create the `-shm`
 and `-wal` companions when they are absent; no frame is written into either.
 
 Link resolution is `jotra_core::notes::links` reached through `jotra-storage`, the
@@ -105,7 +107,12 @@ until Connected programs is on in Settings, Apps and the client is approved
 there. `jotra mcp --help` prints its usage. Started as `writ mcp`, the server
 names itself `writ` and lists the tool `open_in_writ`, so a program registered
 under that name keeps its approvals; under any other name it is `jotra` with
-`open_in_jotra`. Both accept either tool name.
+`open_in_jotra`. Both accept either tool name. A write to a file in the app's
+notes folder keeps the text it replaced as a version, up to 2 MB, and each
+write answers `version_kept`: false for a new file, a write that leaves the
+file as it was, a replaced text over 2 MB, or a version the store could not
+keep. With `JOTRA_NOTES_DIR` naming a folder outside it nothing is kept, and
+the server's instructions and write tools say so.
 
 ## Exit codes
 
@@ -301,20 +308,26 @@ A `<folder>` is matched against each path relative to the notes folder, so
 
 ```json
 {"note": "/Users/x/Jotra/Plan.txt", "bytes": 32,
- "hash": "<sha-256 of the file's bytes>", "changed": true}
+ "hash": "<sha-256 of the file's bytes>", "changed": true, "version_kept": true}
 ```
 
 `changed` is `false` when the piped text held nothing but blank space and
-nothing was written.
+nothing was written. A name no file has is then not created: `note` is the
+path it would have and `bytes` is 0. `version_kept` is whether the text the
+append replaced was kept as a version, which happens only for a file in the
+app's notes folder holding 2 MB or less; a new file has no earlier text to
+keep.
 
 ### `jotra today --json`
 
 ```json
-{"note": "/Users/x/Jotra/2026-10-15.txt", "created": false, "changed": true}
+{"note": "/Users/x/Jotra/2026-10-15.txt", "created": false, "changed": true,
+ "version_kept": true}
 ```
 
 `created` is whether this run made the day's file; `changed` whether
-`--append` added anything.
+`--append` added anything; `version_kept` whether the text it replaced was
+kept as a version, as for `jotra append`.
 
 ### `jotra open --json`
 
@@ -344,7 +357,8 @@ what the file held, so Revert To in Jotra can put it back. A file outside the
 app's notes folder keeps no version, as in the app. A bare name no file has yet
 is created in the notes folder holding the text. `today --append` does the same
 to the day's file, `<yyyy-mm-dd>.<ext>`, found and minted by the rule the
-window's Today's File uses.
+window's Today's File uses. Blank text adds nothing: `append` then creates no
+file, and `today` still makes the day's file.
 
 `new` with piped stdin creates the file holding the text as piped.
 
