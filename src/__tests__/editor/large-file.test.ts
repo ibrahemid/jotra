@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { EditorState, Text } from "@codemirror/state";
 import {
   HIGHLIGHT_LINE_LIMIT,
@@ -7,6 +7,7 @@ import {
   WRAP_LINE_LIMIT,
   editorModeForContent,
   editorTierForContent,
+  editorTierForDocument,
   featuresFor,
   hasLongLines,
   longestLine,
@@ -123,6 +124,40 @@ describe("editorTierForContent", () => {
   it("treats text in hand over the threshold as large whatever the row says", () => {
     const grown = "y".repeat(THRESHOLD_NORMAL_BYTES + 1);
     expect(editorTierForContent(buffer({ size_bytes: 1024 }), grown).mode.kind).toBe("LargeFile");
+  });
+});
+
+describe("editorTierForDocument", () => {
+  it("gives the mode the document's text gives, reading it line by line", () => {
+    const cases: Array<[Partial<BufferDocument>, string]> = [
+      [{}, "short\nlines"],
+      [{}, ["short", "x".repeat(MAX_NORMAL_LINE_LENGTH + 10), "end"].join("\n")],
+      [{}, ["a", "z".repeat(WRAP_LINE_LIMIT + 10)].join("\n")],
+      [{ size_bytes: THRESHOLD_NORMAL_BYTES + 1 }, "small now"],
+      [{ size_bytes: 1024 }, "y".repeat(THRESHOLD_NORMAL_BYTES + 1)],
+      [{ read_only: true }, "bytes"],
+    ];
+    for (const [row, text] of cases) {
+      const doc = Text.of(text.split("\n"));
+      const fromText = editorTierForContent(buffer(row), text);
+      const fromDoc = editorTierForDocument(buffer(row), doc);
+      expect(fromDoc.mode).toEqual(fromText.mode);
+      expect(featuresFor(fromDoc.mode, fromDoc.longest)).toEqual(featuresFor(fromText.mode, fromText.longest));
+    }
+  });
+
+  it("builds no string of the whole document", () => {
+    const doc = Text.of(Array.from({ length: 20_000 }, (_, i) => `line ${i}`));
+    const whole = vi.spyOn(Text.prototype, "toString");
+    const slices = vi.spyOn(Object.getPrototypeOf(doc) as Text, "sliceString");
+    try {
+      expect(editorTierForDocument(buffer(), doc)).toEqual({ mode: { kind: "Normal" }, longest: 10 });
+      expect(whole).not.toHaveBeenCalled();
+      expect(slices).not.toHaveBeenCalled();
+    } finally {
+      whole.mockRestore();
+      slices.mockRestore();
+    }
   });
 });
 

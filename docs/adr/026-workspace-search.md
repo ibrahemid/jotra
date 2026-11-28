@@ -78,10 +78,12 @@ grep always walks with the full nested policy.
 - The name index is an in-memory `WorkspaceIndex` in `AppState`, one relative
   path plus a filename offset per entry, capped at 200,000 files. Past the cap it
   is marked truncated and the UI says so.
-- A grep is cancellable: `AppState` holds a `search_generation` counter that each
-  content-search call bumps and captures, and the walker stops at the next check
-  when a newer query has superseded it. In-flight batches from a stale generation
-  are discarded on the frontend by their generation stamp.
+- A grep is cancellable: `AppState` holds a `search_generations` counter per
+  lane (Search Everywhere, the sidebar's search field) that each content-search
+  call from that lane bumps and captures, and the walker stops at the next check
+  when a newer query from the same lane has superseded it. A query in one lane
+  never stops the other's walk. In-flight batches from a stale generation are
+  discarded on the frontend by their lane's generation stamp.
 - Batches carry a `GrepOutcome` on the final batch (`hit_count`, `files_scanned`,
   `truncated`, `cancelled`) so the UI is honest about caps and never presents a
   capped result set as complete.

@@ -58,11 +58,28 @@ export const AUDIT_FIGURES: Readonly<Record<string, Partial<Record<MetricKey, nu
 export const BUDGETS: Readonly<Record<string, Record<MetricKey, number>>>;
 export const TOGGLE_BUDGETS: Readonly<{ coldP95Ms: number; warmP95Ms: number }>;
 
+/** One editor's selection as the page measured it, in client pixels. */
+export interface SelectionMeasure {
+  wraps: boolean;
+  column: { left: number; right: number };
+  /** The shown layers that hold a selection piece. */
+  layers: number;
+  pieces: readonly { left: number; right: number; top: number; bottom: number }[];
+  lines: readonly { top: number; bottom: number; textLeft: number | null; textRight: number | null; slack: number }[];
+}
+export function selectionProblems(editors: readonly SelectionMeasure[]): string[];
+
 export function median(values: readonly number[]): number | null;
 export function percentile(values: readonly number[], p: number): number | null;
 export function maximum(values: readonly number[]): number | null;
 /** The tasks that started at or after `from` and before `to`, in their order. */
 export function filterTasksStartedIn(tasks: readonly LongTask[], from: number, to: number): LongTask[];
+export const IDLE_WINDOW_MS: number;
+export function idleTasks(
+  tasks: readonly LongTask[],
+  keys: readonly { at: number; ms: number }[],
+  windowMs?: number,
+): LongTask[] | null;
 export function overBudget(
   scenarioId: string,
   measured: Measurements,
@@ -70,7 +87,12 @@ export function overBudget(
 ): string[];
 export function formatValue(value: number | null | undefined, unit: "ms" | "MiB"): string;
 
-export const FIND_RATE: Readonly<{ scenarios: readonly string[]; runs: number; budgetMsPerMiB: number }>;
+export const FIND_RATE: Readonly<{
+  scenarios: readonly string[];
+  words: readonly string[];
+  runs: number;
+  budgetMsPerMiB: number;
+}>;
 export const TAB_SWITCH: Readonly<{ scenarios: readonly string[]; other: CorpusSpec; topDriftPx: number }>;
 export const PAIRED_TYPING: Readonly<{ scenario: string; rounds: number; characters: number; bandScale: number }>;
 export const WHOLE_DOCUMENT: Readonly<{ kinds: readonly string[]; minChars: number; share: number }>;

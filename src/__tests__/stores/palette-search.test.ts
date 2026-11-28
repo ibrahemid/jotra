@@ -16,7 +16,7 @@ vi.mock("../../services/tauri", () => ({
   searchNotesByName: vi.fn(async () => []),
 }));
 
-import { paletteSearch } from "../../stores/global/palette-search";
+import { SEARCH_FLUSH_DEADLINE_MS, paletteSearch } from "../../stores/global/palette-search";
 import { createContentProvider } from "../../commands/providers/content-provider";
 import { flushAutosave } from "../../services/autosave";
 
@@ -31,6 +31,26 @@ describe("the one text search entry point (F25)", () => {
     order.length = 0;
     await createContentProvider().query("marzipan", new AbortController().signal, "content");
     expect(order).toEqual(["flush", "search marzipan"]);
+  });
+
+  it("searches what is on disk once a save that never answers reaches the deadline", async () => {
+    vi.useFakeTimers();
+    try {
+      order.length = 0;
+      vi.mocked(flushAutosave).mockImplementationOnce(() => {
+        order.push("flush");
+        return new Promise(() => undefined);
+      });
+      const searched = paletteSearch.text("marzipan");
+      await vi.advanceTimersByTimeAsync(SEARCH_FLUSH_DEADLINE_MS - 1);
+      expect(order).toEqual(["flush"]);
+      await vi.advanceTimersByTimeAsync(1);
+      await searched;
+      expect(order).toEqual(["flush", "search marzipan"]);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("still searches when the flush fails", async () => {

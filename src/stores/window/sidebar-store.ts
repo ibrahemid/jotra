@@ -203,6 +203,7 @@ export function createSidebarStore() {
             );
           },
           controller.signal,
+          "sidebar",
         );
         if (current()) setFolderStatus("done");
       } catch {

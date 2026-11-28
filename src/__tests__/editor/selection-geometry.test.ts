@@ -28,6 +28,7 @@ function line(overrides: Partial<LineMeasure>): LineMeasure {
     wraps: true,
     newline: false,
     newlineWidth: SPACE,
+    extent: { left: -Infinity, right: Infinity },
     emptyStart: null,
     ...overrides,
   };
@@ -112,6 +113,24 @@ describe("piecesForLine", () => {
       COLUMN,
     );
     expect(pieces).toEqual([{ left: 300, right: 900 + SPACE, top: 100, bottom: 124 }]);
+  });
+
+  it("keeps the newline box of the widest line that runs past the column inside the text's extent", () => {
+    const widest = line({
+      selected: [glyphs(300, 900)],
+      newline: true,
+      wraps: false,
+      extent: { left: -Infinity, right: 902 },
+    });
+    expect(piecesForLine(widest, COLUMN)).toEqual([{ left: 300, right: 902, top: 100, bottom: 124 }]);
+    const rtl = line({
+      selected: [glyphs(-200, 498)],
+      newline: true,
+      rtl: true,
+      wraps: false,
+      extent: { left: -201, right: Infinity },
+    });
+    expect(piecesForLine(rtl, COLUMN)).toEqual([{ left: -201, right: 498, top: 100, bottom: 124 }]);
   });
 
   it("paints the visible part of a long line scrolled past the column's start", () => {

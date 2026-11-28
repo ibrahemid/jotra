@@ -22,11 +22,14 @@ import {
   findRate,
   formatValue,
   holdsWholeDocumentCalls,
+  IDLE_WINDOW_MS,
+  idleTasks,
   maximum,
   median,
   overBudget,
   pairedTyping,
   percentile,
+  selectionProblems,
   tabSwitchProblems,
   tabSwitchTopDrift,
   wholeDocumentProblems,
@@ -196,18 +199,13 @@ async function checkCounts(page, file, result, problems) {
   }
 }
 
-// Runs in the page: one layer paints each editor's selection, and every piece
-// sits inside the text column and within the text of the lines it covers,
-// plus a newline box.
+// Runs in the page: each editor's selection layers, pieces, text column and
+// line text, for `selectionProblems`.
 function selectionGeometry() {
-  const problems = [];
-  let pieces = 0;
-  for (const editor of document.querySelectorAll(".cm-editor")) {
+  return [...document.querySelectorAll(".cm-editor")].map((editor) => {
     const content = editor.querySelector(".cm-content");
     const style = getComputedStyle(content);
     const box = content.getBoundingClientRect();
-    const left = box.left + parseFloat(style.paddingLeft);
-    const right = box.right - parseFloat(style.paddingRight);
     const lines = [...content.children]
       .filter((line) => line.classList.contains("cm-line"))
       .map((line) => {
@@ -226,30 +224,20 @@ function selectionGeometry() {
     const painting = [...editor.querySelectorAll(".cm-layer")].filter(
       (layer) => layer.querySelector(".cm-selectionBackground") && getComputedStyle(layer).display !== "none",
     );
-    if (painting.length > 1) problems.push(`${painting.length} layers paint the selection`);
-    for (const piece of painting.flatMap((layer) => [...layer.querySelectorAll(".cm-selectionBackground")])) {
-      pieces++;
-      const rect = piece.getBoundingClientRect();
-      if (rect.left < left - 0.5 || rect.right > right + 0.5) {
-        problems.push(
-          `a selection piece paints into the gutter: ${Math.round(rect.left)} to ${Math.round(rect.right)}, the column ${Math.round(left)} to ${Math.round(right)}`,
-        );
-        continue;
-      }
-      const past = lines.find(
-        (line) =>
-          line.textLeft !== null &&
-          Math.min(line.bottom, rect.bottom) - Math.max(line.top, rect.top) > 1 &&
-          (rect.right > line.textRight + line.slack || rect.left < line.textLeft - line.slack),
-      );
-      if (past) {
-        problems.push(
-          `a selection piece runs past its line's text: ${Math.round(rect.left)} to ${Math.round(rect.right)}, the text ${Math.round(past.textLeft)} to ${Math.round(past.textRight)}`,
-        );
-      }
-    }
-  }
-  return { pieces, problems: [...new Set(problems)].slice(0, 5) };
+    const pieces = painting.flatMap((layer) =>
+      [...layer.querySelectorAll(".cm-selectionBackground")].map((piece) => {
+        const { left, right, top, bottom } = piece.getBoundingClientRect();
+        return { left, right, top, bottom };
+      }),
+    );
+    return {
+      wraps: content.classList.contains("cm-lineWrapping"),
+      column: { left: box.left + parseFloat(style.paddingLeft), right: box.right - parseFloat(style.paddingRight) },
+      layers: painting.length,
+      pieces,
+      lines,
+    };
+  });
 }
 
 // Select all, then extend a selection a row at a time over a long stretch of
@@ -265,6 +253,7 @@ async function checkSelection(page, scenario, result, problems) {
   await page.waitForTimeout(500);
   const selectAll = keyMs(await page.evaluate(() => window.__harness.stopKeys()));
   const all = await page.evaluate(selectionGeometry);
+  const allPieces = all.reduce((sum, editor) => sum + editor.pieces.length, 0);
 
   await page.keyboard.press("ControlOrMeta+Home");
   for (let i = 0; i < 5; i++) await page.keyboard.press("ArrowRight");
@@ -277,18 +266,19 @@ async function checkSelection(page, scenario, result, problems) {
   await page.waitForTimeout(300);
   const rows = keyMs(await page.evaluate(() => window.__harness.stopKeys()));
   const extended = await page.evaluate(selectionGeometry);
+  const extendedPieces = extended.reduce((sum, editor) => sum + editor.pieces.length, 0);
 
   result.selection = {
     selectAllMs: maximum(selectAll),
     extendP50Ms: median(rows),
     extendMaxMs: maximum(rows),
-    pieces: { all: all.pieces, extended: extended.pieces },
+    pieces: { all: allPieces, extended: extendedPieces },
   };
   const { selectAllMs, extendMaxMs } = result.selection;
   if (selectAllMs === null || selectAllMs > limit) problems.push(`select all took ${formatValue(selectAllMs, "ms")}, over ${limit} ms`);
   if (extendMaxMs === null || extendMaxMs > limit) problems.push(`extending the selection took ${formatValue(extendMaxMs, "ms")}, over ${limit} ms`);
-  if (all.pieces === 0 || extended.pieces === 0) problems.push("the selection painted nothing");
-  problems.push(...new Set([...all.problems, ...extended.problems]));
+  if (allPieces === 0 || extendedPieces === 0) problems.push("the selection painted nothing");
+  problems.push(...new Set([...selectionProblems(all), ...selectionProblems(extended)]));
 }
 
 // Profiles the last keystroke of each word, typed after the rest of it has
@@ -302,7 +292,7 @@ async function measureFindRate(page, cdp, scenario, file) {
   const runs = [];
   try {
     for (let run = 0; run < FIND_RATE.runs; run++) {
-      for (const word of [RARE_WORD, ABSENT_WORD]) {
+      for (const word of FIND_RATE.words) {
         await clearFind(page);
         await page.keyboard.type(word.slice(0, -1), { delay: 150 });
         if ((await page.evaluate((timeout) => window.__harness.waitFindSettled(timeout), SETTLE_TIMEOUT_MS)) === null) {
@@ -345,8 +335,9 @@ async function runScenario(browser, base, scenario, options) {
     if (scenario.split) {
       // The file shows in both panes and the typing below goes to the second
       // one, whose editor carries every change into the first.
-      const split = await page.evaluate(() => window.__harness.splitRight());
+      const { bigCalls: splitCalls, ...split } = await page.evaluate(() => window.__harness.splitRight());
       result.split = split;
+      wholeDocument.split = splitCalls;
       if (split.focused !== "right" || split.leftLength !== split.rightLength || split.rightLength === 0) {
         problems.push(`the split did not show the file twice: ${JSON.stringify(split)}`);
       }
@@ -388,18 +379,21 @@ async function runScenario(browser, base, scenario, options) {
     else measured.jumpToEndMs = Math.max(jump[0].ms, atEnd - jump[0].at);
 
     await page.evaluate(() => {
+      window.__harness.resetObservations();
       window.__harness.startRecording();
       window.__harness.startKeys();
     });
     await page.keyboard.type(TYPED, { delay: 110 });
-    await page.evaluate(() => window.__harness.resetObservations());
-    await page.waitForTimeout(3500);
-    const typing = keyMs(await page.evaluate(() => window.__harness.stopKeys()));
+    await page.waitForTimeout(IDLE_WINDOW_MS);
+    const typedKeys = await page.evaluate(() => window.__harness.stopKeys());
+    const typing = keyMs(typedKeys);
     wholeDocument.typing = (await page.evaluate(() => window.__harness.stopRecording())).bigCalls;
     measured.typingP50Ms = median(typing);
     measured.typingP95Ms = percentile(typing, 95);
     measured.typingMaxMs = maximum(typing);
-    measured.idleTaskMs = longestTask(await page.evaluate(() => window.__harness.observations()));
+    const idle = idleTasks((await page.evaluate(() => window.__harness.observations())).longTasks, typedKeys);
+    if (idle === null) problems.push("no key of the typing was recorded");
+    else measured.idleTaskMs = longestTask({ longTasks: idle });
 
     await page.keyboard.press("ControlOrMeta+f");
     await page.waitForSelector(".find-input", { timeout: 5000 });
@@ -450,6 +444,7 @@ async function runScenario(browser, base, scenario, options) {
       const length = result.features.docLength;
       problems.push(
         ...wholeDocumentProblems("the open", wholeDocument.open, length),
+        ...wholeDocumentProblems("Split right", wholeDocument.split ?? [], length),
         ...wholeDocumentProblems("the typing pause", wholeDocument.typing, length),
         ...wholeDocumentProblems("the typing pause with Find open", wholeDocument.findTyping, length),
       );
@@ -610,9 +605,10 @@ function printScenario(scenario, result) {
     );
   }
   if (result.wholeDocument && holdsWholeDocumentCalls(scenario)) {
-    const { open, typing, findTyping } = result.wholeDocument;
+    const { open, split, typing, findTyping } = result.wholeDocument;
+    const splitCount = scenario.split ? `, Split right ${split?.length ?? "n/a"}` : "";
     console.log(
-      `  ${"Calls of 1 MiB or more".padEnd(28)} open ${open?.length ?? "n/a"}, typing pause ${typing?.length ?? "n/a"}, with Find open ${findTyping?.length ?? "n/a"}`,
+      `  ${"Calls of 1 MiB or more".padEnd(28)} open ${open?.length ?? "n/a"}${splitCount}, typing pause ${typing?.length ?? "n/a"}, with Find open ${findTyping?.length ?? "n/a"}`,
     );
   }
   if (result.tabSwitch?.before) {

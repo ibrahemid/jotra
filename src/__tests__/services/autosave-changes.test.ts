@@ -126,6 +126,14 @@ describe("autosave: large-tier saves send their changes", () => {
     expect(mockedWhole).toHaveBeenCalledTimes(2);
   });
 
+  it("keeps no document from a write that went whole for a note in the normal tier", async () => {
+    const opened = lines(1_000);
+    await saveNow("grown", opened);
+    await saveNow("grown", edit(opened, 0, "x"), undefined, encodeChangesSince);
+    expect(mockedChanges).not.toHaveBeenCalled();
+    expect(mockedWhole).toHaveBeenCalledTimes(2);
+  });
+
   it("sends the whole text after the landed document is let go", async () => {
     const opened = lines(1_000);
     await saveNow("big", opened, undefined, encodeChangesSince);

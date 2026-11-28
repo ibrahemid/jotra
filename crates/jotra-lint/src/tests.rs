@@ -536,6 +536,67 @@ fn capitalised_misspelling_gets_capitalised_suggestions() {
 }
 
 #[test]
+fn a_capitalised_misspelling_is_corrected_as_its_lowercase_form_is() {
+    let text = "Teh thing works.";
+    let results = check(text, &LintConfig::default());
+    let lint = spelling_at(&results, text, "Teh").expect("flagged");
+    let offered = lint.suggestions.join(", ");
+    assert_eq!(lint.suggestions[0], "The", "offered {offered}");
+    assert_eq!(lint.suggestions.len(), 3, "offered {offered}");
+    assert!(!lint.confident);
+}
+
+#[test]
+fn a_capitalised_word_whose_one_correction_is_a_name_is_not_confident() {
+    for (text, word, fix) in [
+        ("Mattheu wrote it.", "Mattheu", "Matthew"),
+        ("Ask Rebeca first.", "Rebeca", "Rebecca"),
+    ] {
+        let results = check(text, &LintConfig::default());
+        let lint = spelling_at(&results, text, word).expect("flagged");
+        assert_eq!(lint.suggestions, vec![fix.to_string()], "{word}");
+        assert!(!lint.confident, "{word} is fixed by Fix all");
+    }
+}
+
+#[test]
+fn a_capitalised_word_whose_one_correction_is_a_word_stays_confident() {
+    let text = "Acheive it.";
+    let results = check(text, &LintConfig::default());
+    let lint = spelling_at(&results, text, "Acheive").expect("flagged");
+    assert_eq!(lint.suggestions, vec!["Achieve".to_string()]);
+    assert!(lint.confident);
+}
+
+#[test]
+fn an_ignored_word_covers_its_possessive_and_the_other_way_round() {
+    let text = "Zorvath wrote Zorvath's notes and Zorvath\u{2019}s plans.";
+    let unignored = check(text, &LintConfig::default());
+    for word in ["Zorvath", "Zorvath's", "Zorvath\u{2019}s"] {
+        assert!(
+            spelling_at(&unignored, text, word).is_some(),
+            "{word} is not flagged"
+        );
+    }
+    let ignoring = |words: &[&str]| LintConfig {
+        ignored_words: words.iter().map(|w| w.to_string()).collect(),
+        ..LintConfig::default()
+    };
+    for list in [
+        &["Zorvath"][..],
+        &["zorvath"],
+        &["Zorvath's"],
+        &["zorvath\u{2019}s"],
+    ] {
+        let flagged = check(text, &ignoring(list))
+            .iter()
+            .filter(|r| r.kind == "Spelling")
+            .count();
+        assert_eq!(flagged, 0, "ignoring {}", list[0]);
+    }
+}
+
+#[test]
 fn contractions_with_either_apostrophe_are_words() {
     let text = "I don't know and I don\u{2019}t care, it's fine.";
     let results = check(text, &LintConfig::default());

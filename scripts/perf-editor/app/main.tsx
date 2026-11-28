@@ -432,26 +432,33 @@ async function open(path: string) {
 
 /**
  * Runs Split right on the file in front and resolves once the second pane's
- * editor holds it, answering what each pane's editor holds.
+ * editor holds it, answering what each pane's editor holds and the calls
+ * that took the whole document meanwhile.
  */
 async function splitRight() {
   const win = activeWindow();
   const id = win.tabs.activeTabId();
   if (!id) throw new HarnessError("no file in front to split");
-  if (!executeCommand("pane.splitRight")) throw new HarnessError("Split right did not run");
-  const right = win.editor.forPane("right");
-  const started = performance.now();
-  while (right.currentBufferId() !== id) {
-    if (performance.now() - started > 20_000) throw new HarnessError("the second pane never showed the file");
-    await new Promise((resolve) => requestAnimationFrame(resolve));
+  startRecording();
+  try {
+    if (!executeCommand("pane.splitRight")) throw new HarnessError("Split right did not run");
+    const right = win.editor.forPane("right");
+    const started = performance.now();
+    while (right.currentBufferId() !== id) {
+      if (performance.now() - started > 20_000) throw new HarnessError("the second pane never showed the file");
+      await new Promise((resolve) => requestAnimationFrame(resolve));
+    }
+    await nextFrame();
+    const left = win.editor.forPane("left").getView();
+    return {
+      focused: win.panes.focused(),
+      leftLength: left?.state.doc.length ?? 0,
+      rightLength: right.getView()?.state.doc.length ?? 0,
+      bigCalls: stopRecording().bigCalls,
+    };
+  } finally {
+    recording.on = false;
   }
-  await nextFrame();
-  const left = win.editor.forPane("left").getView();
-  return {
-    focused: win.panes.focused(),
-    leftLength: left?.state.doc.length ?? 0,
-    rightLength: right.getView()?.state.doc.length ?? 0,
-  };
 }
 
 function features() {

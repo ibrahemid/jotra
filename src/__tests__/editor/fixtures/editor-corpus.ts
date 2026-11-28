@@ -135,9 +135,14 @@ function singleLineJson(size: number, seed: number): Corpus {
   const rand = mulberry32(seed);
   const sink = new Sink(size);
   sink.push("[");
+  let rareAt = 100_000;
   for (let i = 0; !sink.full; i++) {
-    const tagA = WORDS[Math.floor(rand() * WORDS.length)];
+    let tagA = WORDS[Math.floor(rand() * WORDS.length)];
     const tagB = WORDS[Math.floor(rand() * WORDS.length)];
+    if (sink.length >= rareAt) {
+      tagA = RARE_WORD;
+      rareAt += 100_000;
+    }
     const item = `{"id":${i},"name":"item-${i}","tags":["${tagA}","${tagB}"],"value":${rand().toFixed(6)},"ok":${rand() > 0.5}},`;
     if (!sink.push(item)) break;
   }

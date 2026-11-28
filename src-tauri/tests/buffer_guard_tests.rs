@@ -568,13 +568,16 @@ fn a_file_with_nothing_recorded_is_not_vouched_for() {
 }
 
 #[test]
-fn a_note_with_no_file_is_not_vouched_for() {
+fn a_note_with_no_file_keeps_its_tab_on_switch_back() {
     let dir = TempDir::new().unwrap();
     let state = make_state(&dir);
     let mut mgr = BufferManager::new();
     let id = persist_empty_scratch(&state.store.lock().unwrap(), &mut mgr);
 
-    assert!(!note_file_unchanged_inner(&state, &id));
+    assert!(note_file_unchanged_inner(&state, &id));
+    let read = read_buffer_content_inner(&state, &id).expect("the read answers");
+    assert!(read.is_empty(), "what a read would give is the empty text");
+    assert!(note_file_unchanged_inner(&state, &id));
 }
 
 #[test]

@@ -6,7 +6,7 @@
 #![allow(dead_code)]
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64};
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, RwLock};
 
 use jotra_core::config::JotraConfig;
@@ -199,7 +199,7 @@ impl AppStateBuilder {
             inbox_watcher: Mutex::new(None),
             fts_scheduler: FtsScheduler::new(),
             workspace_index: Arc::new(RwLock::new(WorkspaceIndex::new(self.workspace_root))),
-            search_generation: Arc::new(AtomicU64::new(0)),
+            search_generations: Default::default(),
             last_disk_hash: Mutex::new(std::collections::HashMap::new()),
             source_records: Mutex::new(std::collections::HashMap::new()),
             buffer_writes: Default::default(),

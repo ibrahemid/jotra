@@ -193,11 +193,13 @@ impl FoldedFilter {
 
 /// [`search_hits`] over `files_folded`.
 ///
-/// The fragment is cut and marked by the folded index, so it shows the folded
-/// text: Arabic without its harakat, and with one spelling of each letter
-/// variant. A query whose every run is shorter than a trigram is answered by
-/// a scan that marks nothing; the hit's line and fragment are then found from
-/// where the first run sits in the note's folded text ([`folded_window`]).
+/// The folded index finds the note and the line its first match is on. A
+/// query whose every run is shorter than a trigram is answered by a scan that
+/// marks nothing; the line is then found from where the first run sits in the
+/// note's folded text ([`folded_window`]). The snippet is cut from the note's
+/// own text ([`original_fragment`]), so Arabic shows its harakat and its
+/// letters as written; the folded fragment is shown only where that text does
+/// not match once folded.
 fn folded_hits(
     conn: &Connection,
     filter: &FoldedFilter,
@@ -256,11 +258,40 @@ fn folded_hits(
                 None => (fragment, None),
             },
         };
+        let fragment = original_fragment(conn, rowid, line, terms)?.unwrap_or(fragment);
         let mut hit = fragment.into_hit(file_name_of(&path), line, terms);
         hit.path = Some(path);
         hits.push(hit);
     }
     Ok(hits)
+}
+
+/// The fragment a folded hit shows, cut from the note's text as the word index
+/// holds it: line `line` around its first match
+/// ([`MarkedFragment::from_folded_line`]), or for a hit on the name alone the
+/// note's opening ([`MarkedFragment::opening`]). `None` when that text has no
+/// such line or the terms do not match it once folded.
+///
+/// The text is read in place, so only the stretch shown is copied out.
+fn original_fragment(
+    conn: &Connection,
+    rowid: i64,
+    line: Option<u32>,
+    terms: &[String],
+) -> StorageResult<Option<MarkedFragment>> {
+    let fragment = conn
+        .prepare_cached("SELECT content FROM files_fts WHERE rowid = ?1")?
+        .query_row(params![rowid], |row| {
+            let text = row.get_ref(0)?.as_str_or_null().map_err(|e| {
+                rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, e.into())
+            })?;
+            Ok(text.and_then(|text| match line {
+                Some(line) => MarkedFragment::from_folded_line(text, line, terms),
+                None => Some(MarkedFragment::opening(text)),
+            }))
+        })
+        .optional()?;
+    Ok(fragment.flatten())
 }
 
 /// [`match_line`] over the folded text the fragment was cut from.
