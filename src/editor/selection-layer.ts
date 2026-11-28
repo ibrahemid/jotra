@@ -69,6 +69,17 @@ function textColumn(view: EditorView): Span {
   };
 }
 
+// The content's scrolling area holds every line's text; the scroller can
+// scroll to its end side only.
+function textExtent(view: EditorView): Span {
+  if (view.lineWrapping) return { left: -Infinity, right: Infinity };
+  const rect = view.contentDOM.getBoundingClientRect();
+  const width = Math.max(view.contentDOM.scrollWidth * view.scaleX, rect.width);
+  return view.textDirection === Direction.LTR
+    ? { left: -Infinity, right: rect.left + width }
+    : { left: rect.right - width, right: Infinity };
+}
+
 function lineElementFrom(view: EditorView, point: DomPoint): HTMLElement | null {
   const { node, offset } = point;
   let at: Node | null =
@@ -142,6 +153,7 @@ function linePieces(
   range: SelectionRange,
   newline: boolean,
   column: Span,
+  extent: Span,
 ): Box[] {
   const from = Math.max(range.from, part.from);
   const to = Math.min(range.to, part.to);
@@ -178,6 +190,7 @@ function linePieces(
       wraps: view.lineWrapping,
       newline,
       newlineWidth: newline ? spaceWidth(style, line.ownerDocument) * view.scaleX : 0,
+      extent,
       emptyStart: caret ? (rtl ? caret.right : caret.left) : null,
     },
     column,
@@ -214,6 +227,7 @@ function blockPieces(
   block: BlockInfo,
   range: SelectionRange,
   column: Span,
+  extent: Span,
   documentTop: number,
 ): Box[] {
   const parts = Array.isArray(block.type) ? (block.type as readonly BlockInfo[]) : [block];
@@ -221,7 +235,7 @@ function blockPieces(
   const pieces: Box[] = [];
   parts.forEach((part, index) => {
     if (part.type === BlockType.Text) {
-      pieces.push(...linePieces(view, part, range, lineBreak && index === parts.length - 1, column));
+      pieces.push(...linePieces(view, part, range, lineBreak && index === parts.length - 1, column, extent));
     } else if (coversWidget(range, part)) {
       pieces.push(...widgetPieces(view, part, column, documentTop));
     }
@@ -238,6 +252,7 @@ export function selectionMarkers(view: EditorView): LayerMarker[] {
   const blocks = view.viewportLineBlocks;
   if (ranges.length === 0 || blocks.length === 0) return [];
   const column = textColumn(view);
+  const extent = textExtent(view);
   const origin = layerOrigin(view);
   const documentTop = view.documentTop;
   const pieces: Box[] = [];
@@ -245,7 +260,7 @@ export function selectionMarkers(view: EditorView): LayerMarker[] {
   for (const range of ranges) {
     while (first < blocks.length && blocks[first].to < range.from) first++;
     for (let index = first; index < blocks.length && blocks[index].from <= range.to; index++) {
-      pieces.push(...blockPieces(view, blocks[index], range, column, documentTop));
+      pieces.push(...blockPieces(view, blocks[index], range, column, extent, documentTop));
     }
   }
   return pieces.map(
@@ -267,12 +282,16 @@ const jotraSelectionLayer = layer({
   update: (update) => update.docChanged || update.selectionSet || update.viewportChanged,
 });
 
-// drawSelection stays for its cursor layer and for hiding the native
-// selection; only its selection layer is replaced.
 const selectionStructure = EditorView.baseTheme({
-  ".cm-selectionLayer": { display: "none" },
   [`.${SELECTION_LAYER_CLASS}`]: { pointerEvents: "none" },
 });
+
+// drawSelection's parts in the order @codemirror/view builds them: its cursor
+// layer and native-selection hiding stay, its selection layer is left out.
+function drawCursors(): Extension {
+  const [config, cursors, , hideNative, nativeHidden] = drawSelection() as readonly Extension[];
+  return [config, cursors, hideNative, nativeHidden];
+}
 
 function focusIsInContent(view: EditorView): boolean {
   return view.contentDOM.contains(view.root.activeElement);
@@ -319,5 +338,5 @@ const selectionFocusGuard: Extension = [
  * Selecting and typing reach the note only while focus is in it.
  */
 export function jotraSelection(): Extension {
-  return [drawSelection(), jotraSelectionLayer, selectionStructure, selectionFocusGuard];
+  return [drawCursors(), jotraSelectionLayer, selectionStructure, selectionFocusGuard];
 }

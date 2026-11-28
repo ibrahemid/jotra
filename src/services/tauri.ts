@@ -1488,8 +1488,9 @@ import type {
   ContentHit,
   GrepOutcome,
   SearchBatch,
+  SearchLane,
 } from "../types/search";
-export type { FileHit, IndexStatus, ContentHit, GrepOutcome, SearchBatch };
+export type { FileHit, IndexStatus, ContentHit, GrepOutcome, SearchBatch, SearchLane };
 
 export async function searchWorkspaceFiles(query: string): Promise<FileHit[]> {
   return invoke("search_workspace_files", { query });
@@ -1511,10 +1512,11 @@ export async function workspaceIndexStatus(): Promise<IndexStatus> {
 export async function searchWorkspaceContent(
   query: string,
   onBatch: (batch: SearchBatch) => void,
+  lane: SearchLane,
 ): Promise<void> {
   const channel = new Channel<SearchBatch>();
   channel.onmessage = onBatch;
-  return invoke("search_workspace_content", { query, onBatch: channel });
+  return invoke("search_workspace_content", { query, lane, onBatch: channel });
 }
 
 export interface InstallCliResult {

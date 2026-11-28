@@ -30,7 +30,7 @@ What Jotra does, at the level of detail that answers "does it do X".
 ## Search
 
 - `Cmd+Shift+F` (Edit > Search Everywhere) searches commands, settings, file names and the text of the files in the folder, up to 5 MB each, in one list.
-- Prefixes narrow it and the command palette alike: `>` commands, `@` file names (in Search Everywhere, of open, recent and Open Folder files), `#` text, `:` go to a line. Both palettes list them along the bottom, and a click on one narrows what is typed.
+- Prefixes narrow it and the command palette alike: `>` commands, `@` file names (of Jotra's folder, and in Search Everywhere also of open, recent and Open Folder files), `#` text, `:` go to a line. Both palettes list them along the bottom, and a click on one narrows what is typed.
 - `Cmd+Shift+O` opens a file by name.
 - The sidebar's search field searches the text of Jotra's folder and of a folder opened with Open Folder, with each folder's matches under its name. Typing opens the sidebar on the results; the arrow keys walk them, `Enter` opens one at its line, and `Escape` clears the field and returns to the file.
 - `Cmd+F` finds in the current file, `Cmd+Option+F` replaces.

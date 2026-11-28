@@ -1,5 +1,5 @@
-import { StateEffect } from "@codemirror/state";
-import type { EditorView } from "@codemirror/view";
+import { EditorSelection, StateEffect } from "@codemirror/state";
+import { EditorView } from "@codemirror/view";
 import {
   SearchQuery,
   setSearchQuery,
@@ -10,6 +10,7 @@ import {
   replaceAll,
 } from "@codemirror/search";
 import { findMatches, findMatchesPlugin } from "./find-matches";
+import type { MatchRange } from "./index-moves";
 import type {
   EditorSearchController,
   MatchState,
@@ -18,6 +19,37 @@ import type {
 } from "./types";
 
 const EMPTY_STATE: MatchState = { current: 0, total: 0, capped: false };
+
+// @codemirror/search's announceMatch, which it does not export.
+const ANNOUNCE_MARGIN = 30;
+const ANNOUNCE_BREAK = /[\s.,:;?!]/;
+
+function announceMatch(view: EditorView, { from, to }: MatchRange) {
+  const line = view.state.doc.lineAt(from);
+  const lineEnd = view.state.doc.lineAt(to).to;
+  const start = Math.max(line.from, from - ANNOUNCE_MARGIN);
+  const end = Math.min(lineEnd, to + ANNOUNCE_MARGIN);
+  let text = view.state.sliceDoc(start, end);
+  if (start !== line.from) {
+    for (let i = 0; i < ANNOUNCE_MARGIN; i++) {
+      if (!ANNOUNCE_BREAK.test(text[i + 1]) && ANNOUNCE_BREAK.test(text[i])) {
+        text = text.slice(i);
+        break;
+      }
+    }
+  }
+  if (end !== lineEnd) {
+    for (let i = text.length - 1; i > text.length - ANNOUNCE_MARGIN; i--) {
+      if (!ANNOUNCE_BREAK.test(text[i - 1]) && ANNOUNCE_BREAK.test(text[i])) {
+        text = text.slice(0, i);
+        break;
+      }
+    }
+  }
+  return EditorView.announce.of(
+    `${view.state.phrase("current match")}. ${text} ${view.state.phrase("on line")} ${line.number}.`,
+  );
+}
 
 export function createCodeMirrorSearchController(
   getView: () => EditorView | null,
@@ -52,9 +84,22 @@ export function createCodeMirrorSearchController(
     return !view.plugin(findMatchesPlugin)?.foundNothing();
   }
 
+  // A string query's moves come from the match list the count keeps, so
+  // they cost the same however far the match is; the others use CodeMirror's.
   function next() {
     const view = getView();
-    if (view && canMove(view)) findNext(view);
+    if (!view || !canMove(view)) return;
+    const found = view.plugin(findMatchesPlugin)?.nextMatch();
+    if (found === undefined) {
+      findNext(view);
+    } else if (found) {
+      const selection = EditorSelection.single(found.from, found.to);
+      view.dispatch({
+        selection,
+        effects: [announceMatch(view, found), EditorView.scrollIntoView(selection.main)],
+        userEvent: "select.search",
+      });
+    }
   }
 
   function previous() {
@@ -69,7 +114,17 @@ export function createCodeMirrorSearchController(
 
   function replaceEvery() {
     const view = getView();
-    if (view && canMove(view)) replaceAll(view);
+    if (!view || !canMove(view) || view.state.readOnly) return;
+    const changes = view.plugin(findMatchesPlugin)?.replaceAllChanges();
+    if (changes === undefined) {
+      replaceAll(view);
+    } else if (changes.length) {
+      view.dispatch({
+        changes,
+        effects: EditorView.announce.of(view.state.phrase("replaced $ matches", changes.length) + "."),
+        userEvent: "input.replace.all",
+      });
+    }
   }
 
   function matchState(): MatchState {

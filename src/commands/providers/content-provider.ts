@@ -84,6 +84,7 @@ export function createContentProvider(options: ContentProviderOptions = {}): Res
           if (rows.length > 0) onBatch(rows);
         },
         signal,
+        "palette",
       );
     },
   };

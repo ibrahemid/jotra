@@ -181,6 +181,7 @@ describe("SearchPalette", () => {
     h.status = { file_count: 3, truncated: false, has_workspace: true };
     h.outcome = null;
     h.searchFiles.mockResolvedValue([]);
+    h.searchNotesByName.mockResolvedValue([]);
     h.streamContent.mockResolvedValue(undefined);
     h.searchBuffers.mockResolvedValue({ hits: [], total: 0 });
     h.openFile.mockResolvedValue(doc("opened", "opened"));
@@ -477,6 +478,15 @@ describe("SearchPalette", () => {
     await waitFor(() => expect(labels()).toEqual(["readme"]));
     expect(h.searchFiles).toHaveBeenCalledWith("readme");
     expect(h.streamContent).not.toHaveBeenCalled();
+  });
+
+  it("'@' lists the notes folder's files beside the open folder's", async () => {
+    h.searchNotesByName.mockResolvedValue([fileHit("/notes/readme-notes.md")]);
+    h.searchFiles.mockResolvedValue([fileHit("docs/readme.md")]);
+    await open();
+    await type("@readme");
+    await waitFor(() => expect(labels()).toEqual(["readme-notes", "readme"]));
+    expect(h.searchNotesByName).toHaveBeenCalledWith("readme");
   });
 
   // PR-03: the hint listed three prefixes of four and went whenever a cap

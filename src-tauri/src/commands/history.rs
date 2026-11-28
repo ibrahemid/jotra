@@ -1,5 +1,5 @@
 use crate::commands::buffer::ERR_READ_FAILED;
-use crate::commands::file::FileOpenResult;
+use crate::commands::file::{FileOpenResult, ERR_OPEN_FILE_MISSING};
 use crate::commands::offload::{run_blocking, ERR_COMMAND_STOPPED};
 use crate::state::AppState;
 use jotra_core::buffer::document::{BufferDocument, BufferStatus};
@@ -70,7 +70,9 @@ pub async fn restore_buffer_confirmed<R: Runtime>(
 ///
 /// A tab restored at launch whose file was over the size Jotra opens without
 /// asking answers the same way when it is shown. It was never closed, so it
-/// stays where it is and nothing is restored.
+/// stays where it is and nothing is restored. Its file not being there answers
+/// [`ERR_OPEN_FILE_MISSING`], so the tab stays unread and is measured again
+/// when it is next opened, once a volume that holds it is back.
 ///
 /// The tab starts being followed again here. Its watch went when it closed,
 /// and the file has had every moment since then to change. A tab restored at
@@ -94,6 +96,13 @@ pub fn restore_buffer_confirmed_inner(
     reopen_closed(state, id, true)
 }
 
+/// Whether the row names a file with nothing at its path.
+fn is_missing(doc: &BufferDocument) -> bool {
+    doc.source_path.as_deref().is_some_and(|path| {
+        matches!(std::fs::metadata(path), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+    })
+}
+
 fn reopen_closed(state: &AppState, id: &str, confirmed: bool) -> Result<FileOpenResult, String> {
     let (doc, mode, size_bytes, reopened) = {
         let store = state.store.lock().map_err(|e| e.to_string())?;
@@ -107,6 +116,11 @@ fn reopen_closed(state: &AppState, id: &str, confirmed: bool) -> Result<FileOpen
             });
         }
         let size_now = crate::commands::buffer::measured_size(&closed);
+        if size_now.is_none() && closed.status == BufferStatus::Active && is_missing(&closed) {
+            return Err(format!(
+                "{ERR_OPEN_FILE_MISSING}: the tab's file is not there"
+            ));
+        }
         let (mode, size_bytes) = match size_now {
             Some(size) => (file_ops::classify_size(size, closed.read_only), size),
             None => (

@@ -23,7 +23,8 @@ const TASK_BUDGET_MS = 16;
 const SETTLE_BUDGET_MS = 250;
 const SETTLE_TIMEOUT_MS = 30_000;
 // Each budget holds the fastest of this many runs of its operation: other work
-// on the machine can slow a run down, never speed one up.
+// on the machine can slow a run down, never speed one up. A run that a cost
+// paid once per document could skip gets a document of its own (`freshRuns`).
 const RUNS = 3;
 
 const gated = !process.env.JOTRA_PERF_GATE;
@@ -87,6 +88,65 @@ function report(name: string, runs: readonly number[], budget: number): void {
   console.log(`${name}: best ${best(runs).toFixed(2)} ms of ${each} (budget ${budget} ms)`);
 }
 
+/** Measures each run on a subject made for it alone, so a cost its first use pays is in every run. */
+async function freshRuns<S, R>(
+  make: () => S,
+  measure: (subject: S) => Promise<R>,
+  close: (subject: S) => void,
+): Promise<R[]> {
+  const runs: R[] = [];
+  for (let run = 0; run < RUNS; run++) {
+    const subject = make();
+    try {
+      runs.push(await measure(subject));
+    } finally {
+      close(subject);
+    }
+  }
+  return runs;
+}
+
+describe("the runs a budget holds", () => {
+  it("each pay what the first use of a document costs", async () => {
+    const coldMs = 300;
+    const runs = await freshRuns(
+      () => ({ used: false }),
+      async (document) => {
+        const ms = document.used ? 1 : coldMs;
+        document.used = true;
+        return ms;
+      },
+      () => {},
+    );
+    expect(best(runs)).toBe(coldMs);
+  });
+});
+
+interface OpenFind {
+  view: EditorView;
+  find: Find;
+  slices: ReturnType<typeof timedSlices>;
+  dispose: () => void;
+}
+
+function openFind(text: string, regexp: boolean): OpenFind {
+  const slices = timedSlices();
+  const view = makeView(text, slices.schedule);
+  let find!: Find;
+  const dispose = createRoot((disposeRoot) => {
+    find = createFindController(() => createEditorSurface(() => view));
+    return disposeRoot;
+  });
+  find.open();
+  if (regexp) find.toggleRegexp();
+  return { view, find, slices, dispose };
+}
+
+function closeFind({ view, dispose }: OpenFind): void {
+  dispose();
+  view.destroy();
+}
+
 describe("find on a large document", () => {
   for (const { label, size, query, regexp, insert } of CASES) {
     it.skipIf(gated)(
@@ -94,57 +154,43 @@ describe("find on a large document", () => {
       async () => {
         const text = generateCorpusText({ name: `prose-${label}.txt`, kind: "prose", size });
         const expected = countReference(text, query, regexp);
-        const slices = timedSlices();
-        const view = makeView(text, slices.schedule);
-        let find!: Find;
-        const dispose = createRoot((disposeRoot) => {
-          find = createFindController(() => createEditorSurface(() => view));
-          return disposeRoot;
-        });
-        try {
-          find.open();
-          if (regexp) find.toggleRegexp();
-
-          const keyTasks: number[] = [];
-          const keySettles: number[] = [];
-          for (let run = 0; run < RUNS; run++) {
-            find.setQueryText("");
-            await settle(find, performance.now());
+        const runs = await freshRuns(
+          () => openFind(text, regexp),
+          async ({ view, find, slices }) => {
             slices.durations.length = 0;
             const keyStarted = performance.now();
             find.setQueryText(query);
             const keySync = performance.now() - keyStarted;
-            keySettles.push(await settle(find, keyStarted));
-            keyTasks.push(Math.max(keySync, ...slices.durations));
+            const keySettle = await settle(find, keyStarted);
+            const keyTask = Math.max(keySync, ...slices.durations);
             expect(slices.durations.length).toBeGreaterThan(0);
             expect(find.matches().total).toBe(expected);
-          }
 
-          const editTasks: number[] = [];
-          const editSettles: number[] = [];
-          for (let run = 0; run < RUNS; run++) {
             slices.durations.length = 0;
             const editStarted = performance.now();
             view.dispatch({ changes: { from: view.state.doc.length, insert } });
             find.refresh();
             const editSync = performance.now() - editStarted;
-            editSettles.push(await settle(find, editStarted));
-            editTasks.push(Math.max(editSync, ...slices.durations));
+            const editSettle = await settle(find, editStarted);
+            const editTask = Math.max(editSync, ...slices.durations);
             expect(find.matches().total).toBe(countReference(view.state.doc.toString(), query, regexp));
-          }
+            return { keyTask, keySettle, editTask, editSettle };
+          },
+          closeFind,
+        );
+        const keyTasks = runs.map((run) => run.keyTask);
+        const keySettles = runs.map((run) => run.keySettle);
+        const editTasks = runs.map((run) => run.editTask);
+        const editSettles = runs.map((run) => run.editSettle);
 
-          report(`${label} find keystroke longest task`, keyTasks, TASK_BUDGET_MS);
-          report(`${label} find keystroke to final count`, keySettles, SETTLE_BUDGET_MS);
-          report(`${label} edit with Find open longest task`, editTasks, TASK_BUDGET_MS);
-          report(`${label} edit with Find open to final count`, editSettles, SETTLE_BUDGET_MS);
-          expect(best(keyTasks)).toBeLessThan(TASK_BUDGET_MS);
-          expect(best(keySettles)).toBeLessThan(SETTLE_BUDGET_MS);
-          expect(best(editTasks)).toBeLessThan(TASK_BUDGET_MS);
-          expect(best(editSettles)).toBeLessThan(SETTLE_BUDGET_MS);
-        } finally {
-          dispose();
-          view.destroy();
-        }
+        report(`${label} find keystroke longest task`, keyTasks, TASK_BUDGET_MS);
+        report(`${label} find keystroke to final count`, keySettles, SETTLE_BUDGET_MS);
+        report(`${label} edit with Find open longest task`, editTasks, TASK_BUDGET_MS);
+        report(`${label} edit with Find open to final count`, editSettles, SETTLE_BUDGET_MS);
+        expect(best(keyTasks)).toBeLessThan(TASK_BUDGET_MS);
+        expect(best(keySettles)).toBeLessThan(SETTLE_BUDGET_MS);
+        expect(best(editTasks)).toBeLessThan(TASK_BUDGET_MS);
+        expect(best(editSettles)).toBeLessThan(SETTLE_BUDGET_MS);
       },
       120_000,
     );
@@ -208,7 +254,7 @@ describe("find on 20 MiB of prose", () => {
         index.advance(state, Infinity);
         return index;
       };
-      for (const word of [RARE_WORD, "qxjzv"]) {
+      for (const word of [RARE_WORD, "qxjzv", "tattoo"]) {
         // Typing the rest of the word reads the document first.
         read(word.slice(0, -1));
         const rates: number[] = [];

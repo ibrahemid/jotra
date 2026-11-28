@@ -65,9 +65,10 @@ offline constraint. A blended heuristic is honest about what it is.
 blend lands within roughly ±30% of cl100k-family tokenizers, which is
 sufficient for the question the status bar answers ("does this fit a 4k /
 32k / 128k window?"). The band is asserted in unit tests against
-representative fixtures. Out of band by design: CJK and other scripts where
-the chars-per-token ratio collapses toward 1; the estimate will undercount
-there and we accept that until a script-aware refinement is warranted.
+representative fixtures. Dense scripts leave the character rule and are
+counted at their own rate (`prompt::estimate::dense_script`): a Han, kana or
+Hangul character as one token, an Arabic one as half a token. Text with none
+of them estimates exactly as the blend alone does.
 
 ### 2. Copy as prompt
 

@@ -31,7 +31,8 @@ use jotra_tauri_lib::commands::buffer::{
     close_buffer_inner, list_active_buffers_inner, read_buffer_content_inner,
 };
 use jotra_tauri_lib::commands::file::{
-    open_file_confirmed_from_path, open_file_from_path, ERR_OPEN_NOT_AUTHORIZED,
+    open_file_confirmed_from_path, open_file_from_path, ERR_OPEN_FILE_MISSING,
+    ERR_OPEN_NOT_AUTHORIZED,
 };
 use jotra_tauri_lib::commands::history::{restore_buffer_confirmed_inner, restore_buffer_inner};
 use jotra_tauri_lib::preview::handler::RenderCache;
@@ -112,7 +113,7 @@ fn make_state(dir: &TempDir) -> AppState {
         workspace_index: Arc::new(RwLock::new(
             jotra_tauri_lib::workspace_index::WorkspaceIndex::new(None),
         )),
-        search_generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        search_generations: Default::default(),
         last_disk_hash: Mutex::new(std::collections::HashMap::new()),
         source_records: Mutex::new(std::collections::HashMap::new()),
         buffer_writes: Default::default(),
@@ -553,12 +554,11 @@ fn a_tab_restored_at_launch_carries_the_size_its_file_has_now() {
     assert_eq!(updated_at_of(&state, &id), stamped);
 }
 
-// A tab whose file is gone has nothing to measure. It is listed at no size,
-// so nothing waits on the size it had and its read says at once what became
-// of it. The row keeps the size on record: a file that comes back large is
-// still one the reads that go by the row's size leave alone.
+// A tab whose file is gone has nothing to measure. It is listed at the size
+// on record, so a tab over 50 MiB stays unread rather than being read as soon
+// as its file is back.
 #[test]
-fn a_restored_tab_whose_file_is_gone_is_listed_with_nothing_to_measure() {
+fn a_restored_tab_whose_file_is_gone_is_listed_at_the_size_on_record() {
     let dir = TempDir::new().unwrap();
     let state = make_state(&dir);
     let (file, id) = open_tab(&state, "gone.log");
@@ -569,8 +569,33 @@ fn a_restored_tab_whose_file_is_gone_is_listed_with_nothing_to_measure() {
     let restored = list_active_buffers_inner(&state).expect("the tabs");
 
     let row = restored.iter().find(|doc| doc.id == id).expect("the tab");
-    assert_eq!(row.size_bytes, 0);
+    assert_eq!(row.size_bytes, SIXTY_MB);
     assert_eq!(size_of(&state, &id), SIXTY_MB);
+}
+
+// Showing that tab while its file is gone says so and leaves it unread; once
+// the file is back, the open measures it and asks before anything is read.
+#[test]
+fn a_restored_tab_whose_file_comes_back_is_asked_about_before_it_is_read() {
+    let dir = TempDir::new().unwrap();
+    let state = make_state(&dir);
+    let (file, id) = open_tab(&state, "mounted.log");
+    grow(&file, SIXTY_MB);
+    list_active_buffers_inner(&state).expect("a launch that measured it");
+    std::fs::remove_file(&file).unwrap();
+    list_active_buffers_inner(&state).expect("the launch");
+
+    let missing = restore_buffer_inner(&state, &id).expect_err("no file to open");
+    assert!(missing.starts_with(&format!("{ERR_OPEN_FILE_MISSING}: ")));
+    assert_eq!(status_of(&state, &id), BufferStatus::Active);
+
+    std::fs::File::create(&file).unwrap();
+    grow(&file, SIXTY_MB);
+    let asked = restore_buffer_inner(&state, &id).expect("an answer");
+
+    assert_eq!(asked.mode, FileOpenMode::LargeFileConfirm);
+    assert_eq!(asked.size_bytes, SIXTY_MB);
+    assert!(asked.doc.is_none());
 }
 
 // A tab restored over 50 MiB opens the way a closed file does from History:

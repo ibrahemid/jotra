@@ -5,7 +5,9 @@ const h = vi.hoisted(() => ({
   activeTabs: [] as BufferDocument[],
   historyList: [] as BufferDocument[],
   root: null as string | null,
+  notesRoot: null as string | null,
   searchFiles: vi.fn(),
+  searchNotesByName: vi.fn(),
   streamContent: vi.fn(),
   searchBuffers: vi.fn(),
   setActiveTabId: vi.fn(),
@@ -24,6 +26,10 @@ vi.mock("../../stores/global/buffer-registry", () => ({
 
 vi.mock("../../stores/global/workspace", () => ({
   workspaceStore: { root: () => h.root },
+}));
+
+vi.mock("../../stores/global/notes", () => ({
+  notesStore: { root: () => h.notesRoot },
 }));
 
 vi.mock("../../stores/global/workspace-search", () => ({
@@ -49,6 +55,7 @@ vi.mock("../../stores/global/window-registry", () => ({
 
 vi.mock("../../services/tauri", () => ({
   searchBuffers: h.searchBuffers,
+  searchNotesByName: h.searchNotesByName,
 }));
 
 import { createFilesProvider } from "../../commands/providers/files-provider";
@@ -82,8 +89,10 @@ beforeEach(() => {
   h.activeTabs = [];
   h.historyList = [];
   h.root = null;
+  h.notesRoot = null;
   h.activeTabId = null;
   h.searchFiles.mockResolvedValue([]);
+  h.searchNotesByName.mockResolvedValue([]);
   h.streamContent.mockResolvedValue(undefined);
   h.searchBuffers.mockResolvedValue({ hits: [], total: 0 });
   h.restoreFromHistory.mockResolvedValue(null);
@@ -159,6 +168,75 @@ describe("files provider", () => {
     const results = await createFilesProvider().query("bravo", signal(), "all");
     results[0].execute();
     expect(h.restoreFromHistory).toHaveBeenCalledWith("b");
+  });
+
+  it("lists the notes folder's files under its name, before the Open Folder files", async () => {
+    h.notesRoot = "/home/me/Notes";
+    h.root = "/repo";
+    h.searchNotesByName.mockResolvedValue([
+      { path: "/home/me/Notes/plan.md", name: "plan.md", score: 9 },
+    ]);
+    h.searchFiles.mockResolvedValue([{ path: "src/plan.rs", name: "plan.rs", score: 9 }]);
+    const results = await createFilesProvider().query("plan", signal(), "notes");
+    expect(results.map((r) => [r.label, r.section?.kind, r.section?.label])).toEqual([
+      ["plan.md", "notes", "Notes"],
+      ["plan.rs", "files", "repo"],
+    ]);
+    results[0].execute();
+    expect(h.openFile).toHaveBeenCalledWith("/home/me/Notes/plan.md");
+  });
+
+  it("lists the notes folder's files with no folder open", async () => {
+    h.notesRoot = "/home/me/Notes";
+    h.searchNotesByName.mockResolvedValue([
+      { path: "/home/me/Notes/plan.md", name: "plan.md", score: 9 },
+    ]);
+    const results = await createFilesProvider().query("plan", signal(), "notes");
+    expect(results.map((r) => r.label)).toEqual(["plan.md"]);
+    expect(h.searchFiles).not.toHaveBeenCalled();
+  });
+
+  it("lists a note once when the open folder holds the notes folder", async () => {
+    h.notesRoot = "/home/me/Notes";
+    h.root = "/home/me";
+    h.searchNotesByName.mockResolvedValue([
+      { path: "/home/me/Notes/plan.md", name: "plan.md", score: 9 },
+    ]);
+    h.searchFiles.mockResolvedValue([{ path: "Notes/plan.md", name: "plan.md", score: 9 }]);
+    const results = await createFilesProvider().query("plan", signal(), "notes");
+    expect(results.map((r) => r.id)).toEqual(["file:note:/home/me/Notes/plan.md"]);
+  });
+
+  it("shows a note the name index matched as its open tab", async () => {
+    h.notesRoot = "/home/me/Notes";
+    h.activeTabs = [doc({ id: "a", title: "plan.md", source_path: "/home/me/Notes/plan.md" })];
+    h.searchNotesByName.mockResolvedValue([
+      { path: "/home/me/Notes/plan.md", name: "plan.md", score: 9 },
+    ]);
+    const results = await createFilesProvider().query("pln", signal(), "notes");
+    expect(results.map((r) => r.id)).toEqual(["file:buffer:a"]);
+    results[0].execute();
+    expect(h.setActiveTabId).toHaveBeenCalledWith("a");
+    expect(h.openFile).not.toHaveBeenCalled();
+  });
+
+  it("matches tab names in NFC and lowercased, as the file-name index does", async () => {
+    const decomposed = "\u00c5ngstr\u00f6m.md".normalize("NFD");
+    h.activeTabs = [
+      doc({ id: "nfd", title: decomposed, source_path: `/notes/${decomposed}` }),
+      doc({ id: "rtl", title: "\u0645\u0644\u0627\u062d\u0638\u0629.md" }),
+      doc({ id: "astral", title: "\u{1F4D3} log.md" }),
+      doc({ id: "upper", title: "\u00c9MILE.md" }),
+    ];
+    const ids = async (q: string) =>
+      (await createFilesProvider().query(q, signal(), "notes")).map((r) => r.id);
+    expect(await ids("\u00e5ngstr\u00f6m")).toEqual(["file:buffer:nfd"]);
+    expect(await ids("\u00c5NGSTR\u00d6M")).toEqual(["file:buffer:nfd"]);
+    expect(await ids("a")).toEqual([]);
+    expect(await ids("\u0645\u0644\u0627\u062d")).toEqual(["file:buffer:rtl"]);
+    expect(await ids("\u{1F4D3}")).toEqual(["file:buffer:astral"]);
+    expect(await ids("\u00e9mile")).toEqual(["file:buffer:upper"]);
+    expect(await ids("e\u0301mile")).toEqual(["file:buffer:upper"]);
   });
 
   it("opens a workspace file by absolute path", async () => {
@@ -264,6 +342,12 @@ describe("content provider", () => {
     );
     const batches: unknown[][] = [];
     await createContentProvider().stream!("todo", (rows) => batches.push(rows), signal());
+    expect(h.streamContent).toHaveBeenCalledWith(
+      "todo",
+      expect.any(Function),
+      expect.any(AbortSignal),
+      "palette",
+    );
     expect(batches).toHaveLength(1);
     const row = batches[0][0] as { label: string; line: number; execute: () => void };
     expect(row.label).toBe("main.rs");

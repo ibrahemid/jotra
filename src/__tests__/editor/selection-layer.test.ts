@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, it, expect, vi } from "vitest";
 import { EditorSelection, EditorState, type Extension } from "@codemirror/state";
-import { Decoration, EditorView, WidgetType, type RectangleMarker } from "@codemirror/view";
+import { Decoration, EditorView, RectangleMarker, WidgetType } from "@codemirror/view";
 import {
   SELECTION_LAYER_CLASS,
   SELECTION_PIECE_CLASS,
@@ -157,8 +157,19 @@ describe("the selection layer", () => {
       (layer) => !layer.classList.contains("cm-cursorLayer") && getComputedStyle(layer).display !== "none",
     );
     expect(painting).toEqual([ours]);
-    const theirs = view.scrollDOM.querySelector(".cm-selectionLayer") as HTMLElement;
-    expect(getComputedStyle(theirs).display).toBe("none");
+    expect(view.scrollDOM.querySelector(".cm-selectionLayer")).toBeNull();
+  });
+
+  it("measures the selection once, with CodeMirror's own selection layer left out", async () => {
+    const forRange = vi.spyOn(RectangleMarker, "forRange");
+    const view = mount("alpha\nbeta", 1, 1);
+    view.dispatch({ selection: EditorSelection.single(1, 8) });
+    await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+    await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+
+    expect(forRange.mock.calls.filter(([, , range]) => !range.empty)).toEqual([]);
+    expect(view.scrollDOM.querySelectorAll(".cm-cursorLayer .cm-cursor")).toHaveLength(1);
+    expect(view.scrollDOM.querySelectorAll(`.${SELECTION_LAYER_CLASS} .${SELECTION_PIECE_CLASS}`)).toHaveLength(2);
   });
 
   it("lets the pointer through to the text under it", () => {

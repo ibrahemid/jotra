@@ -142,13 +142,17 @@ On one generated 5 MiB line of JSON carrying accented words, a word
 and one edit, which must read only around itself, are held to the task budget.
 
 On 20 MiB of generated prose, the reading of a word's last keystroke
-(`zebrafish`, `qxjzv`), after the rest of the word has been read, is held to
+(`zebrafish`, `qxjzv`, `tattoo`), after the rest of the word has been read, is held to
 the editor gate's find rate.
 
 Every timed figure is the best of three runs of its operation: the query typed
-again into an empty field, the edit made again, the line read again from its
-start. Other work on the machine can slow a run but never speed one up, and a
-slower Find slows all three.
+into the empty field of a view opened for that run, then one edit in it; the
+line read again from its start into a new match list. A cost that the first
+query or edit on a document pays is in every run. Other work on the machine
+can slow a run but never speed one up, and a slower Find slows all three.
+What the engine compiles in the first run stays compiled for the next two;
+the editor gate (`scripts/perf-editor.mjs`) times each scenario in a new
+browser context.
 
 Each count is checked against a plain count of the query in the text, on every
 run. For a regular expression that crosses lines that is its matches over the
@@ -282,7 +286,7 @@ that the gate could not measure.
 | JS heap growth | The heap before the open to the heap after it, each after two forced collections |
 | Jump to end | Cmd or Ctrl+End to the first frame that shows the end of the file |
 | Typing p50, p95, max | Keydown to the end of the next frame, for 30 characters typed at the end 110 ms apart |
-| Longest task after typing | The longest main-thread task in the 3.5 s after typing stops (the autosave) |
+| Longest task after typing | The longest main-thread task that starts in the 3.5 s after the last key's frame (the autosave) |
 | Find keystroke p50, max | Keydown to the end of the next frame, typing in the find field a word that occurs about once per 100 KB and then one that occurs nowhere, 150 ms apart |
 | Find to final count | The last keystroke in the find field to the first frame whose overlay shows the final count |
 | Longest task typing in Find | The longest main-thread task from the first keystroke in the find field to the final count |
@@ -301,8 +305,8 @@ a count of the whole text. `md-blocks`, `prose-1MiB-split` and
 `json-1line-5MiB` (wrapping off) then select all and extend a selection one
 row at a time over 40 rows: each of those keystrokes is held to the
 scenario's typing max, one layer paints the selection, and every piece of it
-has to sit inside the text column and within the text of the lines it covers
-plus a newline box. A page error fails the scenario.
+has to stay out of the gutter, inside the text column where lines wrap, and
+within the text of the lines it covers plus a newline box. A page error fails the scenario.
 
 **Scenarios** (fixed seeds, `src/__tests__/editor/fixtures/editor-corpus.ts`):
 
@@ -316,6 +320,7 @@ plus a newline box. A page error fails the scenario.
 | `prose-1MiB-split` | the `prose-1MiB` file shown in both panes after Split right, typed and searched in the second pane while the first takes every change; the scenario fails unless both panes hold the whole file | 1,048,576 | Normal | Normal |
 | `json-1line-5MiB` | JSON on one line | 5,242,880 | Normal | LongLines |
 | `prose-5.1MiB` | prose | 5,347,738 | LargeFile | LargeFile |
+| `prose-5.1MiB-split` | the `prose-5.1MiB` file shown in both panes after Split right, typed and searched in the second pane; the scenario fails unless both panes hold the whole file | 5,347,738 | LargeFile | LargeFile |
 | `log-200k` | a log of 200,000 lines | 22,442,145 | LargeFile | LargeFile |
 | `log-450k` | a log of 450,000 lines, the 50 MB log of the acceptance check | 50,494,988 | LargeFile | LargeFile |
 | `prose-50MiB` | prose | 52,428,800 | LargeFile | LargeFile |
@@ -336,6 +341,7 @@ plus a newline box. A page error fails the scenario.
 | `prose-1MiB-split` | Normal | 80 | 4 | 55 | 40 | 60 | 100 | 100 | 35 | 100 | 485 | 100 | 45 | 100 | 100 |
 | `json-1line-5MiB` | Normal | 260 | 4 | 60 | 70 | 85 | 110 | 100 | 35 | 100 | 465 | 100 | 120 | 150 | 100 |
 | `prose-5.1MiB` | LargeFile | 120 | 11 | 55 | 35 | 55 | 100 | 100 | 35 | 100 | 465 | 100 | 55 | 100 | 100 |
+| `prose-5.1MiB-split` | LargeFile | 120 | 11 | 55 | 35 | 55 | 100 | 100 | 35 | 100 | 465 | 100 | 55 | 100 | 100 |
 | `log-200k` | LargeFile | 305 | 41 | 55 | 40 | 60 | 210 | 210 | 35 | 100 | 465 | 100 | 45 | 240 | 240 |
 | `log-450k` | LargeFile | 655 | 91 | 60 | 40 | 65 | 490 | 490 | 40 | 100 | 635 | 100 | 45 | 580 | 580 |
 | `prose-50MiB` | LargeFile | 980 | 101 | 70 | 35 | 60 | 530 | 530 | 40 | 100 | 950 | 100 | 35 | 630 | 630 |
@@ -378,7 +384,10 @@ typesets in a worker, and Mermaid lays each diagram out in a task of its own on
 the page's thread, after typing pauses. `prose-1MiB-split` came with the
 second pane (ADR-056) and has no audit floor either; its budgets follow the
 same rule from three runs on 2026-10-15, and its typing includes carrying each
-keystroke into the first pane's editor.
+keystroke into the first pane's editor. `prose-5.1MiB-split` carries the
+`prose-5.1MiB` budgets as they stand, with no audit floor and no runs of its
+own yet; what it adds is the count of calls that take the whole document
+during Split right.
 
 **Measured** (worst of three runs; Chromium 153.0.8010.12 headless, Apple M1 Pro with 16 GiB, macOS 26.5, 2026-10-13; the one-minute load average at the start and end of each run beside every row; taken before a window counted only the long tasks that started in it, which can only lower the three longest-task columns):
 
@@ -420,8 +429,8 @@ on the budgets in the table above.
 <!-- editor-perf-section-6:start -->
 | Check | Scenarios | Budget | Runs |
 |---|---|---|---|
-| Find rate | `prose-50MiB`, `prose-300MiB`, `log-300MiB-counts` | 1.6 ms per MiB, the slower word's median of 3 runs | `--strict` |
-| Whole-document calls | every scenario that opens as LargeFile | none in the open, the typing pause or the typing pause with Find open | every run |
+| Find rate | `prose-50MiB`, `prose-300MiB`, `log-300MiB-counts` | 1.6 ms per MiB, the slowest word's median of 3 runs | `--strict` |
+| Whole-document calls | every scenario that opens as LargeFile | none in the open, Split right, the typing pause or the typing pause with Find open | every run |
 | Tab switch back | `prose-4.9MiB`, `md-4.9MiB`, `prose-50MiB` | one `note_file_unchanged`, no `read_buffer_content` or `note_disk_state` and no whole-document call; the undo depth and the selection as they were, and the top of the view within 2 px of where it sat in the document | every run |
 | Paired typing | `prose-4.9MiB`, 12 rounds | the counts on and Find open within 2 times the noise of the counts off, at p50 and max | `--strict` |
 <!-- editor-perf-section-6:end -->
@@ -431,17 +440,20 @@ the word but its last letter is typed and left to settle (with the counts on,
 until they are exact too), and the last letter is profiled with the CDP
 sampling profiler at 200 µs from the keystroke to the final count. The rate is
 the main thread's busy time, every sample but the idle ones, per MiB of the
-file. Each of the two words is typed three times; a word's rate is the median
-of its runs.
+file. The words are `zebrafish`, which every generated file holds about once
+per 100 KB, `qxjzv`, which none holds, and `tattoo`, which none holds either
+and whose rarest letter is common enough that the search reads every line
+rather than skipping ahead to it. Each is typed three times; a word's rate is
+the median of its runs.
 
 **Whole-document calls:** the page wraps `Text.toString` and
 `Text.sliceString` on the document's classes, `TextEncoder.encode` and
 `encodeInto`, and `JSON.stringify`, which also stands for Tauri's
 serialisation of every command's arguments, and notes each call that takes
 1 MiB or more. A call that takes 90% of the document or more fails the
-scenario when it falls in the open (to the first paint), in the typing at the
-end with the 3.5 s after it, or in the typing with Find open with the 3.5 s
-after it. The check counts calls; their times are in the results file. It holds
+scenario when it falls in the open (to the first paint), in Split right (to
+the frame after the second pane holds the file), in the typing at the end with
+the 3.5 s after it, or in the typing with Find open with the 3.5 s after it. The check counts calls; their times are in the results file. It holds
 the scenarios that open as LargeFile: only the large tiers save their changes
 rather than the whole text (ADR-022), and a Normal or LongLines file names its
 language from its text when it opens. The host's own work, generating the files

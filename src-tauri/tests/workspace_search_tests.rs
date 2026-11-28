@@ -20,14 +20,14 @@ use jotra_storage::database::connection::open_database;
 use jotra_storage::database::migrations::run_migrations;
 use jotra_storage::layout_state::LayoutStateStore;
 use jotra_storage::notes_index::NotesIndexStore;
-use jotra_storage::workspace_grep::{GrepLimits, ScanObserver};
+use jotra_storage::workspace_grep::{GrepLimits, GrepOutcome, ScanObserver};
 use jotra_tauri_lib::commands::workspace::{
     run_content_search, search_workspace_files_inner, workspace_index_status_inner, SearchBatch,
 };
 use jotra_tauri_lib::preview::handler::RenderCache;
 use jotra_tauri_lib::quit::QuitState;
 use jotra_tauri_lib::security::AuthorizedPaths;
-use jotra_tauri_lib::state::AppState;
+use jotra_tauri_lib::state::{AppState, SearchGenerations, SearchLane};
 use jotra_tauri_lib::watcher::handler::create_ignore_set;
 use jotra_tauri_lib::workspace_index::{self, WorkspaceIndex};
 use tempfile::TempDir;
@@ -109,7 +109,7 @@ fn make_state(jotra_dir_holder: &TempDir, ws_root: Option<PathBuf>) -> AppState 
         inbox_watcher: Mutex::new(None),
         fts_scheduler: jotra_tauri_lib::fts_scheduler::FtsScheduler::new(),
         workspace_index: Arc::new(RwLock::new(WorkspaceIndex::new(ws_root))),
-        search_generation: Arc::new(AtomicU64::new(0)),
+        search_generations: Default::default(),
         last_disk_hash: Mutex::new(std::collections::HashMap::new()),
         source_records: Mutex::new(std::collections::HashMap::new()),
         buffer_writes: Default::default(),
@@ -269,6 +269,76 @@ fn content_search_superseded_mid_flight_reports_cancelled() {
     let finals: Vec<&SearchBatch> = batches.iter().filter(|b| b.outcome.is_some()).collect();
     assert_eq!(finals.len(), 1);
     assert_eq!(finals[0].generation, 1);
+}
+
+/// Runs a palette search over 800 files and, from inside its walk on the first
+/// file it reaches, a whole search from `lane` over another folder.
+fn palette_search_with_one_started_from(lane: SearchLane) -> GrepOutcome {
+    const FILES: usize = 800;
+    let ws = TempDir::new().unwrap();
+    for i in 0..FILES {
+        write_file(ws.path(), &format!("f{i}.txt"), "needle");
+    }
+    let other = TempDir::new().unwrap();
+    write_file(other.path(), "g.txt", "needle");
+    let root = jotra_tauri_lib::security::canonicalize_root(ws.path()).unwrap();
+    let other_root = jotra_tauri_lib::security::canonicalize_root(other.path()).unwrap();
+
+    let generations = Arc::new(SearchGenerations::default());
+    let quiet: Arc<dyn Fn(SearchBatch) + Send + Sync> = Arc::new(|_| {});
+    let started = Arc::new(AtomicBool::new(false));
+    let on_scanned: ScanObserver = {
+        let generations = generations.clone();
+        let quiet = quiet.clone();
+        Arc::new(move |_scanned| {
+            if !started.swap(true, Ordering::SeqCst) {
+                run_content_search(
+                    other_root.clone(),
+                    generations.counter(lane),
+                    "needle".to_string(),
+                    GrepLimits::default(),
+                    quiet.clone(),
+                    None,
+                )
+                .unwrap();
+            }
+        })
+    };
+    let limits = GrepLimits {
+        max_results: 1_000_000,
+        ..GrepLimits::default()
+    };
+    run_content_search(
+        root,
+        generations.counter(SearchLane::Palette),
+        "needle".to_string(),
+        limits,
+        quiet,
+        Some(on_scanned),
+    )
+    .unwrap()
+}
+
+#[test]
+fn content_search_from_the_sidebar_leaves_a_palette_search_running() {
+    let outcome = palette_search_with_one_started_from(SearchLane::Sidebar);
+    assert!(!outcome.cancelled);
+    assert_eq!(outcome.files_scanned, 800);
+    assert_eq!(outcome.hit_count, 800);
+}
+
+#[test]
+fn content_search_from_the_palette_supersedes_an_older_palette_search() {
+    let outcome = palette_search_with_one_started_from(SearchLane::Palette);
+    assert!(outcome.cancelled);
+    assert!(outcome.files_scanned < 800);
+}
+
+#[test]
+fn search_lane_reads_the_names_the_frontend_sends() {
+    let lanes: Vec<SearchLane> = serde_json::from_str(r#"["palette","sidebar"]"#).unwrap();
+    assert_eq!(lanes, vec![SearchLane::Palette, SearchLane::Sidebar]);
+    assert!(serde_json::from_str::<SearchLane>(r#""editor""#).is_err());
 }
 
 /// The notes watcher's subscriber, driven the way `lib.rs` wires it: one

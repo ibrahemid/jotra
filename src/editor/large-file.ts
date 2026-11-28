@@ -93,6 +93,19 @@ export function editorTierForContent(buffer: BufferDocument, content: string): E
   return { mode: { kind: longest > MAX_NORMAL_LINE_LENGTH ? "LongLines" : "Normal" }, longest };
 }
 
+/**
+ * [`editorTierForContent`] for a document already in an editor, read line by
+ * line: the mode it gives for `doc.toString()`, without building that string.
+ */
+export function editorTierForDocument(buffer: BufferDocument, doc: Text): EditorTier {
+  if (buffer.read_only) return { mode: { kind: "Binary" }, longest: 0 };
+  if (Math.max(buffer.size_bytes, doc.length) > THRESHOLD_NORMAL_BYTES) {
+    return { mode: { kind: "LargeFile" }, longest: 0 };
+  }
+  const longest = longestLineOfDocument(doc, LINE_SCAN_LIMIT);
+  return { mode: { kind: longest > MAX_NORMAL_LINE_LENGTH ? "LongLines" : "Normal" }, longest };
+}
+
 /** [`editorTierForContent`]'s mode. */
 export function editorModeForContent(buffer: BufferDocument, content: string): FileOpenMode {
   return editorTierForContent(buffer, content).mode;

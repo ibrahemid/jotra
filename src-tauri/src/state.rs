@@ -85,6 +85,34 @@ pub enum NotesRootFallbackReason {
     HoldsJotraData,
 }
 
+/// Where a folder's text is searched from. Each place keeps its own content
+/// search, so a query typed in one never stops the other's walk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SearchLane {
+    /// Search Everywhere.
+    Palette,
+    /// The sidebar's search field.
+    Sidebar,
+}
+
+/// One content-search generation counter per [`SearchLane`] (ADR-026).
+#[derive(Debug, Default)]
+pub struct SearchGenerations {
+    palette: Arc<AtomicU64>,
+    sidebar: Arc<AtomicU64>,
+}
+
+impl SearchGenerations {
+    /// The counter a search from `lane` bumps and is cancelled by.
+    pub fn counter(&self, lane: SearchLane) -> Arc<AtomicU64> {
+        match lane {
+            SearchLane::Palette => self.palette.clone(),
+            SearchLane::Sidebar => self.sidebar.clone(),
+        }
+    }
+}
+
 /// The notes folder startup was asked for and did not keep.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct NotesRootFallback {
@@ -244,10 +272,11 @@ pub struct AppState {
     /// In-memory workspace file-name index (ADR-026). Shared with the watcher
     /// subscriber and the background build thread.
     pub workspace_index: crate::workspace_index::SharedIndex,
-    /// Monotonic content-search generation. Each `search_workspace_content`
-    /// call bumps it and captures its value; the walker's cancel closure
-    /// compares against this so a newer query stops the older one (ADR-026).
-    pub search_generation: Arc<AtomicU64>,
+    /// Monotonic content-search generations, one per [`SearchLane`]. Each
+    /// `search_workspace_content` call bumps its lane's and captures the value;
+    /// the walker's cancel closure compares against it so a newer query from
+    /// the same place stops the older one (ADR-026).
+    pub search_generations: SearchGenerations,
     /// What a buffer's file held at the moment Jotra last read or wrote it,
     /// keyed by buffer id.
     ///
@@ -590,7 +619,7 @@ impl AppState {
             inbox_watcher: Mutex::new(None),
             fts_scheduler: FtsScheduler::new(),
             workspace_index,
-            search_generation: Arc::new(AtomicU64::new(0)),
+            search_generations: SearchGenerations::default(),
             last_disk_hash: Mutex::new(recovered_disk_states),
             source_records: Mutex::new(HashMap::new()),
             buffer_writes: KeyedQueue::new(),

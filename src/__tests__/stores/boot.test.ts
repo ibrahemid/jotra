@@ -183,6 +183,7 @@ describe("the window's plan", () => {
       "notes:swept",
       "workspace:changed",
       "workspace:swept",
+      "notes:indexed",
       "inbox:file-arrived",
       "window:shown",
       "ai:rewrite",

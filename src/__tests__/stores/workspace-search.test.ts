@@ -79,13 +79,13 @@ describe("workspaceSearchStore", () => {
     await withWorkspace();
     h.searchWorkspaceContent.mockRejectedValue(new Error("grep died"));
     await expect(
-      workspaceSearchStore.streamContent("todo", vi.fn(), new AbortController().signal),
+      workspaceSearchStore.streamContent("todo", vi.fn(), new AbortController().signal, "palette"),
     ).rejects.toThrow("grep died");
   });
 
   it("does not grep when no workspace folder is open", async () => {
     const onBatch = vi.fn();
-    await workspaceSearchStore.streamContent("todo", onBatch, new AbortController().signal);
+    await workspaceSearchStore.streamContent("todo", onBatch, new AbortController().signal, "palette");
     expect(h.searchWorkspaceContent).not.toHaveBeenCalled();
     expect(onBatch).not.toHaveBeenCalled();
   });
@@ -99,7 +99,7 @@ describe("workspaceSearchStore", () => {
       },
     );
     const onBatch = vi.fn();
-    await workspaceSearchStore.streamContent("todo", onBatch, new AbortController().signal);
+    await workspaceSearchStore.streamContent("todo", onBatch, new AbortController().signal, "palette");
     expect(onBatch).toHaveBeenCalledTimes(2);
     expect(workspaceSearchStore.lastOutcome()?.hit_count).toBe(1);
   });
@@ -112,7 +112,7 @@ describe("workspaceSearchStore", () => {
       },
     );
     const fresh = vi.fn();
-    await workspaceSearchStore.streamContent("new", fresh, new AbortController().signal);
+    await workspaceSearchStore.streamContent("new", fresh, new AbortController().signal, "palette");
     expect(fresh).toHaveBeenCalledTimes(1);
 
     h.searchWorkspaceContent.mockImplementationOnce(
@@ -122,7 +122,7 @@ describe("workspaceSearchStore", () => {
       },
     );
     const later = vi.fn();
-    await workspaceSearchStore.streamContent("later", later, new AbortController().signal);
+    await workspaceSearchStore.streamContent("later", later, new AbortController().signal, "palette");
     expect(later).toHaveBeenCalledTimes(1);
     expect(later.mock.calls[0][0].hits[0].path).toBe("live.rs");
   });
@@ -137,8 +137,32 @@ describe("workspaceSearchStore", () => {
       },
     );
     const onBatch = vi.fn();
-    await workspaceSearchStore.streamContent("todo", onBatch, controller.signal);
+    await workspaceSearchStore.streamContent("todo", onBatch, controller.signal, "palette");
     expect(onBatch).not.toHaveBeenCalled();
+  });
+
+  it("keeps each lane's generation apart, so a palette query leaves the sidebar's walk live", async () => {
+    await withWorkspace();
+    h.searchWorkspaceContent.mockImplementationOnce(
+      async (_q: string, cb: (b: SearchBatch) => void, lane: string) => {
+        expect(lane).toBe("palette");
+        cb({ generation: 9, hits: [hit("palette.rs", 1)], outcome: null });
+      },
+    );
+    await workspaceSearchStore.streamContent("todo", vi.fn(), new AbortController().signal, "palette");
+
+    h.searchWorkspaceContent.mockImplementationOnce(
+      async (_q: string, cb: (b: SearchBatch) => void, lane: string) => {
+        expect(lane).toBe("sidebar");
+        cb({ generation: 1, hits: [hit("sidebar.rs", 1)], outcome: null });
+        cb({ generation: 1, hits: [], outcome: outcome({ hit_count: 4 }) });
+      },
+    );
+    const sidebar = vi.fn();
+    await workspaceSearchStore.streamContent("todo", sidebar, new AbortController().signal, "sidebar");
+    expect(sidebar).toHaveBeenCalledTimes(2);
+    expect(sidebar.mock.calls[0][0].hits[0].path).toBe("sidebar.rs");
+    expect(workspaceSearchStore.lastOutcome()).toBeNull();
   });
 
   it("surfaces a truncated grep outcome", async () => {
@@ -148,7 +172,7 @@ describe("workspaceSearchStore", () => {
         cb({ generation: 30, hits: [], outcome: outcome({ truncated: true, hit_count: 500 }) });
       },
     );
-    await workspaceSearchStore.streamContent("todo", vi.fn(), new AbortController().signal);
+    await workspaceSearchStore.streamContent("todo", vi.fn(), new AbortController().signal, "palette");
     expect(workspaceSearchStore.lastOutcome()?.truncated).toBe(true);
   });
 });

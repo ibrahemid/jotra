@@ -12,7 +12,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64};
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, RwLock};
 
 use jotra_core::config::JotraConfig;
@@ -129,7 +129,7 @@ impl App {
             workspace_index: Arc::new(RwLock::new(
                 jotra_tauri_lib::workspace_index::WorkspaceIndex::new(None),
             )),
-            search_generation: Arc::new(AtomicU64::new(0)),
+            search_generations: Default::default(),
             last_disk_hash: Mutex::new(HashMap::new()),
             source_records: Mutex::new(HashMap::new()),
             buffer_writes: Default::default(),

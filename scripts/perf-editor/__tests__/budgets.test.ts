@@ -15,6 +15,8 @@ import {
   filterTasksStartedIn,
   findRate,
   holdsWholeDocumentCalls,
+  IDLE_WINDOW_MS,
+  idleTasks,
   maximum,
   median,
   middle,
@@ -22,6 +24,7 @@ import {
   overBudget,
   pairedTyping,
   percentile,
+  selectionProblems,
   tabSwitchProblems,
   tabSwitchTopDrift,
   wholeDocumentCalls,
@@ -32,6 +35,8 @@ import {
   type TypingRound,
 } from "../budgets.mjs";
 import { classifySize } from "../../../demo/backend/classify";
+import { ANCHOR_DENSITY } from "../../../src/editor/search/scanner";
+import { RARE_WORD, generateCorpusText } from "../../../src/__tests__/editor/fixtures/editor-corpus";
 
 const ROOT = process.cwd();
 const doc = (path: string) => readFileSync(join(ROOT, path), "utf8");
@@ -93,6 +98,24 @@ describe("editor perf gate long tasks", () => {
   it("leaves out a task that started before the window and was reported inside it", () => {
     expect(filterTasksStartedIn([{ start: 900, duration: 400 }], from, to)).toEqual([]);
     expect(filterTasksStartedIn([], from, to)).toEqual([]);
+  });
+});
+
+describe("editor perf gate window after typing", () => {
+  const keys = [
+    { key: "a", at: 1_000, ms: 12 },
+    { key: "b", at: 1_110, ms: 20 },
+  ];
+
+  it("opens when the last key's frame lands, before the driver's next call", () => {
+    const lastKey = { start: 1_111, duration: 60 };
+    const saveAt102 = { start: 1_212, duration: 54 };
+    const late = { start: 1_130 + IDLE_WINDOW_MS, duration: 70 };
+    expect(idleTasks([lastKey, saveAt102, late], keys)).toEqual([saveAt102]);
+  });
+
+  it("has no window when no key was recorded", () => {
+    expect(idleTasks([{ start: 1_212, duration: 54 }], [])).toBeNull();
   });
 });
 
@@ -222,6 +245,11 @@ describe("editor perf gate whole-document calls", () => {
     for (const id of FIND_RATE.scenarios) {
       expect(holdsWholeDocumentCalls(SCENARIOS.find((scenario) => scenario.id === id)!), id).toBe(true);
     }
+  });
+
+  it("holds a large file shown in both panes", () => {
+    const shownTwice = SCENARIOS.filter((scenario) => scenario.split && holdsWholeDocumentCalls(scenario));
+    expect(shownTwice.map((scenario) => scenario.id)).toEqual(["prose-5.1MiB-split"]);
   });
 });
 
@@ -429,8 +457,50 @@ describe("editor perf gate tab switch", () => {
   });
 });
 
+describe("editor perf gate selection geometry", () => {
+  const column = { left: 100, right: 500 };
+  const row = { top: 100, bottom: 120, slack: 9 };
+
+  it("lets a line that does not wrap paint past the column, and only to its text", () => {
+    const overflowing = { ...row, textLeft: 106, textRight: 900 };
+    const editor = { wraps: false, column, layers: 1, lines: [overflowing] };
+    expect(selectionProblems([{ ...editor, pieces: [{ left: 300, right: 904, top: 100, bottom: 120 }] }])).toEqual([]);
+    expect(selectionProblems([{ ...editor, pieces: [{ left: 300, right: 960, top: 100, bottom: 120 }] }])).toEqual([
+      "a selection piece runs past its line's text: 300 to 960, the text 106 to 900",
+    ]);
+    expect(selectionProblems([{ ...editor, pieces: [{ left: 60, right: 300, top: 100, bottom: 120 }] }])).toEqual([
+      "a selection piece paints into the gutter: 60 to 300, the column 100 to 500",
+    ]);
+  });
+
+  it("holds a wrapping editor's pieces inside the column", () => {
+    const editor = { wraps: true, column, layers: 1, lines: [{ ...row, textLeft: 106, textRight: 498 }] };
+    expect(selectionProblems([{ ...editor, pieces: [{ left: 106, right: 520, top: 100, bottom: 120 }] }])).toEqual([
+      "a selection piece paints into the gutter: 106 to 520, the column 100 to 500",
+    ]);
+    expect(selectionProblems([{ ...editor, layers: 2, pieces: [] }])).toEqual(["2 layers paint the selection"]);
+  });
+});
+
 describe("editor perf gate section 6 checks", () => {
   const ids = (cell: string) => [...cell.matchAll(/`([^`]+)`/g)].map((match) => match[1]);
+
+  it("times a word whose rarest letter is too common for the search to skip ahead to", () => {
+    const prose = generateCorpusText({ name: "prose.txt", kind: "prose", size: MiB });
+    const others = [
+      generateCorpusText({ name: "notes.md", kind: "markdown", size: MiB, sectionBytes: 10_480 }),
+      generateCorpusText({ name: "blocks.md", kind: "markdown-blocks", size: 0 }),
+      generateCorpusText({ name: "data.json", kind: "single-line-json", size: MiB }),
+      generateCorpusText({ name: "server.log", kind: "log", size: 0, lines: 3_000 }),
+    ];
+    const perLetter = (letter: string) => prose.split(letter).length - 1;
+    const rarest = (word: string) => Math.min(...[...word].map(perLetter));
+    expect(FIND_RATE.words).toContain(RARE_WORD);
+    expect(FIND_RATE.words.some((word) => rarest(word) > prose.length / ANCHOR_DENSITY)).toBe(true);
+    for (const word of FIND_RATE.words.filter((w) => w !== RARE_WORD)) {
+      for (const text of [prose, ...others]) expect(text.includes(word), word).toBe(false);
+    }
+  });
 
   it("runs each check on scenarios the gate has", () => {
     const known = new Set(SCENARIOS.map((scenario) => scenario.id));
@@ -443,7 +513,7 @@ describe("editor perf gate section 6 checks", () => {
     const rows = Object.fromEntries(tableRows(doc("docs/perf-budgets.md"), "editor-perf-section-6").map((row) => [row[0], row.slice(1)]));
     expect(Object.keys(rows)).toEqual(["Find rate", "Whole-document calls", "Tab switch back", "Paired typing"]);
     expect(ids(rows["Find rate"][0])).toEqual(FIND_RATE.scenarios);
-    expect(rows["Find rate"][1]).toBe(`${FIND_RATE.budgetMsPerMiB} ms per MiB, the slower word's median of ${FIND_RATE.runs} runs`);
+    expect(rows["Find rate"][1]).toBe(`${FIND_RATE.budgetMsPerMiB} ms per MiB, the slowest word's median of ${FIND_RATE.runs} runs`);
     expect(ids(rows["Tab switch back"][0])).toEqual(TAB_SWITCH.scenarios);
     expect(rows["Tab switch back"][1]).toContain(`within ${TAB_SWITCH.topDriftPx} px`);
     expect(ids(rows["Paired typing"][0])).toEqual([PAIRED_TYPING.scenario]);

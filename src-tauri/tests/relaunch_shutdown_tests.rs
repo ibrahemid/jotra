@@ -103,7 +103,7 @@ fn make_state(dir: &TempDir) -> AppState {
         workspace_index: Arc::new(RwLock::new(
             jotra_tauri_lib::workspace_index::WorkspaceIndex::new(None),
         )),
-        search_generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        search_generations: Default::default(),
         last_disk_hash: Mutex::new(std::collections::HashMap::new()),
         source_records: Mutex::new(std::collections::HashMap::new()),
         buffer_writes: Default::default(),
