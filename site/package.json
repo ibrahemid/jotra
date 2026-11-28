@@ -28,7 +28,8 @@
   },
   "pnpm": {
     "overrides": {
-      "esbuild@<0.28.1": "^0.28.1"
+      "esbuild@<0.28.1": "^0.28.1",
+      "@astrojs/astro2tsx@<0.1.4": "0.1.4"
     },
     "auditConfig": {
       "ignoreGhsas": [
