@@ -7,6 +7,7 @@ import { aiConnectionStore } from "../stores/global/ai-connection";
 import { ON_DEVICE_PROVIDER } from "../stores/global/ai-providers";
 import { configStore } from "../stores/global/config";
 import { REWRITE_ACTIONS } from "./rewrite-actions";
+import { consentRouteOf, rewriteConsentText } from "../lib/ai-sends";
 import type { Command } from "../types/commands";
 import type { AiEndpointState } from "../stores/global/ai-rewrite";
 import type { AiAction } from "../services/tauri";
@@ -16,11 +17,6 @@ export type { AiAction };
 /** What a base URL the guard turns away has to be instead. */
 export const BASE_URL_RULE =
   "Use https, or http for this machine or an IP address on your local network.";
-
-/** How the consent sheet for an address on a private network describes the
- * connection check. */
-export const PRIVATE_CHECK =
-  "Jotra also checks the address is reachable. The check sends no text.";
 
 /**
  * Resolves everything that would block a rewrite, in one pass, before any text
@@ -74,13 +70,7 @@ async function clearBlockersBeforeSending(wholeDocument: number | null): Promise
     const host = endpoint.host_port ?? endpoint.host;
     const confirmed = await requestConfirm({
       title: `Send text to ${host}?`,
-      message: endpoint.is_private_network
-        ? wholeDocument === null
-          ? `The text you rewrite is sent to this address on your local network. ${PRIVATE_CHECK}`
-          : `No text is selected, so the whole document (${wholeDocument} characters) is sent to this address on your local network. ${PRIVATE_CHECK}`
-        : wholeDocument === null
-          ? "The text you rewrite is sent with your API key. Jotra also sends the key on its own to check the host is reachable. The check sends no text."
-          : `No text is selected, so the whole document (${wholeDocument} characters) is sent with your API key. Jotra also sends the key on its own to check the host is reachable. The check sends no text.`,
+      message: rewriteConsentText(wholeDocument, consentRouteOf(endpoint)),
       confirmLabel: "Send",
       defaultAction: "cancel",
     });

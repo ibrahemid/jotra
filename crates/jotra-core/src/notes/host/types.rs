@@ -51,6 +51,15 @@ pub struct WriteReceipt {
     /// landed has to know the difference.
     #[serde(default = "changed_by_default")]
     pub changed: bool,
+    /// The app's version store holds the text this write replaced, so Revert
+    /// To can put it back.
+    ///
+    /// False for a write that replaced nothing (a new note, or one that
+    /// changed no bytes), for a note outside the app's notes folder, for a
+    /// text over the size versions are kept for, and for a host that keeps no
+    /// versions.
+    #[serde(default)]
+    pub version_kept: bool,
 }
 
 /// One file as the folder index lists it (ADR-052).

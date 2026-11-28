@@ -17,6 +17,7 @@ import {
 import type { DictationConfig, DictationEngine, DictationProvider } from "../../../types/config";
 import Button from "../../Button/Button";
 import { patchConfig } from "../controls";
+import { cleanUpSendsText, dictationConsentText, sendRouteOf } from "../../../lib/ai-sends";
 import { SettingsRow, SwitchRow } from "../SettingsRow";
 import "./DictationRows.css";
 
@@ -25,7 +26,7 @@ const ENGINES: readonly { id: DictationEngine; label: string }[] = [
   { id: "on_device", label: "On this Mac" },
 ];
 
-function patchDictation(fields: Partial<DictationConfig>): Promise<void> {
+function patchDictation(fields: Partial<DictationConfig>): Promise<boolean> {
   return patchConfig((prev) => ({ ...prev, dictation: { ...prev.dictation, ...fields } }));
 }
 
@@ -93,8 +94,9 @@ export default function DictationRows() {
   };
   const cleanUpDetail = () => {
     if (!aiReady()) return undefined;
-    if (aiEndpoint()?.is_on_device) return "Runs on this Mac.";
-    return aiHost() ? `Sends the text to ${aiHost()}.` : undefined;
+    const state = aiEndpoint();
+    if (state?.is_on_device) return "Runs on this Mac.";
+    return state && aiHost() ? cleanUpSendsText(aiHost(), sendRouteOf(state)) : undefined;
   };
 
   function onProviderChange(next: DictationProvider) {
@@ -277,7 +279,10 @@ export default function DictationRows() {
         <Show when={consentNeeded()}>
           <div class="settings-ai-consent" role="note" data-consent="dictation">
             <p class="settings-ai-consent-text">
-              What you dictate is sent to {endpoint()?.host}.
+              {dictationConsentText(
+                endpoint()?.host ?? "",
+                endpoint()?.needs_key === true || endpoint()?.key.is_set === true,
+              )}
             </p>
             <Button data-action="dictation-consent" onClick={() => void onConsent()}>
               Allow

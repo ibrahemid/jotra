@@ -112,6 +112,20 @@ describe("the Apps step", () => {
     for (const name of ["MCP", "Claude Code", "Cursor"]) expect(card).toContain(name);
   });
 
+  it("names what Chat, Rewrite and Dictation send on the cards that switch them on", () => {
+    const { container } = mount();
+    const card = (id: string) => container.querySelector(`[data-app='${id}']`)!.textContent ?? "";
+    expect(card("chat")).toContain(
+      "Chat sends your messages, the conversation's earlier messages, and the text of each file it can read, the file in front included. It names a file in your folder by its path there, and a file outside your folder by its name and the name of the folder that holds it. All of it goes to a model you choose: one on this computer, or a provider with your key.",
+    );
+    expect(card("rewrite")).toContain(
+      "Rewrite sends the text you rewrite and any instruction you type for it to a model you choose: one on this computer, or a provider with your key.",
+    );
+    expect(card("dictation")).toContain(
+      "Through an API, it sends the audio you dictate and the end of the text heard so far to the service you choose, with your key when it takes one. Clean-up sends the text you dictate to the AI connection.",
+    );
+  });
+
   it("puts the reader on the first switch", () => {
     const { container } = mount();
     expect(document.activeElement).toBe(switchFor(container, "chat"));

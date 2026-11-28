@@ -28,7 +28,9 @@ so a configured folder that is not there is still the folder named, and the
 verb that needs it says it could not be read.
 
 The index is opened read-only. The command runs no migration, writes no row and
-creates no database. Reading a WAL database does make SQLite create the `-shm`
+creates no index database. Only the app builds the index, so on a machine where Jotra
+has not run, `links`, `backlinks`, `properties`, `tags` and `search` exit 1 and
+say to open Jotra once. Reading a WAL database does make SQLite create the `-shm`
 and `-wal` companions when they are absent; no frame is written into either.
 
 Link resolution is `jotra_core::notes::links` reached through `jotra-storage`, the
@@ -56,10 +58,10 @@ exit 1, as it is for a connected program.
 | `jotra search <query> [--limit N] [--json]` | files whose text matches, best match first (20 unless `--limit`) |
 | `jotra cat <file> [--json]` | the file's text, as written |
 | `jotra ls [<folder>] [--json]` | every file in the folder, or in one folder inside it |
-| `jotra append <file> [--json]` | adds piped stdin to the end of the file |
-| `jotra today [--append] [--no-open] [--json]` | opens today's file, creating it when the day has none |
+| `jotra append <file> [-] [--json]` | adds piped stdin to the end of the file |
+| `jotra today [--append [-]] [--no-open] [--json]` | opens today's file, creating it when the day has none |
 | `jotra open <name>[:<line>] [--wait] [--json]` | opens a file in the folder by name, at a line |
-| `jotra new [<name>] [--json]` | creates a file, holding piped stdin when there is any, and prints its path |
+| `jotra new [<name>] [-] [--json]` | creates a file, holding piped stdin when there is any, and prints its path |
 | `jotra rename <file> <new-name> [--json]` | renames a file inside its folder |
 | `jotra trash <file> [--json]` | moves a file to the trash and prints where it was |
 | `jotra mcp` | serves the folder to an MCP client over stdin and stdout |
@@ -105,7 +107,12 @@ until Connected programs is on in Settings, Apps and the client is approved
 there. `jotra mcp --help` prints its usage. Started as `writ mcp`, the server
 names itself `writ` and lists the tool `open_in_writ`, so a program registered
 under that name keeps its approvals; under any other name it is `jotra` with
-`open_in_jotra`. Both accept either tool name.
+`open_in_jotra`. Both accept either tool name. A write to a file in the app's
+notes folder keeps the text it replaced as a version, up to 2 MB, and each
+write answers `version_kept`: false for a new file, a write that leaves the
+file as it was, a replaced text over 2 MB, or a version the store could not
+keep. With `JOTRA_NOTES_DIR` naming a folder outside it nothing is kept, and
+the server's instructions and write tools say so.
 
 ## Exit codes
 
@@ -118,9 +125,10 @@ under that name keeps its approvals; under any other name it is `jotra` with
 Code 1 covers: no file of that name, a name two files answer to, a file the
 index does not hold yet, an absent index, an index written under a different
 schema version than this build reads, a file outside the notes folder, a file
-over 2 MB for `cat` and `append`, a failed create, rename, trash or append, and
-an open Jotra did not take. Code 2 prints what was wrong and the usage on
-stderr. `append` and `today --append` with nothing piped exit 2. The
+over 2 MB for `cat` and `append`, a failed create, rename, trash or append, an
+open Jotra did not take, and an open stdin that sends nothing for 5 seconds
+without `-`. Code 2 prints what was wrong on stderr, with the usage or a Try: line. `append` and
+`today --append` with nothing piped exit 2, as does `-` with nothing piped. The
 file-opening path uses the same codes: two folders at once, a file and a folder
 together, `--wait` on a folder, `--no-open` with a path, and `jotra -` with
 nothing piped exit 2.
@@ -255,7 +263,7 @@ ordered by file count descending, then by tag. `notes` counts files, not
 mentions: a file tagged twice with one tag counts once.
 
 `notes_folder` is the folder this invocation resolved, from `JOTRA_NOTES_DIR`,
-then the config, then the default. The tags come from the index, which
+then `WRIT_NOTES_DIR`, then the config, then the default. The tags come from the index, which
 describes the folder the app last read. They are the same folder unless
 `JOTRA_NOTES_DIR` points somewhere the app has never indexed, so read the field
 as where this command was pointed rather than as where a tag was found.
@@ -300,20 +308,26 @@ A `<folder>` is matched against each path relative to the notes folder, so
 
 ```json
 {"note": "/Users/x/Jotra/Plan.txt", "bytes": 32,
- "hash": "<sha-256 of the file's bytes>", "changed": true}
+ "hash": "<sha-256 of the file's bytes>", "changed": true, "version_kept": true}
 ```
 
 `changed` is `false` when the piped text held nothing but blank space and
-nothing was written.
+nothing was written. A name no file has is then not created: `note` is the
+path it would have and `bytes` is 0. `version_kept` is whether the text the
+append replaced was kept as a version, which happens only for a file in the
+app's notes folder holding 2 MB or less; a new file has no earlier text to
+keep.
 
 ### `jotra today --json`
 
 ```json
-{"note": "/Users/x/Jotra/2026-10-15.txt", "created": false, "changed": true}
+{"note": "/Users/x/Jotra/2026-10-15.txt", "created": false, "changed": true,
+ "version_kept": true}
 ```
 
 `created` is whether this run made the day's file; `changed` whether
-`--append` added anything.
+`--append` added anything; `version_kept` whether the text it replaced was
+kept as a version, as for `jotra append`.
 
 ### `jotra open --json`
 
@@ -343,9 +357,19 @@ what the file held, so Revert To in Jotra can put it back. A file outside the
 app's notes folder keeps no version, as in the app. A bare name no file has yet
 is created in the notes folder holding the text. `today --append` does the same
 to the day's file, `<yyyy-mm-dd>.<ext>`, found and minted by the rule the
-window's Today's File uses.
+window's Today's File uses. Blank text adds nothing: `append` then creates no
+file, and `today` still makes the day's file.
 
 `new` with piped stdin creates the file holding the text as piped.
+
+`new`, `append` and `today --append` write nothing before stdin is read to its
+end. A stdin that is closed or empty is read at once. On an open stdin the
+first byte has 5 seconds to come; once it has, the rest is read however long it
+takes. When nothing comes in 5 seconds, the command exits 1 with nothing
+written and stderr names the two ways out: pass `-` to wait for slow input, or
+close stdin. With `-` there is no limit: the command waits for stdin to close,
+and stderr says it is waiting once 5 seconds pass. Verbs that take no piped
+text never read stdin. A failed read exits 1 with nothing written.
 
 `new` with no name mints the name the window's New File mints,
 `jotra-<yymmdd>-<hhmm>` in local time (`jotra_core::notes::minted_stem`). A name
@@ -356,8 +380,8 @@ same minute is `jotra-260921-0748-2` (`dedupe_file_name`). A name ending in
 `.md`, `.markdown`, `.txt` or `.text` sets the extension, so `jotra new
 Groceries.md` makes a Markdown file whatever the config says
 (`jotra_core::notes::explicit_extension`); otherwise the extension is the
-configured one, `[files] default_extension`, `txt` or `md`. The file is created
-empty. `new` needs no index.
+configured one, `[files] default_extension`, `txt` or `md`. Without piped text
+the file is created empty. `new` needs no index.
 
 `rename` and `trash` go through `jotra_storage::note_ops`, the same functions the
 app's menu items call. Neither passes a stamp: the stamp exists to keep the app

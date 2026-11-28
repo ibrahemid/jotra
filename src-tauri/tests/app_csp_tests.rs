@@ -91,19 +91,21 @@ fn no_form_posts_anywhere() {
 
 /// The frontend makes no fetch, XHR, WebSocket or EventSource request; the
 /// updater runs in Rust. The only connections are IPC, which WebView2 serves
-/// as `http://ipc.localhost`.
+/// as `http://ipc.localhost`. Not even the app's own origin: a script that got
+/// into the window cannot read the app's files back with `fetch`.
 #[test]
 fn connections_reach_only_the_ipc_origins() {
     for windows in [false, true] {
         assert_eq!(
             directive(&app_csp_for(windows), "connect-src"),
-            "'self' ipc: http://ipc.localhost"
+            "ipc: http://ipc.localhost"
         );
     }
 }
 
-/// Images come from the app, inline data, and the preview scheme's document
-/// scope, which serves the editor's images read-only (ADR-035). The asset
+/// Images come from the app, inline data, and the preview scheme, which serves
+/// the editor's images read-only (ADR-035): the whole scheme on macOS and
+/// Linux, its document origin on Windows. The asset
 /// protocol is not enabled, so `asset:` would only be a source an injected
 /// script could aim at later.
 #[test]

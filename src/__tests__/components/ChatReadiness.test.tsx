@@ -139,7 +139,7 @@ describe("the readiness line", () => {
   }
 
   it("says what chat sends where before a model is chosen, and only then", () => {
-    const explains = "Chat sends what you attach to a model you choose";
+    const explains = "Chat sends your messages";
     mocks.readiness.mockReturnValue({ state: "no_model", message: "No model is set.", action: SETTINGS });
     const { container } = render(() => <ChatReadiness />);
     expect(container.textContent).toContain(explains);
@@ -147,6 +147,19 @@ describe("the readiness line", () => {
     mocks.readiness.mockReturnValue(CASES.find((c) => c.readiness.state === "no_key")!.readiness);
     const other = render(() => <ChatReadiness />);
     expect(other.container.textContent).not.toContain(explains);
+  });
+
+  it("names the messages, the earlier turns and the file in front among what chat sends", () => {
+    mocks.readiness.mockReturnValue({ state: "no_model", message: "No model is set.", action: SETTINGS });
+    const { container } = render(() => <ChatReadiness />);
+    const help = container.querySelector(".chat-readiness-help")!.textContent ?? "";
+    expect(help).toContain("your messages");
+    expect(help).toContain("the conversation's earlier messages");
+    expect(help).toContain("the text of each file it can read");
+    expect(help).toContain("the file in front included");
+    expect(help).toContain(
+      "a file outside your folder by its name and the name of the folder that holds it",
+    );
   });
 
   it("puts the chat back on the connection's model", () => {
@@ -177,7 +190,9 @@ describe("the first-use card", () => {
     mocks.readiness.mockReturnValue(CASES[1].readiness);
     const { findByText, getByText, queryByText, container } = render(() => <ChatReadiness />);
 
-    expect(container.textContent).toContain("Chat sends what you attach to a model you choose: one on this computer, or a provider with your key.");
+    expect(container.querySelector(".chat-readiness-help")!.textContent).toBe(
+      "Chat sends your messages, the conversation's earlier messages, and the text of each file it can read, the file in front included. It names a file in your folder by its path there, and a file outside your folder by its name and the name of the folder that holds it. All of it goes to a model you choose: one on this computer, or a provider with your key.",
+    );
     fireEvent.click(await findByText("Use Ollama"));
     await waitFor(() => expect(mocks.selectProvider).toHaveBeenCalledWith("ollama"));
     await waitFor(() => expect(mocks.check).toHaveBeenCalled());

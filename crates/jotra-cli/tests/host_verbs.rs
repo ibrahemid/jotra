@@ -8,7 +8,9 @@
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::{Child, Command, Output, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use jotra_core::instance::OpenRequest;
@@ -122,27 +124,56 @@ fn json(output: &Output) -> Value {
         .unwrap_or_else(|_| panic!("one JSON document: {}", stdout(output)))
 }
 
-/// Plays the running app: takes the first request that arrives, answers its
-/// wait after `answer_after`, and hands it back.
-fn running_app(
-    data: &Path,
-    answer_after: Option<Duration>,
-) -> std::thread::JoinHandle<OpenRequest> {
-    let data = data.to_path_buf();
-    std::thread::spawn(move || {
-        let deadline = Instant::now() + Duration::from_secs(10);
-        loop {
-            if let Some(request) = take_requests(&data).into_iter().next() {
-                if let (Some(after), Some(token)) = (answer_after, request.wait_token()) {
-                    std::thread::sleep(after);
-                    release_wait(&data, token);
-                }
-                return request;
-            }
-            assert!(Instant::now() < deadline, "no request arrived");
+/// The test playing the running app, on a thread of its own.
+struct RunningApp {
+    command_ended: Arc<AtomicBool>,
+    thread: std::thread::JoinHandle<Option<OpenRequest>>,
+}
+
+impl RunningApp {
+    /// The request the command sent, asked for once the command has ended.
+    fn request(self) -> OpenRequest {
+        self.command_ended.store(true, Ordering::SeqCst);
+        self.thread
+            .join()
+            .expect("app")
+            .expect("the command ended without sending a request")
+    }
+
+    /// The request `child` sends, taken while it still runs.
+    fn request_from(self, child: &mut Child) -> OpenRequest {
+        while !self.thread.is_finished() && child.try_wait().expect("poll jotra").is_none() {
             std::thread::sleep(Duration::from_millis(5));
         }
-    })
+        self.request()
+    }
+}
+
+/// Plays the running app: takes the first request that arrives, answers its
+/// wait after `answer_after`, and hands it back. It looks until a request
+/// arrives or the command has ended, however long the command takes to start.
+fn running_app(data: &Path, answer_after: Option<Duration>) -> RunningApp {
+    let data = data.to_path_buf();
+    let command_ended = Arc::new(AtomicBool::new(false));
+    let ended = Arc::clone(&command_ended);
+    let thread = std::thread::spawn(move || loop {
+        let last_look = ended.load(Ordering::SeqCst);
+        if let Some(request) = take_requests(&data).into_iter().next() {
+            if let (Some(after), Some(token)) = (answer_after, request.wait_token()) {
+                std::thread::sleep(after);
+                release_wait(&data, token);
+            }
+            return Some(request);
+        }
+        if last_look {
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    });
+    RunningApp {
+        command_ended,
+        thread,
+    }
 }
 
 // ------------------------------------------------------------------ search
@@ -184,6 +215,11 @@ fn search_with_no_index_says_why_and_exits_one() {
     assert_eq!(code(&output), 1);
     assert!(
         stderr(&output).contains("there is no index"),
+        "{}",
+        stderr(&output)
+    );
+    assert!(
+        stderr(&output).contains("Open Jotra once to build it."),
         "{}",
         stderr(&output)
     );
@@ -260,6 +296,7 @@ fn append_adds_piped_text_through_the_guard_and_keeps_a_version() {
     assert_eq!(code(&output), 0, "{}", stderr(&output));
     let document = json(&output);
     assert_eq!(document["changed"], true);
+    assert_eq!(document["version_kept"], true);
     assert_eq!(
         std::fs::read_to_string(fixture.notes.join("Plan.txt")).expect("read"),
         "launch the site\nthen the app\nhi\n"
@@ -296,6 +333,76 @@ fn append_to_a_name_nothing_has_creates_it() {
         std::fs::read_to_string(fixture.notes.join("Log.txt")).expect("read"),
         "first line\n"
     );
+
+    let output = fixture.piped(&["append", "Journal", "--json"], "first line\n");
+    assert_eq!(code(&output), 0, "{}", stderr(&output));
+    let document = json(&output);
+    assert_eq!(document["changed"], true);
+    assert_eq!(document["version_kept"], false);
+}
+
+#[test]
+fn append_outside_the_app_folder_answers_that_no_version_was_kept() {
+    let fixture = Fixture::new();
+    let elsewhere = fixture.notes.parent().expect("parent").join("elsewhere");
+    std::fs::create_dir_all(&elsewhere).expect("elsewhere");
+    std::fs::write(elsewhere.join("Log.txt"), "first\n").expect("log");
+    let mut child = fixture
+        .command(&["append", "Log.txt", "--json"])
+        .env("JOTRA_NOTES_DIR", &elsewhere)
+        .current_dir(&elsewhere)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("run jotra");
+    child
+        .stdin
+        .take()
+        .expect("stdin")
+        .write_all(b"second\n")
+        .expect("write stdin");
+    let output = child.wait_with_output().expect("wait for jotra");
+    assert_eq!(code(&output), 0, "{}", stderr(&output));
+    let document = json(&output);
+    assert_eq!(document["changed"], true);
+    assert_eq!(document["version_kept"], false);
+    assert_eq!(
+        std::fs::read_to_string(elsewhere.join("Log.txt")).expect("read"),
+        "first\nsecond\n"
+    );
+}
+
+#[test]
+fn blank_text_appended_to_a_name_nothing_has_creates_nothing() {
+    let fixture = Fixture::new();
+    for blank in ["", "   ", "\n\n", " \t\r\n  \n"] {
+        let output = fixture.piped(&["append", "Log", "--json"], blank);
+        assert_eq!(code(&output), 0, "{blank:?}: {}", stderr(&output));
+        let document = json(&output);
+        assert_eq!(document["changed"], false, "{blank:?}");
+        assert_eq!(document["version_kept"], false, "{blank:?}");
+        assert_eq!(document["bytes"], 0, "{blank:?}");
+        assert!(
+            document["note"]
+                .as_str()
+                .expect("note")
+                .ends_with("Log.txt"),
+            "{blank:?}: {document}"
+        );
+        assert!(!fixture.notes.join("Log.txt").exists(), "{blank:?}");
+    }
+
+    let output = fixture.piped(&["append", "Log"], "  \n");
+    assert_eq!(code(&output), 0, "{}", stderr(&output));
+    assert!(!fixture.notes.join("Log.txt").exists());
+
+    let existing = fixture.piped(&["append", "Plan.txt", "--json"], " \n\n");
+    assert_eq!(json(&existing)["changed"], false);
+    assert_eq!(
+        std::fs::read_to_string(fixture.notes.join("Plan.txt")).expect("read"),
+        "launch the site\nthen the app\n"
+    );
 }
 
 #[test]
@@ -323,6 +430,7 @@ fn today_mints_the_days_file_and_appends_to_it_without_opening() {
     assert_eq!(code(&output), 0, "{}", stderr(&output));
     let document = json(&output);
     assert_eq!(document["created"], true);
+    assert_eq!(document["version_kept"], false);
     let note = PathBuf::from(document["note"].as_str().expect("note"));
     let name = note
         .file_name()
@@ -337,6 +445,7 @@ fn today_mints_the_days_file_and_appends_to_it_without_opening() {
     let document = json(&output);
     assert_eq!(document["created"], false);
     assert_eq!(document["changed"], true);
+    assert_eq!(document["version_kept"], true);
     assert_eq!(std::fs::read_to_string(&note).expect("read"), "- milk\n");
 }
 
@@ -359,7 +468,7 @@ fn open_by_name_at_a_line_hands_the_running_app_the_line() {
     let _app = acquire(&fixture.data).expect("the test plays the running app");
     let app = running_app(&fixture.data, None);
     let output = fixture.run(&["open", "Plan:2", "--json"]);
-    let request = app.join().expect("app");
+    let request = app.request();
     assert_eq!(code(&output), 0, "{}", stderr(&output));
     let document = json(&output);
     assert_eq!(document["line"], 2);
@@ -385,7 +494,7 @@ fn a_path_ending_in_a_line_opens_there() {
     let _app = acquire(&fixture.data).expect("the test plays the running app");
     let app = running_app(&fixture.data, None);
     let output = fixture.run(&["Plan.txt:2"]);
-    let request = app.join().expect("app");
+    let request = app.request();
     assert_eq!(code(&output), 0, "{}", stderr(&output));
     let [sent] = request.paths.as_slice() else {
         panic!("one path: {:?}", request.paths);
@@ -405,7 +514,7 @@ fn wait_returns_when_the_tab_closes() {
     let app = running_app(&fixture.data, Some(Duration::from_millis(300)));
     let started = Instant::now();
     let output = fixture.run(&["--wait", "COMMIT_EDITMSG"]);
-    let request = app.join().expect("app");
+    let request = app.request();
     assert_eq!(code(&output), 0, "{}", stderr(&output));
     assert!(request.wait_token().is_some());
     let [sent] = request.paths.as_slice() else {
@@ -428,13 +537,13 @@ fn wait_returns_when_the_app_ends() {
     std::fs::write(fixture.notes.join("COMMIT_EDITMSG"), "\n").expect("message");
     let held = acquire(&fixture.data).expect("the test plays the running app");
     let app = running_app(&fixture.data, None);
-    let child = fixture
+    let mut child = fixture
         .command(&["--wait", "COMMIT_EDITMSG"])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .expect("run jotra");
-    app.join().expect("app");
+    app.request_from(&mut child);
     std::thread::sleep(Duration::from_millis(200));
     drop(held);
     let output = child.wait_with_output().expect("wait");

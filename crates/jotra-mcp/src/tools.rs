@@ -27,12 +27,15 @@
 //! answer from the folder and the six index-derived tools return
 //! [`ToolError::IndexUnavailable`].
 //!
-//! The three write tools change a note's file, and `write_note` keeps the text
-//! it replaced as a version the app's Revert To lists. They write through the
+//! The three write tools change a note's file, and a note inside the app's
+//! notes folder keeps the text a write replaced, up to the version store's
+//! ceiling, as a version the app's Revert To lists ([`VersionsKept`]); each
+//! answer says whether it did (`version_kept`). They write through the
 //! one facade a note's file is ever written by (ADR-032 section 4), under
 //! `WriteOrigin::Mcp` and a policy that refuses with a copy, so a note that
 //! changed since the client read it keeps what it holds and the client's text
-//! lands beside it. What the client read is the `expected_hash` it passes or,
+//! lands beside it. A client the person set to Ask first is refused with
+//! nothing beside the note (ADR-053). What the client read is the `expected_hash` it passes or,
 //! without one, the text this session last saw the note hold. A note the
 //! session has not seen is refused unless the client passes `overwrite`, and
 //! an overwrite is logged under its own action, [`OVERWRITE_ACTION`].
@@ -111,7 +114,7 @@ pub struct HitPage {
 /// registers them, the gate reads the split, and the settings row shows the
 /// user the same names, so none of the three can drift
 /// ([`jotra_core::tools`]).
-pub use jotra_core::tools::{CONTEXT_TOOLS, READ_TOOLS, WRITE_TOOLS};
+pub use jotra_core::tools::{CONTEXT_TOOLS, READ_TOOLS, SHOW_TOOLS, WRITE_TOOLS};
 
 /// The tool that sees the file open in Jotra (ADR-053), and the action its
 /// activity line carries.
@@ -229,6 +232,13 @@ pub enum ToolError {
         /// The path as the client wrote it.
         path: String,
     },
+    /// The write names a file the notes folder skips, such as one inside
+    /// `.obsidian`. Nothing was written.
+    #[error("{path} is in a folder or under a name Jotra skips, such as .obsidian. Nothing was written.")]
+    SkippedName {
+        /// The path as the client wrote it.
+        path: String,
+    },
     /// The index is absent, unreadable, or at another version.
     #[error("Jotra's file index is not readable. Open Jotra once and it builds one.")]
     IndexUnavailable,
@@ -265,7 +275,8 @@ pub enum ToolError {
         bytes: u64,
     },
     /// The note holds something other than what the client read, so the write
-    /// was not made. The client's text is beside the note.
+    /// was not made. The client's text is beside the note when `conflict_copy`
+    /// names it, and never for a write held for the person's answer.
     #[error("{path} changed on disk after it was read, and was left as it is.{}",
         .conflict_copy.as_ref().map(|copy| format!(" What you sent is at {copy}.")).unwrap_or_default())]
     Conflict {
@@ -422,9 +433,23 @@ pub struct TodayReceipt {
     pub created: bool,
     /// The call changed what the file holds.
     pub changed: bool,
+    /// The app's version store holds what the file held before the call
+    /// added to it, as [`WriteReceipt::version_kept`].
+    #[serde(default)]
+    pub version_kept: bool,
     /// The `jotra://` link that shows the file in Jotra (ADR-052).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub open_url: Option<String>,
+}
+
+/// The bytes a `today` call wrote, for its activity line: the text it added,
+/// zero for a day's file made with nothing in it, none when it only found it.
+fn today_bytes_written(receipt: &TodayReceipt, text: Option<&str>) -> Option<u64> {
+    match text {
+        Some(text) if receipt.changed && !text.is_empty() => Some(text.len() as u64),
+        _ if receipt.created => Some(0),
+        _ => None,
+    }
 }
 
 /// What `open_in_jotra` answers.
@@ -437,6 +462,9 @@ pub struct ShownReceipt {
     pub line: Option<u32>,
     /// The `jotra://` link Jotra was handed.
     pub open_url: String,
+    /// Jotra was started for this and shows the file as it opens.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub starting: bool,
 }
 
 /// What `get_context` answers (ADR-053).
@@ -570,7 +598,16 @@ pub trait JotraOpener: Send + Sync {
     /// # Errors
     ///
     /// [`JotraNotReached`]: Jotra did not take the link.
-    fn open_link(&self, link: &str) -> Result<(), JotraNotReached>;
+    fn open_link(&self, link: &str) -> Result<LinkHanded, JotraNotReached>;
+}
+
+/// How far a link handed to Jotra got.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LinkHanded {
+    /// Jotra took the link.
+    Taken,
+    /// Jotra was started and takes the link as it opens.
+    Starting,
 }
 
 /// Jotra did not take a link.
@@ -583,7 +620,7 @@ pub struct JotraNotReached;
 pub struct NoOpener;
 
 impl JotraOpener for NoOpener {
-    fn open_link(&self, _link: &str) -> Result<(), JotraNotReached> {
+    fn open_link(&self, _link: &str) -> Result<LinkHanded, JotraNotReached> {
         Err(JotraNotReached)
     }
 }
@@ -1069,7 +1106,8 @@ impl ToolHost {
     /// write handed back. Given it, the write is made only while the note still
     /// holds that text: a note somebody edited in between keeps what it holds,
     /// the text handed in is put beside it as a dated copy, and
-    /// [`ToolError::Conflict`] names the copy (ADR-028 section 5). Omitted, the
+    /// [`ToolError::Conflict`] names the copy (ADR-028 section 5). A write held
+    /// for the person's answer puts nothing beside it. Omitted, the
     /// same comparison is made against the text this session last saw the note
     /// hold, through a read or its own write, and a note this session has not
     /// seen is answered with [`ToolError::HashRequired`] and left alone.
@@ -1079,9 +1117,12 @@ impl ToolHost {
     /// combined with `expected_hash` ([`ToolError::HashAndOverwrite`]), and the
     /// activity log records the call as [`OVERWRITE_ACTION`].
     ///
-    /// Every write that lands keeps the text it replaced in the app's version
-    /// store, so Revert To in the app lists it. A store that will not open
-    /// leaves the note as it is ([`ToolError::VersionsUnavailable`]).
+    /// A write that lands on a note inside the app's notes folder keeps the
+    /// text it replaced, up to the store's ceiling, in the app's version
+    /// store, so Revert To in the app lists it, and the receipt's
+    /// `version_kept` says whether it did
+    /// ([`VersionsKept`]). A store that will not open leaves the note as it is
+    /// ([`ToolError::VersionsUnavailable`]).
     ///
     /// The bytes land as they were handed in. Nothing reflows the file, so
     /// frontmatter comes back out the way it went in. Text the note already
@@ -1202,7 +1243,7 @@ impl ToolHost {
     }
 
     /// Adds `text` to the end of the note at `path`, on lines of its own,
-    /// keeping what the note held as a version.
+    /// keeping what the note held as a version as [`Self::write_note`] does.
     ///
     /// The note keeps its line ending and encoding, and nothing it held is
     /// sent or replaced: the append is compared against the bytes it was built
@@ -1233,7 +1274,8 @@ impl ToolHost {
     }
 
     /// Replaces the one place the note at `path` holds `old_text` with
-    /// `new_text`, keeping what the note held as a version.
+    /// `new_text`, keeping what the note held as a version as
+    /// [`Self::write_note`] does.
     ///
     /// The match is exact and has to be found once: text the note does not
     /// hold, or holds in more than one place, is refused and nothing is
@@ -1282,7 +1324,10 @@ impl ToolHost {
                 .as_ref()
                 .ok()
                 .map(|receipt| logged_path(&root, &receipt.path)),
-            text.map(|text| text.len() as u64),
+            result
+                .as_ref()
+                .ok()
+                .and_then(|receipt| today_bytes_written(receipt, text)),
             decision_of(&result),
         );
         result
@@ -1423,7 +1468,8 @@ impl ToolHost {
                 .ok_or_else(|| ToolError::NotInAppFolder {
                     path: path.to_string(),
                 })?;
-        self.opener
+        let handed = self
+            .opener
             .open_link(&open_url)
             .map_err(|_| ToolError::JotraUnreachable {
                 path: path.to_string(),
@@ -1432,6 +1478,7 @@ impl ToolHost {
             path: spelled_in(&root, &summary.path),
             line,
             open_url,
+            starting: handed == LinkHanded::Starting,
         })
     }
 
@@ -1561,11 +1608,11 @@ impl ToolHost {
                 )?;
             let attempt = match (at, text) {
                 (TodaysFileAt::Existing(file), None) => {
-                    Ok((file.to_string_lossy().into_owned(), false, false))
+                    Ok((file.to_string_lossy().into_owned(), false, false, false))
                 }
                 (TodaysFileAt::Existing(file), Some(text)) => host
                     .append_note(&file.to_string_lossy(), text, self.origin(client))
-                    .map(|receipt| (receipt.path, false, receipt.changed)),
+                    .map(|receipt| (receipt.path, false, receipt.changed, receipt.version_kept)),
                 (TodaysFileAt::Missing(file), text) => {
                     let name = file
                         .file_name()
@@ -1576,15 +1623,16 @@ impl ToolHost {
                         .map(|entry| jotra_core::capture::append_entry("", &entry))
                         .unwrap_or_default();
                     host.create_note(&name, &entry, self.origin(client))
-                        .map(|receipt| (receipt.path, true, !entry.is_empty()))
+                        .map(|receipt| (receipt.path, true, !entry.is_empty(), false))
                 }
             };
             match attempt {
-                Ok((key, created, changed)) => {
+                Ok((key, created, changed, version_kept)) => {
                     return Ok(TodayReceipt {
                         path: spelled_in(&root, &key),
                         created,
                         changed,
+                        version_kept,
                         open_url: self.open_url_for(&key, None),
                     })
                 }
@@ -1663,15 +1711,10 @@ impl ToolHost {
     fn history(&self, served: &Path, path: &str) -> Result<Option<&NoteHistoryStore>, ToolError> {
         // Canonical, as the served folder is, so a note's path is spelled the
         // same way relative to both.
-        let Some(app_root) = self
-            .app_folder
-            .app_notes_root()
-            .and_then(|root| resolve_for_containment(&root))
-            .filter(|root| root.is_dir())
-        else {
+        let Some(app_root) = self.app_root() else {
             return Ok(None);
         };
-        if !served.starts_with(&app_root) && !app_root.starts_with(served) {
+        if versions_reach(served, &app_root) == VersionsKept::Never {
             return Ok(None);
         }
         let store = match self.history.get() {
@@ -1688,6 +1731,33 @@ impl ToolHost {
         };
         store.set_notes_root(app_root);
         Ok(Some(store))
+    }
+
+    /// The app's notes folder as it stands, canonical, when it is a folder.
+    fn app_root(&self) -> Option<PathBuf> {
+        self.app_folder
+            .app_notes_root()
+            .and_then(|root| resolve_for_containment(&root))
+            .filter(|root| root.is_dir())
+    }
+
+    /// Which of the served folder's notes a write keeps a version of, by the
+    /// rule [`Self::history`] applies at each write.
+    ///
+    /// Asked without resolving the served folder again, so a server can
+    /// answer it when it describes itself: a folder pinned at start is that
+    /// folder, and a server following the app's serves the app's.
+    pub fn versions_kept(&self) -> VersionsKept {
+        let Some(app_root) = self.app_root() else {
+            return VersionsKept::Never;
+        };
+        match &self.served {
+            ServedRoot::App => VersionsKept::Every,
+            ServedRoot::Pinned(root) => match resolve_for_containment(root) {
+                Some(served) => versions_reach(&served, &app_root),
+                None => VersionsKept::Never,
+            },
+        }
     }
 
     /// [`ToolHost::create_note`] past the gate.
@@ -1952,6 +2022,40 @@ fn minted_slug(name: &str, extension: FileExtension) -> String {
         .unwrap_or_else(|| name.to_string())
 }
 
+/// Which notes of the folder a server serves keep a version when it writes
+/// them, in the app's version store.
+///
+/// The store keys a note by its path relative to the app's notes folder, so a
+/// note outside that folder has no key and keeps no version, as a file outside
+/// the notes folder keeps none in the app.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VersionsKept {
+    /// Every note: the served folder is the app's notes folder or inside it.
+    Every,
+    /// The notes under this folder and no others: the app's notes folder,
+    /// which the served folder holds, spelled relative to it with `/`.
+    Under(String),
+    /// None: the served folder shares nothing with the app's, or the app's
+    /// cannot be resolved.
+    Never,
+}
+
+/// [`VersionsKept`] for a server serving `served`, with the app's notes
+/// folder at `app_root`; both canonical.
+fn versions_reach(served: &Path, app_root: &Path) -> VersionsKept {
+    if served.starts_with(app_root) {
+        return VersionsKept::Every;
+    }
+    match app_root
+        .starts_with(served)
+        .then(|| relative_slug(served, app_root))
+        .flatten()
+    {
+        Some(under) => VersionsKept::Under(under),
+        None => VersionsKept::Never,
+    }
+}
+
 /// The folder `served` names now.
 fn served_root(served: &ServedRoot, app_folder: &dyn AppNotesFolder) -> Result<PathBuf, ToolError> {
     match served {
@@ -1992,6 +2096,7 @@ fn tool_error(root: &Path, client: &ClientId, tool: &str, error: HostError) -> T
             tool: tool.to_string(),
         },
         HostError::OutsideNotesFolder { path } => ToolError::OutsideNotesFolder { path },
+        HostError::SkippedName { path } => ToolError::SkippedName { path },
         HostError::IndexUnavailable => ToolError::IndexUnavailable,
         HostError::NotFound { path } => ToolError::NotFound { path },
         HostError::TooLarge { path, bytes } => ToolError::TooLarge { path, bytes },
@@ -2011,9 +2116,9 @@ fn tool_error(root: &Path, client: &ClientId, tool: &str, error: HostError) -> T
         HostError::NameEmpty => ToolError::NameEmpty,
         HostError::NameTaken { name } => ToolError::NameTaken { name },
         HostError::NotDownloaded { path } => ToolError::NotDownloaded { path },
-        HostError::Unwritable { path } | HostError::EncodingLossy { path, .. } => {
-            ToolError::Unwritable { path }
-        }
+        HostError::Unwritable { path }
+        | HostError::EncodingLossy { path, .. }
+        | HostError::NotInEncoding { path, .. } => ToolError::Unwritable { path },
         HostError::PassageEmpty { path } => ToolError::PassageEmpty { path },
         HostError::PassageAbsent { path } => ToolError::PassageAbsent { path },
         HostError::PassageRepeated { path, count } => ToolError::PassageRepeated { path, count },
@@ -3550,12 +3655,22 @@ mod tests {
         let host = approved_host(&fixture, true, true);
         let read = host.read_note(&client(), "Written.md").expect("read");
 
-        host.write_note(&client(), "Written.md", "after\n", Some(&read.hash), false)
+        let written = host
+            .write_note(&client(), "Written.md", "after\n", Some(&read.hash), false)
             .expect("write_note lands");
-        host.append_note(&client(), "Appended.md", "after")
+        let appended = host
+            .append_note(&client(), "Appended.md", "after")
             .expect("append_note lands");
-        host.replace_in_note(&client(), "Replaced.md", "before", "after")
+        let replaced = host
+            .replace_in_note(&client(), "Replaced.md", "before", "after")
             .expect("replace_in_note lands");
+        assert!(written.version_kept);
+        assert!(appended.written.version_kept);
+        assert!(replaced.written.version_kept);
+        let unchanged = host
+            .write_note(&client(), "Written.md", "after\n", None, false)
+            .expect("the same text again is answered");
+        assert!(!unchanged.changed && !unchanged.version_kept);
 
         let program = "mcp:Test Client".to_string();
         for (name, after) in [
@@ -3668,14 +3783,73 @@ mod tests {
         );
         host.read_note(&client(), "Ideas.md").expect("read");
 
-        host.write_note(&client(), "Ideas.md", "vault rewritten\n", None, false)
+        let receipt = host
+            .write_note(&client(), "Ideas.md", "vault rewritten\n", None, false)
             .expect("the write is made");
 
         assert_eq!(
             std::fs::read_to_string(vault.join("Ideas.md")).expect("read back"),
             "vault rewritten\n"
         );
+        assert!(!receipt.version_kept);
+        assert_eq!(host.versions_kept(), VersionsKept::Never);
         assert!(!fixture.jotra.join("history.db").exists());
+    }
+
+    #[test]
+    fn each_write_answers_whether_it_kept_a_version_on_a_server_whose_folder_holds_the_apps() {
+        let fixture = fixture();
+        write_note(&fixture, "Inside.md", "inside before\n");
+        std::fs::write(fixture.jotra.join("Outside.md"), "outside before\n")
+            .expect("seed a note outside the app's folder");
+        let host = approved_host_serving(
+            &fixture,
+            &fixture.jotra,
+            Box::new(FixedAppFolder(fixture.notes.clone())),
+        );
+        assert_eq!(
+            host.versions_kept(),
+            VersionsKept::Under("notes".to_string())
+        );
+
+        let inside = host
+            .append_note(&client(), "notes/Inside.md", "added")
+            .expect("the append inside lands");
+        let outside = host
+            .append_note(&client(), "Outside.md", "added")
+            .expect("the append outside lands");
+
+        assert!(inside.written.version_kept);
+        assert!(!outside.written.version_kept);
+        assert_eq!(
+            versions_the_app_lists(&fixture, "Inside.md"),
+            ["inside before\n", "inside before\nadded\n"]
+        );
+    }
+
+    #[test]
+    fn a_server_on_the_apps_folder_or_inside_it_keeps_every_version() {
+        let fixture = fixture();
+        write_note(&fixture, "Projects/Plan.md", "p0\n");
+        let following = ToolHost::open_following_app(
+            &fixture.db,
+            &fixture.jotra,
+            Box::new(FixedAppFolder(fixture.notes.clone())),
+            Box::new(crate::consent::DenyAll),
+        )
+        .expect("host");
+        let inside = approved_host_serving(
+            &fixture,
+            &fixture.notes.join("Projects"),
+            Box::new(FixedAppFolder(fixture.notes.clone())),
+        );
+
+        assert_eq!(following.versions_kept(), VersionsKept::Every);
+        assert_eq!(inside.versions_kept(), VersionsKept::Every);
+        assert_eq!(
+            approved_host(&fixture, true, true).versions_kept(),
+            VersionsKept::Every
+        );
     }
 
     #[test]
@@ -4680,9 +4854,18 @@ mod tests {
     struct RecordingOpener(Arc<Mutex<Vec<String>>>);
 
     impl JotraOpener for RecordingOpener {
-        fn open_link(&self, link: &str) -> Result<(), JotraNotReached> {
+        fn open_link(&self, link: &str) -> Result<LinkHanded, JotraNotReached> {
             self.0.lock().expect("links").push(link.to_string());
-            Ok(())
+            Ok(LinkHanded::Taken)
+        }
+    }
+
+    /// Starts Jotra for every link and leaves the link waiting for it.
+    struct StartingOpener;
+
+    impl JotraOpener for StartingOpener {
+        fn open_link(&self, _link: &str) -> Result<LinkHanded, JotraNotReached> {
+            Ok(LinkHanded::Starting)
         }
     }
 
@@ -4797,6 +4980,7 @@ mod tests {
         let made = host.today(&client(), None).expect("today's file");
         assert!(made.created);
         assert!(!made.changed);
+        assert!(!made.version_kept, "a new file replaced no text");
         let file = fixture.notes.join(&made.path);
         assert!(file.is_file(), "{}", made.path);
         assert_eq!(
@@ -4812,9 +4996,37 @@ mod tests {
             .today(&client(), Some("Called the printer"))
             .expect("added to today's file");
         assert!(!added.created && added.changed);
+        assert!(added.version_kept, "the empty file it added to is kept");
         assert_eq!(
             std::fs::read_to_string(&file).expect("read back"),
             "Called the printer\n"
+        );
+    }
+
+    #[test]
+    fn todays_activity_line_counts_only_the_text_it_added() {
+        let fixture = fixture();
+        let host = approved_host(&fixture, true, true);
+        host.today(&client(), None).expect("today's file");
+        let made = records(&fixture);
+        assert_eq!(made.first().map(|record| record.bytes), Some(Some(0)));
+
+        let receipt = |created, changed| TodayReceipt {
+            path: "Today.md".into(),
+            created,
+            changed,
+            version_kept: false,
+            open_url: None,
+        };
+        assert_eq!(today_bytes_written(&receipt(false, false), None), None);
+        assert_eq!(today_bytes_written(&receipt(false, false), Some("")), None);
+        assert_eq!(
+            today_bytes_written(&receipt(false, true), Some("Called")),
+            Some(6)
+        );
+        assert_eq!(
+            today_bytes_written(&receipt(true, true), Some("Called")),
+            Some(6)
         );
     }
 
@@ -4850,6 +5062,31 @@ mod tests {
                 path: "Projects/Launch Plan.md".to_string(),
                 line: Some(12)
             })
+        );
+    }
+
+    #[test]
+    fn open_in_jotra_answers_while_jotra_is_still_starting() {
+        let fixture = fixture();
+        write_note(&fixture, "Plan.md", "one\n");
+        let taken = approved_host(&fixture, true, false)
+            .with_opener(Box::new(RecordingOpener::default()))
+            .open_in_jotra(&client(), "Plan.md", None)
+            .expect("shown");
+        assert!(!taken.starting);
+        assert!(serde_json::to_value(&taken)
+            .expect("json")
+            .get("starting")
+            .is_none());
+
+        let starting = approved_host(&fixture, true, false)
+            .with_opener(Box::new(StartingOpener))
+            .open_in_jotra(&client(), "Plan.md", None)
+            .expect("handed over");
+        assert!(starting.starting);
+        assert_eq!(
+            serde_json::to_value(&starting).expect("json")["starting"],
+            true
         );
     }
 

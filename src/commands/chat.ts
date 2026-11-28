@@ -16,6 +16,7 @@ import { REWRITE_ONLY_MESSAGE } from "../stores/global/ai-providers";
 import { windowRegistry } from "../stores/global/window-registry";
 import type { ChatEndpointState } from "../services/tauri";
 import { BASE_URL_RULE } from "./ai";
+import { allowCoversText, consentRouteOf, destination } from "../lib/ai-sends";
 
 export const CHAT_TOGGLE_COMMAND_ID = "chat.toggle";
 
@@ -32,22 +33,27 @@ export function noteCount(count: number): string {
   return count === 1 ? "1 file" : `${count} files`;
 }
 
-/** What the dialog says is being sent, and where.
+/** What the dialog says is being sent, and where, and what Send allows.
  *
  * One file is named, because a person agreeing to send a file wants to know
  * which one. A set is counted, and a message with no file says only that the
- * message goes. A host on a private network is named as one, since no key
- * has to go with it. */
+ * message goes. A host on a private network is named as one, and the key is
+ * named only when one goes with the send. */
 export function sendNotice(
   host: string,
   attachments: readonly Attachment[],
   privateNetwork = false,
+  sendsKey = false,
 ) {
-  const how = privateNetwork ? "on your local network" : "with your API key";
+  const where = destination(
+    host,
+    consentRouteOf({ is_private_network: privateNetwork, sends_key: sendsKey }),
+  );
+  const covers = allowCoversText("chat");
   if (attachments.length === 0) {
     return {
       title: `Send this message to ${host}?`,
-      message: `This message goes to ${host} ${how}.`,
+      message: `This message goes to ${where}. ${covers}`,
     };
   }
   const bytes = byteLabel(totalBytes(attachments));
@@ -55,12 +61,12 @@ export function sendNotice(
     const name = noteName(attachments[0].key ?? attachments[0].path);
     return {
       title: `Send ${name} to ${host}?`,
-      message: `${name} (${bytes}) and this message go to ${host} ${how}.`,
+      message: `${name} (${bytes}) and this message go to ${where}. ${covers}`,
     };
   }
   return {
     title: `Send files to ${host}?`,
-    message: `${attachments.length} files (${bytes}) and this message go to ${host} ${how}.`,
+    message: `${attachments.length} files (${bytes}) and this message go to ${where}. ${covers}`,
   };
 }
 
@@ -155,7 +161,7 @@ export async function clearBlockersBeforeSending(
   if (endpoint.is_hosted && !endpoint.is_consented) {
     const host = endpoint.host_port ?? endpoint.host;
     const confirmed = await requestConfirm({
-      ...sendNotice(host, attachments, endpoint.is_private_network),
+      ...sendNotice(host, attachments, endpoint.is_private_network, endpoint.sends_key === true),
       confirmLabel: "Send",
       defaultAction: "cancel",
     });

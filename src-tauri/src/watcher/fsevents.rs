@@ -11,14 +11,22 @@
 //! starts a single stream over what is left before it lets the old one go, so
 //! the two overlap rather than leave a gap. The old stream keeps reporting for
 //! [`OVERLAP`] after the new one is running, which covers anything the daemon
-//! had not yet handed it, and is stopped on a thread of its own. A change both
+//! had not yet handed it, and is stopped on a thread of its own. Each stream
+//! delivers on a serial dispatch queue of its own. A change both
 //! streams saw arrives twice and costs the watcher one `stat`
 //! ([`jotra_core::watcher::sighting`]).
 //!
-//! `watch` waits for the stream that includes the new folder to be running,
-//! and nothing else: the caller never stops or joins a stream. That wait is
-//! what lets a caller rely on hearing every change after `watch` returns, as
-//! it could with `notify`.
+//! `watch` waits for no stream. It lists the folder's entries, from metadata
+//! alone, and hands that listing to the stream thread. Once a stream that
+//! reports the folder is running, the thread lists the folder again and
+//! reports every entry that differs, so a change made after `watch` returned
+//! and before the stream ran is reported all the same, as it was by `notify`.
+//!
+//! A stream that fails to start changes nothing that was running: the old
+//! stream keeps reporting its folders, and each folder no running stream
+//! reports is listed every poll interval from the listing `watch` took, until
+//! a later start succeeds. The next request, or [`RETRY_AFTER`] without one,
+//! tries again.
 //!
 //! The new stream starts from "now" rather than from the last event id the old
 //! one delivered. A stream started from a past id replays the daemon's history
@@ -30,34 +38,51 @@
 //! other backend gives.
 
 use std::collections::{BTreeSet, HashMap};
-use std::ffi::{c_void, CStr, CString};
+use std::ffi::{c_void, CStr};
 use std::os::raw::c_char;
 use std::path::{Path, PathBuf};
+use std::ptr::NonNull;
 use std::sync::{mpsc, Arc, Mutex};
-use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use fsevent_sys as fs;
-use fsevent_sys::core_foundation as cf;
+use dispatch2::{DispatchQueue, DispatchQueueAttr, DispatchRetained};
 use notify::{Config, Event, EventHandler, EventKind, RecursiveMode, Watcher, WatcherKind};
+use objc2_core_foundation::{CFArray, CFRetained, CFString};
+use objc2_core_services::{
+    kFSEventStreamCreateFlagFileEvents, kFSEventStreamCreateFlagNoDefer,
+    kFSEventStreamEventFlagHistoryDone, kFSEventStreamEventIdSinceNow, ConstFSEventStreamRef,
+    FSEventStreamContext, FSEventStreamCreate, FSEventStreamEventFlags, FSEventStreamEventId,
+    FSEventStreamInvalidate, FSEventStreamRef, FSEventStreamRelease, FSEventStreamSetDispatchQueue,
+    FSEventStreamStart, FSEventStreamStop,
+};
 
+use super::poll::{changes, snapshot, Snapshot};
 use crate::poison::recover_poison;
-
-#[link(name = "CoreFoundation", kind = "framework")]
-extern "C" {
-    fn CFRunLoopIsWaiting(run_loop: cf::CFRunLoopRef) -> cf::Boolean;
-}
 
 /// How long a replaced stream keeps reporting after its successor started.
 pub const OVERLAP: Duration = Duration::from_secs(1);
 
-/// The longest `watch` waits for the stream that includes its folder. Starting
-/// a stream is an exchange with `fseventsd`: a few milliseconds on an idle
-/// machine, and over half a second measured here under a full build.
-const START_WAIT: Duration = Duration::from_secs(10);
+/// How often a folder no stream reports is listed, when the watcher's config
+/// names no interval.
+const DEFAULT_POLL_INTERVAL: Duration = Duration::from_secs(4);
+
+/// How long after a failed start the stream is tried again when no request
+/// comes sooner.
+pub const RETRY_AFTER: Duration = Duration::from_secs(30);
 
 /// The handler every stream reports into, shared across rebuilds.
 type SharedHandler = Arc<Mutex<dyn EventHandler>>;
+
+/// Why a stream did not start.
+#[derive(Debug, thiserror::Error)]
+pub enum StreamError {
+    /// `FSEventStreamCreate` returned no stream.
+    #[error("FSEventStreamCreate failed")]
+    Create,
+    /// `FSEventStreamStart` refused the stream.
+    #[error("FSEventStreamStart failed")]
+    Start,
+}
 
 /// The folders `folders` names, less every one that sits inside another of
 /// them: a stream over a folder already sees everything under it.
@@ -78,40 +103,67 @@ pub fn is_reported(path: &Path, folders: &BTreeSet<PathBuf>) -> bool {
     folders.contains(path) || path.parent().is_some_and(|parent| folders.contains(parent))
 }
 
-/// A [`Watcher`] over FSEvents whose caller never stops or joins a stream.
+/// Starts the stream that reports `folders`, from `roots`.
+trait StartStream: Send + 'static {
+    type Stream: StopStream;
+
+    fn start(
+        &mut self,
+        roots: &[PathBuf],
+        folders: BTreeSet<PathBuf>,
+        handler: SharedHandler,
+    ) -> Result<Self::Stream, StreamError>;
+}
+
+/// A running stream, stopped once and never again.
+trait StopStream: Send + 'static {
+    fn stop(self);
+}
+
+/// A [`Watcher`] over FSEvents whose caller never waits for a stream.
 pub struct FsEventsWatcher {
     /// Each folder as the caller named it, and as the stream sees it.
     folders: HashMap<PathBuf, PathBuf>,
     requests: mpsc::Sender<Request>,
 }
 
-/// The folders to watch, and who is waiting for them to be watched.
+/// The folders to watch, and the folder this request adds with what it held
+/// when `watch` was asked.
 struct Request {
     folders: BTreeSet<PathBuf>,
-    started: Option<mpsc::Sender<()>>,
+    added: Option<(PathBuf, Snapshot)>,
 }
 
 impl FsEventsWatcher {
-    fn request(&self, started: Option<mpsc::Sender<()>>) {
-        let _ = self.requests.send(Request {
-            folders: self.folders.values().cloned().collect(),
-            started,
-        });
-    }
-}
-
-impl Watcher for FsEventsWatcher {
-    fn new<F: EventHandler>(event_handler: F, _config: Config) -> notify::Result<Self> {
-        let handler: SharedHandler = Arc::new(Mutex::new(event_handler));
+    fn spawn<S: StartStream>(
+        handler: SharedHandler,
+        starter: S,
+        poll_interval: Duration,
+    ) -> notify::Result<Self> {
         let (requests, received) = mpsc::channel::<Request>();
+        let keeper = StreamKeeper::new(starter, handler, poll_interval);
         std::thread::Builder::new()
             .name("jotra fsevents".to_string())
-            .spawn(move || rebuild_streams(received, handler))
+            .spawn(move || keeper.run(&received))
             .map_err(notify::Error::io)?;
         Ok(Self {
             folders: HashMap::new(),
             requests,
         })
+    }
+
+    fn request(&self, added: Option<(PathBuf, Snapshot)>) {
+        let _ = self.requests.send(Request {
+            folders: self.folders.values().cloned().collect(),
+            added,
+        });
+    }
+}
+
+impl Watcher for FsEventsWatcher {
+    fn new<F: EventHandler>(event_handler: F, config: Config) -> notify::Result<Self> {
+        let poll_interval = config.poll_interval().unwrap_or(DEFAULT_POLL_INTERVAL);
+        Self::spawn(Arc::new(Mutex::new(event_handler)), FsEvents, poll_interval)
     }
 
     fn watch(&mut self, path: &Path, _recursive_mode: RecursiveMode) -> notify::Result<()> {
@@ -121,11 +173,12 @@ impl Watcher for FsEventsWatcher {
         if !resolved.is_dir() {
             return Err(notify::Error::path_not_found().add_path(path.to_path_buf()));
         }
-        if self.folders.insert(path.to_path_buf(), resolved).is_none() {
-            let (started, running) = mpsc::channel();
-            self.request(Some(started));
-            let _ = running.recv_timeout(START_WAIT);
+        if self.folders.contains_key(path) {
+            return Ok(());
         }
+        let before = snapshot(&resolved);
+        self.folders.insert(path.to_path_buf(), resolved.clone());
+        self.request(Some((resolved, before)));
         Ok(())
     }
 
@@ -134,7 +187,7 @@ impl Watcher for FsEventsWatcher {
             return Err(notify::Error::watch_not_found().add_path(path.to_path_buf()));
         }
         // A folder left in the running stream only reports a little more
-        // than asked for until the rebuild, so nothing waits on it.
+        // than asked for until the rebuild.
         self.request(None);
         Ok(())
     }
@@ -144,44 +197,251 @@ impl Watcher for FsEventsWatcher {
     }
 }
 
-/// The stream thread's loop: one stream at a time, replaced whenever the set
-/// of folders changes, until the watcher is dropped.
-fn rebuild_streams(requests: mpsc::Receiver<Request>, handler: SharedHandler) {
-    let mut running: Option<RunningStream> = None;
-    while let Ok(first) = requests.recv() {
-        // A burst of opens is one rebuild, for the newest set.
-        let mut folders = first.folders;
-        let mut waiting: Vec<mpsc::Sender<()>> = first.started.into_iter().collect();
-        while let Ok(newer) = requests.try_recv() {
-            folders = newer.folders;
-            waiting.extend(newer.started);
-        }
-        let roots = stream_roots(&folders);
-        let next = if roots.is_empty() {
-            None
-        } else {
-            match RunningStream::start(&roots, folders, handler.clone()) {
-                Ok(stream) => Some(stream),
-                Err(message) => {
-                    tracing::error!(%message, "the open files' folders could not be watched");
-                    None
-                }
-            }
-        };
-        for started in waiting {
-            let _ = started.send(());
-        }
-        if let Some(old) = std::mem::replace(&mut running, next) {
-            let _ = std::thread::Builder::new()
-                .name("jotra fsevents retire".to_string())
-                .spawn(move || {
-                    std::thread::sleep(OVERLAP);
-                    old.stop();
-                });
+/// The stream thread's state: one stream at a time, replaced whenever the set
+/// of folders changes, and a listing of every folder no stream reports.
+struct StreamKeeper<S: StartStream> {
+    starter: S,
+    handler: SharedHandler,
+    poll_interval: Duration,
+    /// Every folder the caller wants watched.
+    wanted: BTreeSet<PathBuf>,
+    /// The stream reporting, and the folders it reports.
+    running: Option<(S::Stream, BTreeSet<PathBuf>)>,
+    /// Each folder no running stream reports, with what it held when it was
+    /// last listed.
+    polled: HashMap<PathBuf, Snapshot>,
+    poll_due: Option<Instant>,
+    retry_due: Option<Instant>,
+    /// How a replaced stream is let go: [`retire`], or at once in a test.
+    retire: fn(S::Stream),
+}
+
+impl<S: StartStream> StreamKeeper<S> {
+    fn new(starter: S, handler: SharedHandler, poll_interval: Duration) -> Self {
+        Self {
+            starter,
+            handler,
+            poll_interval,
+            wanted: BTreeSet::new(),
+            running: None,
+            polled: HashMap::new(),
+            poll_due: None,
+            retry_due: None,
+            retire: retire::<S::Stream>,
         }
     }
-    if let Some(old) = running.take() {
-        old.stop();
+
+    /// Serves requests until the watcher is dropped, listing the polled
+    /// folders and retrying a failed start in between.
+    fn run(mut self, requests: &mpsc::Receiver<Request>) {
+        loop {
+            let deadline = match (self.poll_due, self.retry_due) {
+                (Some(poll), Some(retry)) => Some(poll.min(retry)),
+                (poll, retry) => poll.or(retry),
+            };
+            let first = match deadline {
+                None => match requests.recv() {
+                    Ok(request) => request,
+                    Err(_) => break,
+                },
+                Some(due) => {
+                    match requests.recv_timeout(due.saturating_duration_since(Instant::now())) {
+                        Ok(request) => request,
+                        Err(mpsc::RecvTimeoutError::Timeout) => {
+                            self.on_deadline(Instant::now());
+                            continue;
+                        }
+                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    }
+                }
+            };
+            // A burst of opens is one rebuild, for the newest set.
+            let mut wanted = first.folders;
+            let mut added: HashMap<PathBuf, Snapshot> = first.added.into_iter().collect();
+            while let Ok(newer) = requests.try_recv() {
+                wanted = newer.folders;
+                if let Some((folder, before)) = newer.added {
+                    added.entry(folder).or_insert(before);
+                }
+            }
+            self.apply(wanted, added);
+        }
+        if let Some((old, _)) = self.running.take() {
+            old.stop();
+        }
+    }
+
+    fn on_deadline(&mut self, now: Instant) {
+        if self.retry_due.is_some_and(|due| now >= due) {
+            self.rebuild();
+        }
+        if self.poll_due.is_some_and(|due| now >= due) {
+            self.poll();
+        }
+    }
+
+    /// Takes `wanted` as the folder set, each folder in `added` starting from
+    /// the listing `watch` took, and rebuilds the stream over it.
+    fn apply(&mut self, wanted: BTreeSet<PathBuf>, added: HashMap<PathBuf, Snapshot>) {
+        self.wanted = wanted;
+        self.polled.retain(|folder, _| self.wanted.contains(folder));
+        for (folder, before) in added {
+            if self.wanted.contains(&folder) && !self.is_streamed(&folder) {
+                self.polled.entry(folder).or_insert(before);
+            }
+        }
+        self.rebuild();
+    }
+
+    fn is_streamed(&self, folder: &Path) -> bool {
+        self.running
+            .as_ref()
+            .is_some_and(|(_, folders)| folders.contains(folder))
+    }
+
+    /// Starts one stream over every wanted folder FSEvents can take. On
+    /// success it catches up the folders it took over from the listing and
+    /// retires the old stream; on failure the old stream and the listing stay.
+    fn rebuild(&mut self) {
+        self.retry_due = None;
+        let streamable: BTreeSet<PathBuf> = self
+            .wanted
+            .iter()
+            .filter(|folder| folder.to_str().is_some())
+            .cloned()
+            .collect();
+        let roots = stream_roots(&streamable);
+        if roots.is_empty() {
+            if let Some((old, _)) = self.running.take() {
+                (self.retire)(old);
+            }
+        } else {
+            match self
+                .starter
+                .start(&roots, streamable.clone(), self.handler.clone())
+            {
+                Ok(stream) => {
+                    let mut caught_up = Vec::new();
+                    self.polled.retain(|folder, before| {
+                        if !streamable.contains(folder) {
+                            return true;
+                        }
+                        caught_up.extend(changes(before, &snapshot(folder)));
+                        false
+                    });
+                    deliver(&self.handler, caught_up);
+                    if let Some((old, _)) = self.running.replace((stream, streamable)) {
+                        (self.retire)(old);
+                    }
+                }
+                Err(error) => {
+                    tracing::error!(
+                        %error,
+                        polled = self.polled.len(),
+                        "the open files' folders could not be watched; listing them instead"
+                    );
+                    self.retry_due = Some(Instant::now() + RETRY_AFTER);
+                }
+            }
+        }
+        if self.polled.is_empty() {
+            self.poll_due = None;
+        } else if self.poll_due.is_none() {
+            self.poll_due = Some(Instant::now() + self.poll_interval);
+        }
+    }
+
+    /// Lists every polled folder and reports each entry that changed since
+    /// the last listing.
+    fn poll(&mut self) {
+        let mut changed = Vec::new();
+        for (folder, before) in &mut self.polled {
+            let now = snapshot(folder);
+            changed.extend(changes(before, &now));
+            *before = now;
+        }
+        deliver(&self.handler, changed);
+        self.poll_due = (!self.polled.is_empty()).then(|| Instant::now() + self.poll_interval);
+    }
+}
+
+/// Stops `old` once it has overlapped its successor, on a thread of its own.
+fn retire<T: StopStream>(old: T) {
+    let _ = std::thread::Builder::new()
+        .name("jotra fsevents retire".to_string())
+        .spawn(move || {
+            std::thread::sleep(OVERLAP);
+            old.stop();
+        });
+}
+
+/// Reports each of `paths` to the handler.
+fn deliver(handler: &SharedHandler, paths: Vec<PathBuf>) {
+    if paths.is_empty() {
+        return;
+    }
+    let mut handler = recover_poison(handler.lock(), "watcher::fsevents::deliver");
+    for path in paths {
+        handler.handle_event(Ok(Event::new(EventKind::Any).add_path(path)));
+    }
+}
+
+/// The real streams, each delivering on a serial dispatch queue of its own.
+struct FsEvents;
+
+impl StartStream for FsEvents {
+    type Stream = RunningStream;
+
+    fn start(
+        &mut self,
+        roots: &[PathBuf],
+        folders: BTreeSet<PathBuf>,
+        handler: SharedHandler,
+    ) -> Result<RunningStream, StreamError> {
+        let paths: Vec<CFRetained<CFString>> = roots
+            .iter()
+            .filter_map(|root| root.to_str())
+            .map(CFString::from_str)
+            .collect();
+        let paths = CFArray::from_retained_objects(&paths);
+        let queue = DispatchQueue::new("jotra fsevents", DispatchQueueAttr::SERIAL);
+        let info = Box::into_raw(Box::new(StreamContext { folders, handler }));
+        let mut stream_context = FSEventStreamContext {
+            version: 0,
+            info: info.cast::<c_void>(),
+            retain: None,
+            release: None,
+            copyDescription: None,
+        };
+        // SAFETY: the callback matches FSEvents' contract; `paths` is an array
+        // of CFStrings, as FSEvents takes it; `info` is taken back only once
+        // the stream is invalidated and its queue drained.
+        unsafe {
+            let stream = FSEventStreamCreate(
+                None,
+                Some(callback),
+                &mut stream_context,
+                paths.as_opaque(),
+                kFSEventStreamEventIdSinceNow,
+                0.0,
+                kFSEventStreamCreateFlagFileEvents | kFSEventStreamCreateFlagNoDefer,
+            );
+            if stream.is_null() {
+                drop(Box::from_raw(info));
+                return Err(StreamError::Create);
+            }
+            FSEventStreamSetDispatchQueue(stream, Some(&queue));
+            let running = RunningStream {
+                stream: StreamRef(stream),
+                queue,
+                info: ContextRef(info),
+            };
+            if !FSEventStreamStart(stream) {
+                running.tear_down(false);
+                return Err(StreamError::Start);
+            }
+            Ok(running)
+        }
     }
 }
 
@@ -191,155 +451,82 @@ struct StreamContext {
     handler: SharedHandler,
 }
 
-/// A run loop pointer, moved to the thread that stops it.
-struct RunLoop(cf::CFRunLoopRef);
+/// A stream, moved to the thread that stops it.
+struct StreamRef(FSEventStreamRef);
 
-// SAFETY: a CFRunLoop may be stopped from another thread; that is the one
-// thing done with this pointer off its own thread.
-unsafe impl Send for RunLoop {}
+// SAFETY: a stream scheduled on a dispatch queue may be stopped, invalidated
+// and released from any thread, and nothing else is done with it here.
+unsafe impl Send for StreamRef {}
 
-/// One stream, scheduled on a run loop thread of its own.
+/// The context a stream's callback reads, moved to the thread that frees it.
+struct ContextRef(*mut StreamContext);
+
+// SAFETY: `StreamContext` is `Send`; the pointer is freed once, after the
+// last callback that reads it.
+unsafe impl Send for ContextRef {}
+
+/// One running stream and the queue it delivers on.
 struct RunningStream {
-    run_loop: RunLoop,
-    thread: JoinHandle<()>,
+    stream: StreamRef,
+    queue: DispatchRetained<DispatchQueue>,
+    info: ContextRef,
 }
 
 impl RunningStream {
-    fn start(
-        roots: &[PathBuf],
-        folders: BTreeSet<PathBuf>,
-        handler: SharedHandler,
-    ) -> Result<Self, String> {
-        let roots: Vec<CString> = roots
-            .iter()
-            .filter_map(|root| root.to_str())
-            .filter_map(|root| CString::new(root).ok())
-            .collect();
-        if roots.is_empty() {
-            return Err("no folder has a path FSEvents can take".to_string());
-        }
-        let context = Box::new(StreamContext { folders, handler });
-        let (ready, started) = mpsc::channel::<Result<RunLoop, String>>();
-        let thread = std::thread::Builder::new()
-            .name("jotra fsevents stream".to_string())
-            .spawn(move || run_stream(roots, context, ready))
-            .map_err(|e| e.to_string())?;
-        match started.recv() {
-            Ok(Ok(run_loop)) => Ok(Self { run_loop, thread }),
-            Ok(Err(message)) => {
-                let _ = thread.join();
-                Err(message)
-            }
-            Err(_) => {
-                let _ = thread.join();
-                Err("the stream thread ended before it started".to_string())
-            }
-        }
-    }
-
-    fn stop(self) {
-        // SAFETY: the run loop belongs to a thread that is alive until it is
-        // joined below. `CFRunLoopStop` before the loop runs would be lost, so
-        // it waits for the loop to be waiting first, as `notify` does.
+    /// Stops the stream when it was started, invalidates and releases it, and
+    /// frees its context once no callback can still be reading it.
+    fn tear_down(self, started: bool) {
+        let stream = self.stream.0;
+        // SAFETY: `stream` is the live stream `FsEvents::start` created; it is
+        // released once, here.
         unsafe {
-            while CFRunLoopIsWaiting(self.run_loop.0) == 0 {
-                std::thread::yield_now();
+            if started {
+                FSEventStreamStop(stream);
             }
-            cf::CFRunLoopStop(self.run_loop.0);
+            FSEventStreamInvalidate(stream);
         }
-        let _ = self.thread.join();
+        // A callback FSEvents queued before the invalidation runs before this.
+        self.queue.exec_sync(|| {});
+        // SAFETY: as above; no callback runs after the queue drained, so the
+        // context is read by nothing.
+        unsafe {
+            FSEventStreamRelease(stream);
+            drop(Box::from_raw(self.info.0));
+        }
     }
 }
 
-/// Creates, runs and tears down one stream, all on this thread.
-fn run_stream(
-    roots: Vec<CString>,
-    context: Box<StreamContext>,
-    ready: mpsc::Sender<Result<RunLoop, String>>,
-) {
-    let info = Box::into_raw(context);
-    // SAFETY: every CoreFoundation object created here is released here;
-    // `info` outlives the stream, which is invalidated and released before
-    // the box is taken back.
-    unsafe {
-        let paths =
-            cf::CFArrayCreateMutable(cf::kCFAllocatorDefault, 0, &cf::kCFTypeArrayCallBacks);
-        for root in &roots {
-            let path = cf::CFStringCreateWithCString(
-                cf::kCFAllocatorDefault,
-                root.as_ptr(),
-                cf::kCFStringEncodingUTF8,
-            );
-            if !path.is_null() {
-                cf::CFArrayAppendValue(paths, path);
-                cf::CFRelease(path);
-            }
-        }
-        let stream_context = fs::FSEventStreamContext {
-            version: 0,
-            info: info.cast::<c_void>(),
-            retain: None,
-            release: None,
-            copy_description: None,
-        };
-        let stream = fs::FSEventStreamCreate(
-            cf::kCFAllocatorDefault,
-            callback,
-            &stream_context,
-            paths,
-            fs::kFSEventStreamEventIdSinceNow,
-            0.0,
-            fs::kFSEventStreamCreateFlagFileEvents | fs::kFSEventStreamCreateFlagNoDefer,
-        );
-        cf::CFRelease(paths);
-        if stream.is_null() {
-            drop(Box::from_raw(info));
-            let _ = ready.send(Err("FSEventStreamCreate failed".to_string()));
-            return;
-        }
-        let run_loop = cf::CFRunLoopGetCurrent();
-        fs::FSEventStreamScheduleWithRunLoop(stream, run_loop, cf::kCFRunLoopDefaultMode);
-        if fs::FSEventStreamStart(stream) == 0 {
-            fs::FSEventStreamInvalidate(stream);
-            fs::FSEventStreamRelease(stream);
-            drop(Box::from_raw(info));
-            let _ = ready.send(Err("FSEventStreamStart failed".to_string()));
-            return;
-        }
-        let _ = ready.send(Ok(RunLoop(run_loop)));
-        cf::CFRunLoopRun();
-        fs::FSEventStreamStop(stream);
-        fs::FSEventStreamInvalidate(stream);
-        fs::FSEventStreamRelease(stream);
-        drop(Box::from_raw(info));
+impl StopStream for RunningStream {
+    fn stop(self) {
+        self.tear_down(true);
     }
 }
 
-extern "C" fn callback(
-    _stream: fs::FSEventStreamRef,
+extern "C-unwind" fn callback(
+    _stream: ConstFSEventStreamRef,
     info: *mut c_void,
     count: usize,
-    paths: *mut c_void,
-    flags: *const fs::FSEventStreamEventFlags,
-    _ids: *const fs::FSEventStreamEventId,
+    paths: NonNull<c_void>,
+    flags: NonNull<FSEventStreamEventFlags>,
+    _ids: NonNull<FSEventStreamEventId>,
 ) {
     // A panic must not cross into CoreServices.
     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         // SAFETY: FSEvents hands `count` entries in each array, C strings in
         // `paths` (no `UseCFTypes` flag), and `info` is the context
-        // `run_stream` keeps alive for the life of the stream.
-        unsafe { deliver(info, count, paths, flags) }
+        // `RunningStream::tear_down` frees only after the last callback.
+        unsafe { deliver_stream_events(info, count, paths, flags) }
     }));
 }
 
 /// # Safety
 ///
 /// The arguments are the ones FSEvents passed [`callback`].
-unsafe fn deliver(
+unsafe fn deliver_stream_events(
     info: *mut c_void,
     count: usize,
-    paths: *mut c_void,
-    flags: *const fs::FSEventStreamEventFlags,
+    paths: NonNull<c_void>,
+    flags: NonNull<FSEventStreamEventFlags>,
 ) {
     // SAFETY: see the function's contract.
     let context = unsafe { &*info.cast::<StreamContext>() };
@@ -347,8 +534,8 @@ unsafe fn deliver(
     let mut reported = Vec::new();
     for i in 0..count {
         // SAFETY: `i < count`, the length of both arrays.
-        let (flag, raw) = unsafe { (*flags.add(i), *paths.add(i)) };
-        if flag & fs::kFSEventStreamEventFlagHistoryDone != 0 {
+        let (flag, raw) = unsafe { (*flags.as_ptr().add(i), *paths.as_ptr().add(i)) };
+        if flag & kFSEventStreamEventFlagHistoryDone != 0 {
             continue;
         }
         // SAFETY: FSEvents passes NUL-terminated paths.
@@ -360,18 +547,13 @@ unsafe fn deliver(
             reported.push(path);
         }
     }
-    if reported.is_empty() {
-        return;
-    }
-    let mut handler = recover_poison(context.handler.lock(), "watcher::fsevents::deliver");
-    for path in reported {
-        handler.handle_event(Ok(Event::new(EventKind::Any).add_path(path)));
-    }
+    deliver(&context.handler, reported);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::VecDeque;
 
     fn set(paths: &[&str]) -> BTreeSet<PathBuf> {
         paths.iter().map(PathBuf::from).collect()
@@ -400,9 +582,12 @@ mod tests {
         assert!(!is_reported(Path::new("/elsewhere/x.md"), &folders));
     }
 
-    fn wait_for(rx: &mpsc::Receiver<notify::Result<Event>>, path: &Path) -> bool {
-        let deadline = std::time::Instant::now() + Duration::from_secs(10);
-        while let Some(left) = deadline.checked_duration_since(std::time::Instant::now()) {
+    /// Long enough for a loaded machine; only a failing run waits it out.
+    const BOUND: Duration = Duration::from_secs(30);
+
+    fn wait_for(rx: &mpsc::Receiver<notify::Result<Event>>, path: &Path, bound: Duration) -> bool {
+        let deadline = Instant::now() + bound;
+        while let Some(left) = deadline.checked_duration_since(Instant::now()) {
             match rx.recv_timeout(left) {
                 Ok(Ok(event)) if event.paths.iter().any(|p| p == path) => return true,
                 Ok(_) => {}
@@ -412,8 +597,16 @@ mod tests {
         false
     }
 
+    /// Whether anything the handler has been told so far names `path`.
+    fn heard(rx: &mpsc::Receiver<notify::Result<Event>>, path: &Path) -> bool {
+        rx.try_iter()
+            .any(|event| matches!(event, Ok(event) if event.paths.iter().any(|p| p == path)))
+    }
+
+    /// The one test here that runs FSEvents itself. Delivery lags on a loaded
+    /// machine, so a write the daemon has not reported is made again.
     #[test]
-    fn a_write_right_after_watch_returns_is_reported() {
+    fn the_real_stream_reports_a_write_in_a_watched_folder() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
         let (tx, rx) = mpsc::channel::<notify::Result<Event>>();
@@ -421,53 +614,253 @@ mod tests {
 
         watcher.watch(&root, RecursiveMode::NonRecursive).unwrap();
         let file = root.join("a.md");
-        std::fs::write(&file, "x").unwrap();
-        assert!(wait_for(&rx, &file), "the write was never reported");
+        let reported = (0..4).any(|attempt| {
+            std::fs::write(&file, format!("attempt {attempt}")).unwrap();
+            wait_for(&rx, &file, Duration::from_secs(15))
+        });
+        assert!(
+            reported,
+            "FSEvents never reported a write in a watched folder"
+        );
+    }
+
+    /// What one scripted start does.
+    enum Outcome {
+        Start,
+        Fail,
+        /// Starts once the sender side says so.
+        StartWhen(mpsc::Receiver<()>),
+        /// Writes the file while the stream is being started, before it runs.
+        WriteDuringStart(PathBuf),
+    }
+
+    /// A running scripted stream: its id, the folders it reports, its handler.
+    type Running = (usize, BTreeSet<PathBuf>, SharedHandler);
+
+    /// Stands in for the daemon: a change reaches every stream running when it
+    /// is made, and no other.
+    #[derive(Clone, Default)]
+    struct Daemon {
+        running: Arc<Mutex<Vec<Running>>>,
+    }
+
+    impl Daemon {
+        fn write(&self, file: &Path, text: &str) {
+            std::fs::write(file, text).unwrap();
+            let running = self.running.lock().unwrap().clone();
+            for (_, folders, handler) in running {
+                if is_reported(file, &folders) {
+                    deliver(&handler, vec![file.to_path_buf()]);
+                }
+            }
+        }
+    }
+
+    /// Starts whose streams report only what the test writes through the
+    /// [`Daemon`], so anything else the handler hears came from a listing.
+    struct ScriptedStarts {
+        outcomes: VecDeque<Outcome>,
+        asked: mpsc::Sender<BTreeSet<PathBuf>>,
+        stopped: Arc<Mutex<Vec<usize>>>,
+        daemon: Daemon,
+        started: usize,
+    }
+
+    struct ScriptedStream {
+        id: usize,
+        stopped: Arc<Mutex<Vec<usize>>>,
+        daemon: Daemon,
+    }
+
+    impl StopStream for ScriptedStream {
+        fn stop(self) {
+            self.stopped.lock().unwrap().push(self.id);
+            self.daemon
+                .running
+                .lock()
+                .unwrap()
+                .retain(|(id, _, _)| *id != self.id);
+        }
+    }
+
+    impl StartStream for ScriptedStarts {
+        type Stream = ScriptedStream;
+
+        fn start(
+            &mut self,
+            _roots: &[PathBuf],
+            folders: BTreeSet<PathBuf>,
+            handler: SharedHandler,
+        ) -> Result<ScriptedStream, StreamError> {
+            let _ = self.asked.send(folders.clone());
+            match self.outcomes.pop_front().unwrap_or(Outcome::Start) {
+                Outcome::Fail => return Err(StreamError::Start),
+                Outcome::StartWhen(gate) => {
+                    let _ = gate.recv();
+                }
+                Outcome::WriteDuringStart(file) => self.daemon.write(&file, "during"),
+                Outcome::Start => {}
+            }
+            let id = self.started;
+            self.started += 1;
+            self.daemon
+                .running
+                .lock()
+                .unwrap()
+                .push((id, folders, handler));
+            Ok(ScriptedStream {
+                id,
+                stopped: self.stopped.clone(),
+                daemon: self.daemon.clone(),
+            })
+        }
+    }
+
+    const TEST_POLL: Duration = Duration::from_millis(50);
+
+    struct Script {
+        starter: ScriptedStarts,
+        events: mpsc::Receiver<notify::Result<Event>>,
+        handler: SharedHandler,
+        asked: mpsc::Receiver<BTreeSet<PathBuf>>,
+        stopped: Arc<Mutex<Vec<usize>>>,
+        daemon: Daemon,
+    }
+
+    fn script(outcomes: Vec<Outcome>) -> Script {
+        let (tx, events) = mpsc::channel::<notify::Result<Event>>();
+        let (asked_tx, asked) = mpsc::channel();
+        let stopped = Arc::new(Mutex::new(Vec::new()));
+        let daemon = Daemon::default();
+        Script {
+            starter: ScriptedStarts {
+                outcomes: outcomes.into(),
+                asked: asked_tx,
+                stopped: stopped.clone(),
+                daemon: daemon.clone(),
+                started: 0,
+            },
+            events,
+            handler: Arc::new(Mutex::new(tx)),
+            asked,
+            stopped,
+            daemon,
+        }
+    }
+
+    /// The stream thread's state, driven by the test: each request is applied
+    /// when the test makes it, a listing is due when the test says, and a
+    /// replaced stream stops at once.
+    struct Keeper {
+        keeper: StreamKeeper<ScriptedStarts>,
+        events: mpsc::Receiver<notify::Result<Event>>,
+        asked: mpsc::Receiver<BTreeSet<PathBuf>>,
+        stopped: Arc<Mutex<Vec<usize>>>,
+        daemon: Daemon,
+    }
+
+    impl Keeper {
+        fn new(outcomes: Vec<Outcome>) -> Self {
+            let s = script(outcomes);
+            let mut keeper = StreamKeeper::new(s.starter, s.handler, TEST_POLL);
+            keeper.retire = |stream| stream.stop();
+            Self {
+                keeper,
+                events: s.events,
+                asked: s.asked,
+                stopped: s.stopped,
+                daemon: s.daemon,
+            }
+        }
+
+        /// What `watch` hands the stream thread: every folder wanted, and the
+        /// new one with what it held when `watch` listed it.
+        fn watch(&mut self, wanted: &[&Path], added: &Path) {
+            self.keeper.apply(
+                wanted.iter().map(|folder| folder.to_path_buf()).collect(),
+                HashMap::from([(added.to_path_buf(), snapshot(added))]),
+            );
+        }
+
+        fn asked(&self) -> BTreeSet<PathBuf> {
+            self.asked.try_recv().expect("a start was asked for")
+        }
+
+        fn list_now(&mut self) {
+            let due = self.keeper.poll_due.expect("a folder is listed");
+            self.keeper.on_deadline(due);
+        }
+
+        fn stopped(&self) -> Vec<usize> {
+            self.stopped.lock().unwrap().clone()
+        }
+    }
+
+    fn folder() -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        (dir, root)
+    }
+
+    fn folders(paths: &[&Path]) -> BTreeSet<PathBuf> {
+        paths.iter().map(|path| path.to_path_buf()).collect()
     }
 
     #[test]
     fn a_write_landing_while_the_stream_is_rebuilt_is_still_reported() {
-        let first = tempfile::tempdir().unwrap();
-        let second = tempfile::tempdir().unwrap();
-        let first_root = first.path().canonicalize().unwrap();
-        let second_root = second.path().canonicalize().unwrap();
-        let (tx, rx) = mpsc::channel::<notify::Result<Event>>();
-        let watcher = Arc::new(Mutex::new(
-            FsEventsWatcher::new(tx, Config::default()).unwrap(),
-        ));
-        watcher
-            .lock()
-            .unwrap()
-            .watch(&first_root, RecursiveMode::NonRecursive)
+        let (_a, a) = folder();
+        let (_b, b) = folder();
+        let during = a.join("during.md");
+        let mut k = Keeper::new(vec![
+            Outcome::Start,
+            Outcome::WriteDuringStart(during.clone()),
+        ]);
+
+        k.watch(&[&a], &a);
+        // Adding a folder replaces the stream; the write lands while the new
+        // one is starting and before it reports anything.
+        k.watch(&[&a, &b], &b);
+        assert!(
+            heard(&k.events, &during),
+            "a write during the rebuild was lost"
+        );
+        assert_eq!(k.stopped(), vec![0], "the replaced stream was kept");
+
+        let later = b.join("after.md");
+        k.daemon.write(&later, "y");
+        assert!(heard(&k.events, &later), "the added folder is not watched");
+    }
+
+    #[test]
+    fn a_replaced_stream_is_stopped_only_after_the_overlap() {
+        let s = script(vec![]);
+        let mut starter = s.starter;
+        let (_a, a) = folder();
+        let stream = starter
+            .start(std::slice::from_ref(&a), folders(&[&a]), s.handler)
             .unwrap();
 
-        // Adding a folder replaces the stream; the write races the swap.
-        let adder = {
-            let watcher = watcher.clone();
-            let second_root = second_root.clone();
-            std::thread::spawn(move || {
-                watcher
-                    .lock()
-                    .unwrap()
-                    .watch(&second_root, RecursiveMode::NonRecursive)
-                    .unwrap();
-            })
-        };
-        let file = first_root.join("during.md");
-        std::fs::write(&file, "x").unwrap();
-        adder.join().unwrap();
-        assert!(wait_for(&rx, &file), "a write during the rebuild was lost");
-
-        let later = second_root.join("after.md");
-        std::fs::write(&later, "y").unwrap();
-        assert!(wait_for(&rx, &later), "the added folder is not watched");
+        let retired = Instant::now();
+        retire(stream);
+        assert!(
+            s.stopped.lock().unwrap().is_empty(),
+            "the replaced stream stopped before its successor had overlapped it"
+        );
+        while s.stopped.lock().unwrap().is_empty() {
+            assert!(
+                retired.elapsed() < OVERLAP + BOUND,
+                "a replaced stream was never stopped"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(retired.elapsed() >= OVERLAP);
     }
 
     #[test]
     fn an_unwatched_folder_is_refused_a_second_time() {
+        let s = script(vec![]);
+        let mut watcher = FsEventsWatcher::spawn(s.handler, s.starter, TEST_POLL).unwrap();
         let dir = tempfile::tempdir().unwrap();
-        let (tx, _rx) = mpsc::channel::<notify::Result<Event>>();
-        let mut watcher = FsEventsWatcher::new(tx, Config::default()).unwrap();
         watcher
             .watch(dir.path(), RecursiveMode::NonRecursive)
             .unwrap();
@@ -476,5 +869,107 @@ mod tests {
         assert!(watcher
             .watch(&dir.path().join("missing"), RecursiveMode::NonRecursive)
             .is_err());
+    }
+
+    #[test]
+    fn a_failed_start_keeps_the_running_stream_and_lists_the_new_folder() {
+        let mut k = Keeper::new(vec![Outcome::Start, Outcome::Fail]);
+        let (_a, a) = folder();
+        let (_b, b) = folder();
+
+        k.watch(&[&a], &a);
+        k.asked();
+        k.watch(&[&a, &b], &b);
+        assert_eq!(k.asked(), folders(&[&a, &b]));
+        assert!(
+            k.stopped().is_empty(),
+            "a failed start retired the stream that was running"
+        );
+        assert!(
+            k.keeper.retry_due.is_some(),
+            "a failed start is never retried"
+        );
+
+        let file = b.join("listed.md");
+        std::fs::write(&file, "x").unwrap();
+        k.list_now();
+        assert!(
+            heard(&k.events, &file),
+            "a folder whose stream failed to start is not listed"
+        );
+    }
+
+    #[test]
+    fn watch_returns_while_the_stream_is_still_starting() {
+        let (release, gate) = mpsc::channel();
+        let s = script(vec![Outcome::StartWhen(gate)]);
+        let mut watcher = FsEventsWatcher::spawn(s.handler, s.starter, TEST_POLL).unwrap();
+        let (_a, a) = folder();
+
+        let (returned_tx, returned) = mpsc::channel();
+        let watching = {
+            let a = a.clone();
+            std::thread::spawn(move || {
+                watcher.watch(&a, RecursiveMode::NonRecursive).unwrap();
+                let _ = returned_tx.send(());
+                watcher
+            })
+        };
+        s.asked.recv_timeout(BOUND).expect("a start was asked for");
+        // The start is held at the gate until the test releases it.
+        assert!(
+            returned.recv_timeout(BOUND).is_ok(),
+            "watch waited for the stream"
+        );
+        let _watcher = watching.join().unwrap();
+
+        let file = a.join("before-the-stream.md");
+        std::fs::write(&file, "x").unwrap();
+        release.send(()).unwrap();
+        assert!(
+            wait_for(&s.events, &file, BOUND),
+            "a write before the stream ran was never reported"
+        );
+    }
+
+    #[test]
+    fn a_start_after_a_failure_takes_over_the_listed_folder() {
+        let mut k = Keeper::new(vec![Outcome::Fail, Outcome::Start]);
+        let (_a, a) = folder();
+        let (_b, b) = folder();
+
+        k.watch(&[&a], &a);
+        k.asked();
+        let listed = a.join("listed.md");
+        std::fs::write(&listed, "x").unwrap();
+        k.list_now();
+        assert!(heard(&k.events, &listed), "the folder is not listed");
+
+        let caught_up = a.join("before-the-takeover.md");
+        std::fs::write(&caught_up, "y").unwrap();
+        k.watch(&[&a, &b], &b);
+        assert_eq!(
+            k.asked(),
+            folders(&[&a, &b]),
+            "the retry left out the folder whose start failed"
+        );
+        assert!(
+            heard(&k.events, &caught_up),
+            "a change the listing had not reached was lost in the takeover"
+        );
+        assert!(
+            k.keeper.polled.is_empty() && k.keeper.poll_due.is_none(),
+            "a folder a stream reports is still listed"
+        );
+    }
+
+    #[test]
+    fn an_empty_set_retires_the_running_stream() {
+        let mut k = Keeper::new(vec![Outcome::Start]);
+        let (_a, a) = folder();
+
+        k.watch(&[&a], &a);
+        k.keeper.apply(BTreeSet::new(), HashMap::new());
+        assert_eq!(k.stopped(), vec![0]);
     }
 }

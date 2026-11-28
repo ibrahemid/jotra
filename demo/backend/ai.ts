@@ -26,7 +26,7 @@ export const PROVIDERS: readonly AiProviderInfo[] = [
   { id: "lmstudio", label: "LM Studio", group: "local", wire: "openai", base_url: "http://localhost:1234/v1", models_url: "http://localhost:1234/v1/models", key_page_url: null, default_model: "", needs_key: false, supports_connect: false, probe_port: 1234, curated_models: [] },
   { id: "llamacpp", label: "llama.cpp", group: "local", wire: "openai", base_url: "http://localhost:8080/v1", models_url: "http://localhost:8080/v1/models", key_page_url: null, default_model: "", needs_key: false, supports_connect: false, probe_port: 8080, curated_models: [] },
   { id: "jan", label: "Jan", group: "local", wire: "openai", base_url: "http://localhost:1337/v1", models_url: "http://localhost:1337/v1/models", key_page_url: null, default_model: "", needs_key: false, supports_connect: false, probe_port: 1337, curated_models: [] },
-  { id: "anthropic", label: "Anthropic", group: "hosted", wire: "anthropic", base_url: "https://api.anthropic.com", models_url: "https://api.anthropic.com/v1/models", key_page_url: "https://console.anthropic.com/settings/keys", default_model: "claude-sonnet-5-5", needs_key: true, supports_connect: false, probe_port: null, curated_models: ["claude-sonnet-5-5", "claude-haiku-5-5", "claude-opus-5-5"] },
+  { id: "anthropic", label: "Anthropic", group: "hosted", wire: "anthropic", base_url: "https://api.anthropic.com", models_url: "https://api.anthropic.com/v1/models", key_page_url: "https://platform.claude.com/settings/keys", default_model: "claude-sonnet-5-5", needs_key: true, supports_connect: false, probe_port: null, curated_models: ["claude-sonnet-5-5", "claude-haiku-5-5", "claude-opus-5-5"] },
   { id: "openai", label: "OpenAI", group: "hosted", wire: "openai", base_url: "https://api.openai.com/v1", models_url: "https://api.openai.com/v1/models", key_page_url: "https://platform.openai.com/api-keys", default_model: "gpt-6-luna", needs_key: true, supports_connect: false, probe_port: null, curated_models: ["gpt-6-luna", "gpt-6.1-sol", "gpt-6-astra"] },
   { id: "gemini", label: "Google Gemini", group: "hosted", wire: "openai", base_url: "https://generativelanguage.googleapis.com/v1beta/openai", models_url: "https://generativelanguage.googleapis.com/v1beta/models", key_page_url: "https://aistudio.google.com/apikey", default_model: "gemini-3.8-flash", needs_key: true, supports_connect: false, probe_port: null, curated_models: ["gemini-3.8-flash", "gemini-3.5-flash-lite"] },
   { id: "openrouter", label: "OpenRouter", group: "hosted", wire: "openai", base_url: "https://openrouter.ai/api/v1", models_url: "https://openrouter.ai/api/v1/models", key_page_url: "https://openrouter.ai/settings/keys", default_model: "meta-llama/llama-3.3-70b-instruct", needs_key: true, supports_connect: true, probe_port: null, curated_models: ["meta-llama/llama-3.3-70b-instruct", "openai/gpt-6-luna", "google/gemma-4-26b-a4b-it:free"] },
@@ -113,7 +113,7 @@ const NO_KEY: AiKeyState = { is_set: false, memory_only: false };
 export function getEndpointState(ai: AiConfig, key: AiKeyState): AiEndpointState {
   const target = resolveEndpoint(getEffectiveBaseUrl(ai));
   if (!target) {
-    return { host: null, host_port: null, is_hosted: false, is_private_network: false, is_allowed: false, is_consented: false, provider: ai.provider, key_state: key, is_on_device: false };
+    return { host: null, host_port: null, is_hosted: false, is_private_network: false, is_allowed: false, is_consented: false, provider: ai.provider, key_state: key, sends_key: false, is_on_device: false };
   }
   return {
     host: target.host,
@@ -124,6 +124,7 @@ export function getEndpointState(ai: AiConfig, key: AiKeyState): AiEndpointState
     is_consented: !target.is_hosted || isConsented(ai, target.host),
     provider: ai.provider,
     key_state: target.is_hosted ? key : NO_KEY,
+    sends_key: target.is_hosted && key.is_set,
     is_on_device: false,
   };
 }
@@ -142,6 +143,7 @@ export function getChatState(ai: AiConfig, key: AiKeyState): ChatEndpointState {
     is_allowed: state.is_allowed,
     is_consented: state.is_consented,
     key_state: state.key_state,
+    sends_key: state.sends_key,
     is_on_device: state.is_on_device,
   };
 }

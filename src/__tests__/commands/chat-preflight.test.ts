@@ -140,7 +140,33 @@ beforeEach(() => {
   mocks.attachRefusal.mockReset().mockReturnValue(null);
 });
 
+const COVERS =
+  " Chat sends your messages, the conversation's earlier messages, and the text of each file it can read, the file in front included. It names a file in your folder by its path there, and a file outside your folder by its name and the name of the folder that holds it. Send allows this host from now on for Rewrite and dictation clean-up too, when they are on. Rewrite sends the text you rewrite and any instruction you type for it, and dictation clean-up sends the text you dictate.";
+
 describe("what the send dialog says", () => {
+  it("says that Send allows the host for later messages, Rewrite and dictation clean-up", () => {
+    const notice = sendNotice("api.example.com", []);
+    expect(notice.message).toContain("the conversation's earlier messages");
+    expect(notice.message).toContain("the file in front included");
+    expect(notice.message).toContain(
+      "Send allows this host from now on for Rewrite and dictation clean-up too, when they are on. Rewrite sends the text you rewrite and any instruction you type for it, and dictation clean-up sends the text you dictate.",
+    );
+  });
+
+  it("names what Rewrite and dictation clean-up send to the host Send allows", () => {
+    const notice = sendNotice("api.example.com", NOTES);
+    expect(notice.message).toContain(
+      "Rewrite sends the text you rewrite and any instruction you type for it, and dictation clean-up sends the text you dictate.",
+    );
+  });
+
+  it("says a file outside the folder goes with the name of the folder that holds it", () => {
+    const notice = sendNotice("api.example.com", NOTES);
+    expect(notice.message).toContain(
+      "It names a file in your folder by its path there, and a file outside your folder by its name and the name of the folder that holds it.",
+    );
+  });
+
   it("names the host, how many notes and how many bytes", () => {
     const notice = sendNotice("api.example.com", NOTES);
     expect(notice.title).toBe("Send files to api.example.com?");
@@ -153,7 +179,7 @@ describe("what the send dialog says", () => {
     const notice = sendNotice("localhost", [NOTES[0]]);
     expect(notice.title).toBe("Send Launch.md to localhost?");
     expect(notice.message).toBe(
-      "Launch.md (8 KB) and this message go to localhost with your API key.",
+      "Launch.md (8 KB) and this message go to localhost with your API key." + COVERS,
     );
   });
 
@@ -172,16 +198,19 @@ describe("what the send dialog says", () => {
   it("says only that the message goes when no file is attached", () => {
     const notice = sendNotice("api.example.com", []);
     expect(notice.title).toBe("Send this message to api.example.com?");
-    expect(notice.message).toBe("This message goes to api.example.com with your API key.");
+    expect(notice.message).toBe("This message goes to api.example.com with your API key." + COVERS);
     expect(notice.message).not.toContain("0 files");
   });
 
   it("names the local network rather than a key for an address on it", () => {
     const notice = sendNotice("192.168.1.20:11434", [NOTES[0]], true);
     expect(notice.message).toBe(
-      "Launch.md (8 KB) and this message go to 192.168.1.20:11434 on your local network.",
+      "Launch.md (8 KB) and this message go to 192.168.1.20:11434 on your local network." + COVERS,
     );
     expect(sendNotice("192.168.1.20", [], true).message).not.toContain("API key");
+    expect(sendNotice("192.168.1.20", [], true, true).message).toBe(
+      "This message goes to 192.168.1.20 on your local network with your API key." + COVERS,
+    );
   });
 
   it("says a size in the unit that reads", () => {
@@ -227,6 +256,22 @@ describe("the blockers before a send", () => {
     expect(asked.message).toContain("on your local network");
     expect(mocks.consentHost).toHaveBeenCalledTimes(1);
     expect(mocks.openSettings).not.toHaveBeenCalled();
+  });
+
+  it("names the key when a stored one goes to an https address on the local network", async () => {
+    const lan = {
+      provider: "custom",
+      host: "192.168.1.20",
+      host_port: "192.168.1.20",
+      is_private_network: true,
+      key_state: { is_set: true, memory_only: false },
+      sends_key: true,
+    };
+    mocks.endpointState.mockResolvedValue(endpoint({ ...lan, is_consented: false }));
+    expect(await clearBlockersBeforeSending([NOTES[0]])).toBe(true);
+    expect(mocks.requestConfirm.mock.calls[0][0].message).toBe(
+      "Launch.md (8 KB) and this message go to 192.168.1.20 on your local network with your API key." + COVERS,
+    );
   });
 
   it("asks about the host once and records the answer for that host", async () => {
