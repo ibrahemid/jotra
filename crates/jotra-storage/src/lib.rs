@@ -21,9 +21,12 @@
 //! - [`notes_index`]: the path-keyed index over the notes folder, and the
 //!   walk that reconciles it with what is on disk.
 //! - [`paths`]: the one spelling of a path the stores hand over.
+//! - [`login_item_record`]: what Jotra last left the OS login item at.
+//! - [`capture_draft`]: the quick capture note's unsent text.
 //! - [`maintenance`]: WAL checkpointing and freelist reclamation.
 //! - [`note_ops`]: creating, renaming, trashing and copying note files.
 //! - [`name_migration`]: the record of the rename's one-time steps.
+//! - [`launchpad`]: the Launchpad's row for the renamed app.
 //! - [`notes_migration`]: the one-time pass that turns every note into a
 //!   file.
 //! - [`recovery`]: session snapshots and dirty-shutdown detection.
@@ -36,19 +39,24 @@
 
 // Denied rather than forbidden: `atomic::metadata` lifts it for the handful
 // of `libc` calls that carry a file's extended attributes and creation date
-// across the rename a save performs, `identity` for the one Windows call
-// that reads a file's id, and `note_ops` for the rename that refuses to
-// replace a file. Nothing else in the crate may.
+// across the rename a save performs and the Windows calls that limit a
+// private file to its owner, `identity` for the one Windows call that reads a
+// file's id, and `note_ops` for the rename that refuses to replace a file.
+// Nothing else in the crate may.
 #![deny(unsafe_code)]
 #![warn(missing_docs)]
 #![warn(rustdoc::broken_intra_doc_links)]
 
 /// Append-only JSONL log of what the harness did.
 pub mod activity_log;
+/// The AppImage the app last ran from, for a copy of the command to start.
+pub mod app_image;
 /// Crash-safe file writes via temp-file + fsync + rename.
 pub mod atomic;
 /// High-level buffer CRUD built on top of [`database`].
 pub mod buffer_store;
+/// The quick capture note's unsent text (ADR-055).
+pub mod capture_draft;
 /// Conversation files under the data directory (ADR-040 section 8).
 pub mod chat_store;
 /// How often each palette command ran (ADR-048).
@@ -75,8 +83,12 @@ pub mod image_store;
 pub mod inbox_store;
 /// The data-folder lock and the requests a second launch leaves.
 pub mod instance;
+/// The Launchpad's row for the renamed app (ADR-059).
+pub mod launchpad;
 /// Per-buffer preview layout persistence (ADR-009).
 pub mod layout_state;
+/// What Jotra last left the OS login item at.
+pub mod login_item_record;
 /// WAL checkpointing and freelist reclamation.
 pub mod maintenance;
 /// The desktop extension bundle Claude Desktop installs Jotra from.
@@ -111,6 +123,8 @@ pub mod recovery;
 pub mod rollback;
 /// Key/value rows recording what a one-time schema pass did.
 pub mod schema_meta;
+/// The buffer-row fields an open tab's watcher reads, off the store's lock.
+pub mod tab_rows;
 /// On-demand content grep over the workspace folder (ADR-026).
 pub mod workspace_grep;
 /// Workspace file-name index walk and the shared search ignore policy.

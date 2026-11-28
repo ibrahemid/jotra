@@ -4,114 +4,29 @@
 //! Every save here is guarded by the record the open or the read left, so a
 //! record of the editor's text in place of the file's bytes fails the save.
 
-use std::path::Path;
-use std::sync::atomic::AtomicBool;
-use std::sync::{Arc, Mutex, RwLock};
+#[path = "support/app_state.rs"]
+mod app_state;
 
-use jotra_core::config::JotraConfig;
-use jotra_core::events::bus::EventBus;
+use app_state::AppStateBuilder;
+use std::path::Path;
+use std::sync::Arc;
+
 use jotra_core::file_ops::FileOpenMode;
 use jotra_core::hash::comparison_digest_hex;
 use jotra_core::notes::line_ending::LineEnding;
-use jotra_core::preview::ContentRendererRegistry;
 use jotra_core::text_encoding::TextEncoding;
-use jotra_core::update::UpdatePhase;
-use jotra_core::watcher::reconcile::ReconcileGate;
-use jotra_plugin::transform::TransformRegistry;
-use jotra_storage::buffer_store::BufferStore;
-use jotra_storage::config_store::ConfigStore;
-use jotra_storage::database::connection::open_database;
-use jotra_storage::database::migrations::run_migrations;
-use jotra_storage::layout_state::LayoutStateStore;
-use jotra_storage::notes_index::NotesIndexStore;
 use jotra_tauri_lib::commands::buffer::{
     close_buffer_inner, note_disk_state_inner, read_buffer_content_inner,
-    reopen_with_encoding_inner, save_buffer_content_inner, NoteDiskAnswer,
+    reopen_with_encoding_inner, save_buffer_as_utf8_inner, save_buffer_content_inner,
+    NoteDiskAnswer,
 };
 use jotra_tauri_lib::commands::file::open_file_from_path;
-use jotra_tauri_lib::preview::handler::RenderCache;
-use jotra_tauri_lib::quit::QuitState;
-use jotra_tauri_lib::security::{canonicalize_for_authorization, AuthorizedPaths};
+use jotra_tauri_lib::security::canonicalize_for_authorization;
 use jotra_tauri_lib::state::AppState;
-use jotra_tauri_lib::watcher::handler::create_ignore_set;
 use tempfile::TempDir;
 
 fn make_state(dir: &TempDir) -> AppState {
-    let jotra_dir = dir.path().to_path_buf();
-    let buffers_dir = jotra_dir.join("buffers");
-    std::fs::create_dir_all(&buffers_dir).expect("buffers dir");
-
-    let notes_root = jotra_dir.join("Jotra");
-    std::fs::create_dir_all(&notes_root).expect("notes folder");
-    let notes_root = jotra_tauri_lib::security::canonicalize_root(&notes_root).expect("canonical");
-
-    let db_path = jotra_dir.join("jotra.db");
-    let conn = open_database(&db_path).expect("open db");
-    run_migrations(&conn).expect("migrations");
-    let store = BufferStore::new(conn, buffers_dir.clone());
-
-    let config_path = jotra_dir.join("config.toml");
-    let config_store = ConfigStore::new(config_path);
-
-    let note_history = Arc::new(
-        jotra_storage::note_history::NoteHistoryStore::open(&jotra_dir).expect("version store"),
-    );
-
-    AppState {
-        store: Mutex::new(store),
-        config_store,
-        config: Mutex::new(JotraConfig::default()),
-        jotra_dir,
-        buffers_dir,
-        notes_root: RwLock::new(notes_root),
-        first_run: false,
-        first_run_finished: std::sync::atomic::AtomicBool::new(false),
-        menu_apps: std::sync::Mutex::new(None),
-        retitle_watch: std::sync::Arc::new(jotra_tauri_lib::first_run::RetitleWatch::new()),
-        notes_root_fallback: RwLock::new(None),
-        watcher_ignore: create_ignore_set(),
-        watcher: Mutex::new(None),
-        notes_watcher: Mutex::new(None),
-        open_file_watcher: Mutex::new(None),
-        file_tracking: Mutex::new(None),
-        notes_index: Arc::new(NotesIndexStore::open(&db_path).expect("notes index db")),
-        note_history,
-        notes_index_cancel: Arc::new(AtomicBool::new(false)),
-        notes_reconcile: Arc::new(ReconcileGate::new()),
-        quit: Arc::new(QuitState::new()),
-        removal_holds: Default::default(),
-        pending_opens: Mutex::new(Vec::new()),
-        pending_lines: Mutex::new(Default::default()),
-        cli_waits: Mutex::new(Default::default()),
-        frontend_ready: AtomicBool::new(false),
-        window_revealed: AtomicBool::new(false),
-        window_dismissed: AtomicBool::new(false),
-        transforms: RwLock::new(TransformRegistry::new()),
-        event_bus: Arc::new(EventBus::new()),
-        update_phase: Mutex::new(UpdatePhase::default()),
-        authorized_paths: AuthorizedPaths::new(),
-        preview_registry: Arc::new(RwLock::new(ContentRendererRegistry::new())),
-        preview_render_cache: Arc::new(RenderCache::new()),
-        layout_state: LayoutStateStore::new(open_database(&db_path).expect("layout db")),
-        command_usage: jotra_storage::command_usage::CommandUsageStore::new(
-            open_database(&db_path).expect("usage db"),
-        ),
-        config_diagnostics: std::sync::Mutex::new(Vec::new()),
-        recovered_buffers: Mutex::new(Vec::new()),
-        was_dirty_shutdown: false,
-        workspace_root: Mutex::new(None),
-        workspace_watcher: Mutex::new(None),
-        inbox_root: Mutex::new(None),
-        inbox_watcher: Mutex::new(None),
-        fts_scheduler: jotra_tauri_lib::fts_scheduler::FtsScheduler::new(),
-        workspace_index: Arc::new(RwLock::new(
-            jotra_tauri_lib::workspace_index::WorkspaceIndex::new(None),
-        )),
-        search_generations: Default::default(),
-        last_disk_hash: Mutex::new(std::collections::HashMap::new()),
-        source_records: Mutex::new(std::collections::HashMap::new()),
-        buffer_writes: Default::default(),
-    }
+    AppStateBuilder::new(dir.path()).build()
 }
 
 /// Opens `path`, taking the single-use authorization the gate wants.
@@ -253,6 +168,64 @@ fn a_lossy_save_is_refused_with_the_characters_named() {
         std::fs::read(&file).unwrap(),
         CP1252_CSV,
         "nothing was written"
+    );
+}
+
+#[test]
+fn a_save_its_encoding_refuses_lands_as_utf8_and_the_note_stays_utf8() {
+    let dir = TempDir::new().unwrap();
+    let state = make_state(&dir);
+    let file = dir.path().join("menu.csv");
+    std::fs::write(&file, CP1252_CSV).unwrap();
+    let id = open(&state, &file);
+    read(&state, &id);
+    let mine = "name,note\nCafé 😀,中\n";
+    save_buffer_content_inner(&state, &id, mine).expect_err("Windows-1252 cannot hold these");
+
+    let digest = save_buffer_as_utf8_inner(&state, &id, mine).expect("UTF-8 holds them");
+
+    assert_eq!(digest, Some(comparison_digest_hex(mine.as_bytes())));
+    assert_eq!(
+        std::fs::read(&file).unwrap(),
+        "name,note\r\nCafé 😀,中\r\n".as_bytes(),
+        "the file keeps its line endings"
+    );
+    assert_eq!(encoding_of(&state, &id).as_deref(), Some("UTF-8"));
+    assert_eq!(read(&state, &id), "name,note\r\nCafé 😀,中\r\n");
+    save_buffer_content_inner(&state, &id, "name,note\nCafé 😀,中,¥\n")
+        .expect("the next save writes UTF-8 too");
+    assert_eq!(
+        std::fs::read(&file).unwrap(),
+        "name,note\r\nCafé 😀,中,¥\r\n".as_bytes()
+    );
+}
+
+#[test]
+fn a_save_as_utf8_the_guard_stops_leaves_the_encoding_as_it_was() {
+    let dir = TempDir::new().unwrap();
+    let state = make_state(&dir);
+    let file = dir.path().join("menu.csv");
+    std::fs::write(&file, CP1252_CSV).unwrap();
+    let id = open(&state, &file);
+    read(&state, &id);
+    std::fs::write(
+        &file,
+        b"name,note\r\nCaf\xe9 Nord,cr\xe8me br\xfbl\xe9e et plus\r\n",
+    )
+    .unwrap();
+
+    let error = save_buffer_as_utf8_inner(&state, &id, "name,note\nCafé 😀\n")
+        .expect_err("the file changed outside Jotra");
+
+    assert!(
+        error.starts_with("ERR_FILE_CHANGED_ON_DISK"),
+        "the refusal is the guard's: {}",
+        error
+    );
+    assert_eq!(
+        encoding_of(&state, &id).as_deref(),
+        Some("windows-1252"),
+        "the file is still read the way it is written"
     );
 }
 
