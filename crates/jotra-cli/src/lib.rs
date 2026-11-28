@@ -283,6 +283,25 @@ pub const PIPE_FIRST_BYTE_WAIT: Duration = Duration::from_secs(5);
 /// How long a read on a pipe that will not block waits before trying again.
 const NONBLOCKING_RETRY: Duration = Duration::from_millis(10);
 
+/// Set for a debug build, it makes [`read_pipe`] print
+/// [`BOUNDED_WAIT_MARKER`] as a [`PipeWait::FirstByteWithin`] wait begins.
+pub const BOUNDED_WAIT_MARKER_VAR: &str = "JOTRA_TEST_BOUNDED_WAIT_MARKER";
+
+/// What stderr says as a bounded wait begins, under [`BOUNDED_WAIT_MARKER_VAR`].
+pub const BOUNDED_WAIT_MARKER: &str = "jotra: bounded stdin wait started";
+
+/// Prints [`BOUNDED_WAIT_MARKER`] when a debug build runs with
+/// [`BOUNDED_WAIT_MARKER_VAR`] set, so a test can tell the wait has begun.
+#[cfg(debug_assertions)]
+fn mark_bounded_wait() {
+    if std::env::var_os(BOUNDED_WAIT_MARKER_VAR).is_some() {
+        eprintln!("{BOUNDED_WAIT_MARKER}");
+    }
+}
+
+#[cfg(not(debug_assertions))]
+fn mark_bounded_wait() {}
+
 /// How [`read_pipe`] waits for a pipe's first byte. Once one has come, the
 /// rest is read until the pipe closes, however long its writer takes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -382,13 +401,16 @@ pub fn read_pipe(
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => return Err(stopped()),
         },
-        PipeWait::FirstByteWithin(limit) => match receiver.recv_timeout(limit) {
-            Ok(event) => event,
-            Err(mpsc::RecvTimeoutError::Timeout) => {
-                return Err(PipeReadError::NothingInTime(limit))
+        PipeWait::FirstByteWithin(limit) => {
+            mark_bounded_wait();
+            match receiver.recv_timeout(limit) {
+                Ok(event) => event,
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    return Err(PipeReadError::NothingInTime(limit))
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => return Err(stopped()),
             }
-            Err(mpsc::RecvTimeoutError::Disconnected) => return Err(stopped()),
-        },
+        }
     };
     loop {
         match event {

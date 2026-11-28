@@ -1,5 +1,6 @@
 import type { IconName } from "../components/Icon/sprite.generated";
 import type { AppId } from "../types/config";
+import { CHAT_MODEL_HELP, DICTATION_APP_SENDS, REWRITE_MODEL_HELP } from "./ai-sends";
 
 /**
  * One place an app that is on is reached from. A menu item and a chord name
@@ -36,7 +37,7 @@ export const APPS: readonly AppEntry[] = [
   {
     id: "chat",
     label: "Chat",
-    detail: "A pane where you ask a model about the files you attach and apply the changes it offers.",
+    detail: `A pane where you ask a model about the files you attach and apply the changes it offers. ${CHAT_MODEL_HELP}`,
     settingId: "ai.chat.enabled",
     icon: "chat-text",
     entryPoints: [
@@ -48,7 +49,7 @@ export const APPS: readonly AppEntry[] = [
   {
     id: "rewrite",
     label: "Rewrite",
-    detail: "Proofread, rephrase and polish actions for selected text, in the right-click menu and the palette.",
+    detail: `Proofread, rephrase and polish actions for selected text, in the right-click menu and the palette. ${REWRITE_MODEL_HELP}`,
     settingId: "ai.rewrite.enabled",
     icon: "pencil-line",
     entryPoints: [
@@ -102,7 +103,7 @@ export const APPS: readonly AppEntry[] = [
   {
     id: "dictation",
     label: "Dictation",
-    detail: "Turns speech into text at the cursor.",
+    detail: `Turns speech into text at the cursor. ${DICTATION_APP_SENDS}`,
     settingId: "dictation.enabled",
     icon: "microphone",
     entryPoints: [

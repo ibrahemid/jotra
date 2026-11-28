@@ -213,7 +213,7 @@ impl McpClient {
     /// configuration encoded the way each documents it:
     ///
     /// - Cursor: `cursor://anysphere.cursor-deeplink/mcp/install?name=…&config=…`,
-    ///   the config base64 of the JSON (<https://cursor.com/docs/context/mcp/install-links>).
+    ///   the config base64 of the JSON (<https://cursor.com/docs/mcp/install-links>).
     /// - VS Code: `vscode:mcp/install?…`, `encodeURIComponent` of the JSON with
     ///   its name inside (<https://code.visualstudio.com/api/extension-guides/ai/mcp>).
     /// - LM Studio: `lmstudio://add_mcp?name=…&config=…`, the config base64 of

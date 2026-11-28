@@ -7,6 +7,7 @@ import { aiConnectionStore } from "../stores/global/ai-connection";
 import { ON_DEVICE_PROVIDER } from "../stores/global/ai-providers";
 import { configStore } from "../stores/global/config";
 import { REWRITE_ACTIONS } from "./rewrite-actions";
+import { consentRouteOf, rewriteConsentText } from "../lib/ai-sends";
 import type { Command } from "../types/commands";
 import type { AiEndpointState } from "../stores/global/ai-rewrite";
 import type { AiAction } from "../services/tauri";
@@ -16,26 +17,6 @@ export type { AiAction };
 /** What a base URL the guard turns away has to be instead. */
 export const BASE_URL_RULE =
   "Use https, or http for this machine or an IP address on your local network.";
-
-/** How the consent sheet for an address on a private network describes the
- * connection check. */
-export const PRIVATE_CHECK =
-  "Jotra also checks the address is reachable. The check sends no text.";
-
-/** The same check for an address the stored key goes to. */
-export const PRIVATE_CHECK_WITH_KEY =
-  "Jotra also sends the key on its own to check the address is reachable. The check sends no text.";
-
-/** The consent sheet's text for an address on a private network. */
-export function privateNetworkNotice(wholeDocument: number | null, sendsKey: boolean): string {
-  const where = sendsKey
-    ? "to this address on your local network with your API key"
-    : "to this address on your local network";
-  const check = sendsKey ? PRIVATE_CHECK_WITH_KEY : PRIVATE_CHECK;
-  return wholeDocument === null
-    ? `The text you rewrite is sent ${where}. ${check}`
-    : `No text is selected, so the whole document (${wholeDocument} characters) is sent ${where}. ${check}`;
-}
 
 /**
  * Resolves everything that would block a rewrite, in one pass, before any text
@@ -89,11 +70,7 @@ async function clearBlockersBeforeSending(wholeDocument: number | null): Promise
     const host = endpoint.host_port ?? endpoint.host;
     const confirmed = await requestConfirm({
       title: `Send text to ${host}?`,
-      message: endpoint.is_private_network
-        ? privateNetworkNotice(wholeDocument, endpoint.sends_key === true)
-        : wholeDocument === null
-          ? "The text you rewrite is sent with your API key. Jotra also sends the key on its own to check the host is reachable. The check sends no text."
-          : `No text is selected, so the whole document (${wholeDocument} characters) is sent with your API key. Jotra also sends the key on its own to check the host is reachable. The check sends no text.`,
+      message: rewriteConsentText(wholeDocument, consentRouteOf(endpoint)),
       confirmLabel: "Send",
       defaultAction: "cancel",
     });

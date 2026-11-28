@@ -103,8 +103,9 @@ fn connections_reach_only_the_ipc_origins() {
     }
 }
 
-/// Images come from the app, inline data, and the preview scheme's document
-/// scope, which serves the editor's images read-only (ADR-035). The asset
+/// Images come from the app, inline data, and the preview scheme, which serves
+/// the editor's images read-only (ADR-035): the whole scheme on macOS and
+/// Linux, its document origin on Windows. The asset
 /// protocol is not enabled, so `asset:` would only be a source an injected
 /// script could aim at later.
 #[test]

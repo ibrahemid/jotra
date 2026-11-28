@@ -2315,11 +2315,30 @@ describe("AI section", () => {
     const { container } = await openAiSection();
     await waitFor(() => expect(container.querySelector(".settings-ai-consent")).not.toBeNull());
     expect(collapse(container.querySelector(".settings-ai-consent-text")!.textContent)).toBe(
-      "The files you attach and the text you rewrite are sent to api.deepseek.com with your " +
-        "API key. Jotra also sends the key on its own to check the host is reachable. The check " +
-        "sends no text.",
+      "Chat sends your messages, the conversation's earlier messages, and the text of each file " +
+        "it can read, the file in front included. It names a file in your folder by its path " +
+        "there, and a file outside your folder by its name and the name of the folder that " +
+        "holds it. Rewrite sends the text you rewrite " +
+        "and any instruction you type for it, and dictation clean-up sends the text you dictate. " +
+        "All of it goes to api.deepseek.com with your API key. Jotra also sends the key on its " +
+        "own to check the host is reachable. The check sends no text.",
     );
     expect(container.querySelector('[data-action="ai-consent"]')!.textContent).toBe("Allow");
+  });
+
+  // One Allow covers every app on the connection, so the note names what each
+  // of them sends.
+  it("names what chat, rewrite and dictation clean-up each send before Allow", async () => {
+    const { container } = await openAiSection();
+    await waitFor(() => expect(container.querySelector(".settings-ai-consent")).not.toBeNull());
+    const text = collapse(container.querySelector(".settings-ai-consent-text")!.textContent);
+    expect(text).toContain("Chat sends your messages, the conversation's earlier messages");
+    expect(text).toContain("the text of each file it can read, the file in front included");
+    expect(text).toContain(
+      "a file outside your folder by its name and the name of the folder that holds it",
+    );
+    expect(text).toContain("Rewrite sends the text you rewrite and any instruction you type for it");
+    expect(text).toContain("dictation clean-up sends the text you dictate");
   });
 
   it("sits above the model and key rows, not below the connection line", async () => {
@@ -2383,8 +2402,9 @@ describe("AI section", () => {
     });
     await waitFor(() => expect(container.querySelector(".settings-ai-consent")).not.toBeNull());
     const text = collapse(container.querySelector(".settings-ai-consent-text")!.textContent);
-    expect(text).toContain("sent to 192.168.1.20:11434 on your local network");
-    expect(text).not.toContain("API key");
+    expect(text).toBe(
+      "Chat sends your messages, the conversation's earlier messages, and the text of each file it can read, the file in front included. It names a file in your folder by its path there, and a file outside your folder by its name and the name of the folder that holds it. Rewrite sends the text you rewrite and any instruction you type for it, and dictation clean-up sends the text you dictate. All of it goes to 192.168.1.20:11434 on your local network. Jotra also checks the address is reachable. The check sends no text.",
+    );
   });
 
   it("names the key in the consent for an https address on the local network that takes it", async () => {
@@ -2404,7 +2424,7 @@ describe("AI section", () => {
     });
     await waitFor(() => expect(container.querySelector(".settings-ai-consent")).not.toBeNull());
     expect(collapse(container.querySelector(".settings-ai-consent-text")!.textContent)).toBe(
-      "The files you attach and the text you rewrite are sent to 192.168.1.20 on your local network with your API key. Jotra also sends the key on its own to check the address is reachable. The check sends no text.",
+      "Chat sends your messages, the conversation's earlier messages, and the text of each file it can read, the file in front included. It names a file in your folder by its path there, and a file outside your folder by its name and the name of the folder that holds it. Rewrite sends the text you rewrite and any instruction you type for it, and dictation clean-up sends the text you dictate. All of it goes to 192.168.1.20 on your local network with your API key. Jotra also sends the key on its own to check the address is reachable. The check sends no text.",
     );
   });
 

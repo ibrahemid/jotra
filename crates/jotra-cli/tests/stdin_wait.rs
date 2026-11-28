@@ -9,7 +9,7 @@ use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use jotra_cli::PIPE_FIRST_BYTE_WAIT;
+use jotra_cli::{BOUNDED_WAIT_MARKER, BOUNDED_WAIT_MARKER_VAR, PIPE_FIRST_BYTE_WAIT};
 use tempfile::TempDir;
 
 /// Long enough that a test waiting on it has failed, short of hanging the suite.
@@ -43,18 +43,23 @@ impl Fixture {
         }
     }
 
-    fn spawn(&self, args: &[&str], stdin: Stdio) -> Child {
-        Command::new(env!("CARGO_BIN_EXE_jotra"))
+    fn command(&self, args: &[&str], stdin: Stdio) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_jotra"));
+        command
             .args(args)
             .env_remove("JOTRA_GUI_BIN")
+            .env_remove(BOUNDED_WAIT_MARKER_VAR)
             .env("JOTRA_DATA_DIR", &self.data)
             .env("JOTRA_NOTES_DIR", &self.notes)
             .current_dir(&self.notes)
             .stdin(stdin)
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("run jotra")
+            .stderr(Stdio::piped());
+        command
+    }
+
+    fn spawn(&self, args: &[&str], stdin: Stdio) -> Child {
+        self.command(args, stdin).spawn().expect("run jotra")
     }
 
     fn two(&self) -> String {
@@ -87,21 +92,33 @@ struct Running {
     pid: u32,
     started: Instant,
     stdin: Option<ChildStdin>,
-    stderr: mpsc::Receiver<String>,
+    stderr: mpsc::Receiver<(String, Instant)>,
     ended: mpsc::Receiver<(ExitStatus, Instant)>,
 }
 
 impl Running {
     fn start(fixture: &Fixture, args: &[&str]) -> Self {
+        Self::launch(fixture.command(args, Stdio::piped()))
+    }
+
+    /// [`Self::start`] with [`BOUNDED_WAIT_MARKER`] on stderr as a bounded
+    /// wait begins, which a debug build prints.
+    fn start_marking_the_wait(fixture: &Fixture, args: &[&str]) -> Self {
+        let mut command = fixture.command(args, Stdio::piped());
+        command.env(BOUNDED_WAIT_MARKER_VAR, "1");
+        Self::launch(command)
+    }
+
+    fn launch(mut command: Command) -> Self {
         let started = Instant::now();
-        let mut child = fixture.spawn(args, Stdio::piped());
+        let mut child = command.spawn().expect("run jotra");
         let stdin = child.stdin.take().expect("stdin");
         let stderr = child.stderr.take().expect("stderr");
         let (line, lines) = mpsc::channel();
         std::thread::spawn(move || {
             for text in BufReader::new(stderr).lines() {
                 let Ok(text) = text else { break };
-                if line.send(text).is_err() {
+                if line.send((text, Instant::now())).is_err() {
                     break;
                 }
             }
@@ -133,32 +150,49 @@ impl Running {
         self.stdin = None;
     }
 
-    /// Waits for `line` on stderr, the sign the command is inside its wait.
-    fn wait_for_line(&self, line: &str) {
+    /// Waits for `line` on stderr, the sign the command is inside its wait,
+    /// and says when stderr carried it.
+    fn wait_for_line(&self, line: &str) -> Instant {
         let deadline = Instant::now() + TEST_LIMIT;
         loop {
             let left = deadline.saturating_duration_since(Instant::now());
-            let text = self
+            let (text, at) = self
                 .stderr
                 .recv_timeout(left)
                 .unwrap_or_else(|_| panic!("stderr never said {line}"));
             if text == line {
-                return;
+                return at;
             }
         }
     }
 
-    /// Waits for the command to end, and says how long it ran.
-    fn wait(&self) -> (ExitStatus, Duration) {
-        let (status, at) = self
-            .ended
+    /// Waits for the command to end, and says when it did.
+    fn wait(&self) -> (ExitStatus, Instant) {
+        self.ended
             .recv_timeout(TEST_LIMIT)
-            .expect("jotra never ended");
-        (status, at.duration_since(self.started))
+            .expect("jotra never ended")
     }
 
     fn stderr_lines(&self) -> Vec<String> {
-        self.stderr.try_iter().collect()
+        self.stderr.try_iter().map(|(text, _)| text).collect()
+    }
+
+    /// Every stderr line not yet taken, read until the stream closes.
+    fn stderr_to_end(&self) -> Vec<String> {
+        let deadline = Instant::now() + TEST_LIMIT;
+        let mut lines = Vec::new();
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            match self.stderr.recv_timeout(left) {
+                Ok((line, _)) => lines.push(line),
+                Err(mpsc::RecvTimeoutError::Disconnected) => return lines,
+                Err(mpsc::RecvTimeoutError::Timeout) => panic!("stderr never closed"),
+            }
+        }
+    }
+
+    fn has_ended(&self) -> bool {
+        !matches!(self.ended.try_recv(), Err(mpsc::TryRecvError::Empty))
     }
 
     fn interrupt(&self) {
@@ -178,6 +212,17 @@ fn assert_interrupted(status: ExitStatus) {
         use std::os::unix::process::ExitStatusExt;
         assert_eq!(status.signal(), Some(2), "{status}");
     }
+}
+
+/// Interrupts a run that is inside its wait and checks the interrupt ended
+/// it: no wait of its own ran out, and it said nothing past the wait.
+fn interrupt_in_wait(running: &Running) {
+    assert!(!running.has_ended(), "{:?}", running.stderr_lines());
+    running.interrupt();
+    let (status, _) = running.wait();
+    assert_interrupted(status);
+    let said = running.stderr_to_end();
+    assert!(said.is_empty(), "{said:?}");
 }
 
 #[test]
@@ -228,19 +273,24 @@ fn without_a_dash_a_pipe_silent_past_the_wait_writes_nothing_and_exits_1() {
     let fixture = Fixture::new();
     let before = fixture.two();
     let mut runs = [
-        Running::start(&fixture, &["new", "Slow"]),
-        Running::start(&fixture, &["append", "Two.md"]),
-        Running::start(&fixture, &["today", "--append", "--no-open"]),
+        Running::start_marking_the_wait(&fixture, &["new", "Slow"]),
+        Running::start_marking_the_wait(&fixture, &["append", "Two.md"]),
+        Running::start_marking_the_wait(&fixture, &["today", "--append", "--no-open"]),
     ];
 
     for running in &runs {
-        let (status, ran) = running.wait();
+        let waiting_from = if cfg!(debug_assertions) {
+            running.wait_for_line(BOUNDED_WAIT_MARKER)
+        } else {
+            running.started
+        };
+        let (status, ended) = running.wait();
         assert_eq!(status.code(), Some(1), "{status}");
-        assert!(
-            ran >= PIPE_FIRST_BYTE_WAIT && ran < 2 * PIPE_FIRST_BYTE_WAIT,
-            "ran {ran:?}"
-        );
-        let lines = running.stderr_lines();
+        let ran = ended.duration_since(running.started);
+        assert!(ran >= PIPE_FIRST_BYTE_WAIT, "ran {ran:?}");
+        let waited = ended.duration_since(waiting_from);
+        assert!(waited < 2 * PIPE_FIRST_BYTE_WAIT, "waited {waited:?}");
+        let lines = running.stderr_to_end();
         assert_eq!(lines.len(), 1, "{lines:?}");
         assert!(lines[0].contains("pass - to wait"), "{lines:?}");
         assert!(lines[0].contains("close stdin"), "{lines:?}");
@@ -262,22 +312,22 @@ fn ctrl_c_during_any_wait_on_stdin_leaves_no_file() {
     let fixture = Fixture::new();
     let before = fixture.two();
     let filler = vec![b'x'; PAST_THE_PIPE_BUFFER];
-    let silent = Running::start(&fixture, &["new", "Silent"]);
-    let mut started = Running::start(&fixture, &["new", "Started"]);
-    let mut started_dash = Running::start(&fixture, &["append", "Two.md", "-"]);
-    let silent_dash = Running::start(&fixture, &["new", "SilentDash", "-"]);
 
-    started.write(&filler);
-    started_dash.write(&filler);
-    for running in [&silent, &started, &started_dash] {
-        running.interrupt();
-        let (status, ran) = running.wait();
-        assert_interrupted(status);
-        assert!(ran < PIPE_FIRST_BYTE_WAIT, "ran {ran:?}");
+    let silent = Running::start_marking_the_wait(&fixture, &["new", "Silent"]);
+    if cfg!(debug_assertions) {
+        silent.wait_for_line(BOUNDED_WAIT_MARKER);
     }
+    interrupt_in_wait(&silent);
+
+    for args in [&["new", "Started"][..], &["append", "Two.md", "-"]] {
+        let mut started = Running::start(&fixture, args);
+        started.write(&filler);
+        interrupt_in_wait(&started);
+    }
+
+    let silent_dash = Running::start(&fixture, &["new", "SilentDash", "-"]);
     silent_dash.wait_for_line(WAITING);
-    silent_dash.interrupt();
-    assert_interrupted(silent_dash.wait().0);
+    interrupt_in_wait(&silent_dash);
 
     assert_eq!(fixture.names(), ["Two.md"]);
     assert_eq!(fixture.two(), before);

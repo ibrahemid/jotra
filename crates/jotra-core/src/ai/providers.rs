@@ -147,7 +147,7 @@ pub const PROVIDERS: &[ProviderInfo] = &[
         wire: Wire::Anthropic,
         base_url: "https://api.anthropic.com",
         models_url: "https://api.anthropic.com/v1/models",
-        key_page_url: Some("https://console.anthropic.com/settings/keys"),
+        key_page_url: Some("https://platform.claude.com/settings/keys"),
         // Read from the models overview on 2026-10-13. Sonnet first, Haiku
         // before Opus, so a list that lacks the default falls to the cheaper
         // model rather than the dearest.
