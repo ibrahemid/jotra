@@ -15,7 +15,7 @@ scripts/capture/run.sh --scene loop-markdown                  # one loop, light 
 scripts/capture/run.sh --report                               # media sizes against their limits
 ```
 
-Each scene writes its own `config.toml`: `[files] default_extension = "txt"`, Markdown files in Inline mode, the pine accent, and only the apps that scene shows switched on (`apps_on` in `run.sh`), so `[apps]`, `ai.chat.enabled`, `ai.rewrite.enabled` and `mcp.enabled` are all written out. `first-run` writes no config, which is what puts the format step on screen.
+Each scene writes its own `config.toml`: `[files] default_extension = "txt"`, Markdown files in Inline mode, the pine accent, and only the apps that scene shows switched on (`apps_on` in `run.sh`), so `[apps]`, `ai.chat.enabled`, `ai.rewrite.enabled` and `mcp.enabled` are all written out, with `apps.offers = false` so no app offer covers a frame. `first-run` writes no config, which is what puts the format step on screen.
 
 The run builds the CLI sidecar and the app (`CARGO_PROFILE_RELEASE_STRIP=false`, no updater artifact) and logs the bundle path. It refuses to start while any other Jotra process exists, and every key and click waits until the instance is the frontmost app and the machine has been idle for 45 s, so leave it alone once it is going. The Finder still and the `first-run` still follow the system appearance; the run flips it for the dark take and puts it back.
 
@@ -45,6 +45,8 @@ Output: `site/src/assets/captures/<scene>-<theme>.png`, at most 2880 px wide and
 | `settings-appearance` | Settings, Appearance: light and dark, the six accents, interface text size | none | 1280x800 |
 | `obsidian-folder` | A folder written in Obsidian, open as it is: links resolved, aliases and properties listed | Connections | 1280x800 |
 | `tags` | The sidebar with the nested tags open | Tags | 1280x800 |
+| `image-paste` | `Garden plan.md` in Inline mode with a drawing pasted from the clipboard (`fixtures/images/autumn-beds.png`), saved in the `assets` folder beside the file and shown in place | none | 1280x800 |
+| `dictation-settings` | Settings, Apps, on the Dictation page | Dictation | 1280x800 |
 
 `settings-programs` is a report scene: the Connected programs rows at three interface text sizes and at the narrowest window, written to `.status/reports/programs-section/`. It runs only when named.
 

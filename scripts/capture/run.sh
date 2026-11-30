@@ -44,6 +44,7 @@ OUT="$ROOT/site/src/assets/captures"
 SHOTS="$ROOT/.status/v2/shots"
 PROGRAMS_OUT="${CAPTURE_PROGRAMS_OUT:-$ROOT/.status/reports/programs-section}"
 FIXTURE="$HERE/fixtures/home/Notes"
+IMAGES="$HERE/fixtures/images"
 VERSIONS="$HERE/fixtures/versions"
 DRIVE="$HERE/.bin/drive"
 WORK="${CAPTURE_WORK:-${TMPDIR:-/tmp}/jotra-capture-$$}"
@@ -58,7 +59,7 @@ MP4_LIMIT=1258291
 WEBM_LIMIT=838860
 GIF_LIMIT=1200000
 
-SCENES=(hero-window text-file markdown-inline search apps first-run notes-folder connections graph-folder graph-local preview-rich chat versions activity settings-appearance obsidian-folder tags)
+SCENES=(hero-window text-file markdown-inline search apps first-run notes-folder connections graph-folder graph-local preview-rich chat versions activity settings-appearance obsidian-folder tags image-paste dictation-settings)
 # Recorded takes, no stills: loop-<name> writes <name>-<theme>.mp4 and .webm.
 LOOP_SCENES=(loop-any-file loop-markdown loop-search loop-apps loop-graph loop-versions)
 # Named only: report stills, not site assets.
@@ -293,13 +294,14 @@ reset_state() {
   SIDEBAR_OPEN=true; COLLAPSED='[]'; PANEL_OPEN=false; CHAT_OPEN=false; LAYOUT=inline
   DEFAULT_EXTENSION=txt
   APP_CHAT=false; APP_REWRITE=false; APP_PROGRAMS=false
-  APP_CONNECTIONS=false; APP_GRAPH=false; APP_TAGS=false
+  APP_CONNECTIONS=false; APP_GRAPH=false; APP_TAGS=false; APP_DICTATION=false
+  APP_OFFERS=false
   AI_PROVIDER=ollama; AI_BASE_URL=""; AI_MODEL=""
   EXTRA_CONFIG=""; APPEARANCE_EXTRA=""; SEED_CONFIG=1; EMPTY_NOTES=0; PRESEED=0; WORKSPACE=1
 }
 
 # apps_on <app>...: the apps a scene shows, by their Settings ids (chat,
-# rewrite, programs, connections, graph, tags). Every other app stays off.
+# rewrite, programs, connections, graph, tags, dictation). Every other app stays off.
 apps_on() {
   local app
   for app in "$@"; do
@@ -310,6 +312,7 @@ apps_on() {
       connections) APP_CONNECTIONS=true ;;
       graph) APP_GRAPH=true ;;
       tags) APP_TAGS=true ;;
+      dictation) APP_DICTATION=true ;;
       *) echo "apps_on: unknown app $app" >&2; exit 2 ;;
     esac
   done
@@ -322,7 +325,7 @@ write_config() {
   if [ "$WORKSPACE" -eq 1 ]; then workspace="root = \"$NOTES\""; fi
   cat >"$DATA/config.toml" <<CFG
 [appearance]
-polarity = "$POLARITY"
+polarity = "system"
 accent = "pine"
 $APPEARANCE_EXTRA
 
@@ -362,6 +365,7 @@ default_extension = "$DEFAULT_EXTENSION"
 connections = $APP_CONNECTIONS
 graph = $APP_GRAPH
 tags = $APP_TAGS
+offers = $APP_OFFERS
 
 [ai]
 provider = "$AI_PROVIDER"
@@ -378,6 +382,9 @@ model = ""
 
 [mcp]
 enabled = $APP_PROGRAMS
+
+[dictation]
+enabled = $APP_DICTATION
 
 [spelling]
 enabled = false
@@ -436,6 +443,7 @@ begin() {
     date_fixture "$NOTES"
   fi
   if [ "$SEED_CONFIG" -eq 1 ]; then write_config; fi
+  follow_system_polarity
   log "$scene: launching ($SHELL_KIND shell, ${W}x${H})"
   wait_idle
   if [ "$SHELL_KIND" = mac ]; then
@@ -563,7 +571,7 @@ pointer_away() {
 set_polarity() {
   [ "$POLARITY" = "$1" ] && return
   POLARITY=$1
-  sed -i '' -e "s/^polarity = .*/polarity = \"$1\"/" -e "s/^preset = .*/preset = \"jotra-$1\"/" "$DATA/config.toml"
+  follow_system_polarity
   sleep 2.5
 }
 
@@ -593,6 +601,12 @@ system_dark() { osascript -e 'tell application "System Events" to tell appearanc
 set_system_dark() {
   osascript -e "tell application \"System Events\" to tell appearance preferences to set dark mode to $1"
   "$DRIVE" stamp
+}
+# The config follows the system appearance, flipped here for each theme; a
+# running instance does not reload a config.toml written from outside.
+follow_system_polarity() {
+  remember_system_appearance
+  if [ "$POLARITY" = dark ]; then set_system_dark true; else set_system_dark false; fi
 }
 remember_system_appearance() { [ -n "$SYSTEM_DARK_BEFORE" ] || SYSTEM_DARK_BEFORE=$(system_dark); }
 restore_system_appearance() {
@@ -630,7 +644,7 @@ now() { python3 -c 'import time; print(time.time())'; }
 
 # record_start <take>: the window into $WORK/<take>.mov until record_stop.
 # REC_T_OPEN marks the take's first action, after a pre-roll the cut drops.
-REC_PREROLL=2.5
+REC_PREROLL=${CAPTURE_REC_PREROLL:-2.5}
 REC_CEILING=180
 record_start() {
   local take=$1 bounds x y w h
@@ -910,6 +924,40 @@ scene_apps() {
   open_setting "nearby"
   sleep 1
   shoot apps
+  quit_app
+}
+
+# A drawing pasted into Garden plan from the clipboard, saved in the file's
+# image folder and shown in place; the cursor goes back to the blank line
+# under the title.
+scene_image_paste() {
+  local clipboard="$WORK/clipboard.png"
+  reset_state
+  SIDEBAR_OPEN=false
+  begin image-paste
+  open_note "Garden plan"
+  /bin/cp "$IMAGES/autumn-beds.png" "$clipboard"
+  osascript -e "set the clipboard to (read (POSIX file \"$clipboard\") as «class PNGf»)"
+  go_to_line 10
+  key return; key return; key up; sleep 0.3
+  key v cmd; sleep 2
+  find "$NOTES/Garden" -name '*.png' | grep -q . || { echo "image-paste: no image saved beside Garden plan" >&2; exit 1; }
+  go_to_line 8
+  sleep 2
+  shoot image-paste
+  quit_app
+}
+
+# Settings, Apps, on the Dictation page. "Clean up with the AI connection" is
+# a row only that page carries.
+scene_dictation_settings() {
+  reset_state
+  apps_on dictation
+  begin dictation-settings
+  open_note "Garden plan"
+  open_setting "Clean up with the AI connection"
+  sleep 1
+  shoot dictation-settings
   quit_app
 }
 
@@ -1267,6 +1315,8 @@ run_scene() {
     obsidian-folder) scene_obsidian_folder ;;
     first-run) scene_first_run ;;
     tags) scene_tags ;;
+    image-paste) scene_image_paste ;;
+    dictation-settings) scene_dictation_settings ;;
     loop-any-file) loop_take any-file loop_any_file_setup loop_any_file_take 1320 30 32 20 12 ;;
     loop-markdown) scene_loop_markdown ;;
     loop-search) loop_take search loop_search_setup loop_search_take 1320 30 32 20 12 ;;
