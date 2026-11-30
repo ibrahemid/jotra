@@ -8,7 +8,7 @@ Jotra is a text editor for macOS, Windows and Linux that opens any text file and
 
 Jotra was called Writ through version 1.0.1.
 
-[**Download**](https://github.com/ibrahemid/jotra/releases/latest) · [**Website**](https://writ.ibrahemid.com)
+[**Download**](https://github.com/ibrahemid/jotra/releases/latest) · [**Website**](https://jotra.ibrahemid.com)
 
 </div>
 
@@ -50,7 +50,7 @@ Every verb and its exit codes are in [docs/cli-verbs.md](docs/cli-verbs.md).
 claude mcp add --scope user jotra -- "/Applications/Jotra.app/Contents/MacOS/jotra" mcp
 ```
 
-The walk-through is in [Connect a program to your folder with MCP](https://writ.ibrahemid.com/guides/agent-output/), and Claude Code's hooks are in [docs/integrations/claude-code.md](docs/integrations/claude-code.md).
+The walk-through is in [Connect a program to your folder with MCP](https://jotra.ibrahemid.com/guides/agent-output/), and Claude Code's hooks are in [docs/integrations/claude-code.md](docs/integrations/claude-code.md).
 
 ## Build from source
 
