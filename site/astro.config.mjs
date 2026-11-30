@@ -3,7 +3,7 @@ import sitemap from '@astrojs/sitemap';
 import llmsTxt from './src/integrations/llms-txt.ts';
 
 export default defineConfig({
-  site: 'https://writ.ibrahemid.com',
+  site: 'https://jotra.ibrahemid.com',
   trailingSlash: 'ignore',
   // /vs/obsidian/ is a refresh to /guides/obsidian/, and /demo/ is the app
   // the hero loads.
