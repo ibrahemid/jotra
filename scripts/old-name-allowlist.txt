@@ -20,11 +20,6 @@ scripts/deb_legacy_entries.py :lines /(?i)legacy/ -- legacy: deb command, launch
 scripts/gen-legacy-progids.py :lines /(?i)legacy/ -- legacy: generator for the old ProgIDs
 packaging/aur/writ-bin/** -- legacy: AUR package keeps its name
 **/cask_renames.json -- legacy: tap rename map from the old cask
-README.md :text /\bibrahemid\/writ\/writ\b|\bCasks\/writ\.rb\b/ -- legacy: old cask token and file the tap serves until a release's tap step removes the file
-packaging/README.md :text /\bibrahemid\/writ\/writ\b|\bCasks\/writ\.rb\b/ -- legacy: old cask token and file the tap serves until a release's tap step removes the file
-packaging/homebrew/README.md :text /\bibrahemid\/writ\/writ\b|\bCasks\/writ\.rb\b/ -- legacy: old cask token and file the tap serves until a release's tap step removes the file
-docs/RELEASING.md :text /\bibrahemid\/writ\/writ\b|\bCasks\/writ\.rb\b/ -- legacy: old cask token and file the tap serves until a release's tap step removes the file
-.github/workflows/packages.yml :text /\bibrahemid\/writ\/writ\b|\bCasks\/writ\.rb\b/ -- legacy: old cask token and file the tap serves until a release's tap step removes the file
 packaging/homebrew/Casks/*.rb :from /^\s*uninstall\b/ -- legacy: cask uninstall and zap paths
 install.sh :lines /(?i)legacy/ -- legacy: installer branch for old installs
 scripts/build-mac-pkg.sh :lines /(?i)legacy/ -- legacy: pkg branch for old installs

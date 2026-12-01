@@ -7,8 +7,9 @@ import {
   type ViewUpdate,
 } from "@codemirror/view";
 import { getSearchQuery, searchPanelOpen, type SearchQuery } from "@codemirror/search";
+import { nextStringMatch, stringReplacements, type MatchRange, type Replacement } from "./index-moves";
 import { MatchIndex } from "./match-index";
-import { createQueryScanner, unquoteSearch, wordCharsKey } from "./scanner";
+import { createQueryScanner, DEFAULT_SCAN_LIMITS, unquoteSearch, wordCharsKey } from "./scanner";
 import type { MatchState, MatchTick } from "./types";
 
 export const SYNC_SCAN_MAX_CHARS = 1024 * 1024;
@@ -202,6 +203,21 @@ class FindMatches {
 
   foundNothing(): boolean {
     return !this.index || this.index.failed || (this.index.settled && this.index.count === 0);
+  }
+
+  /** The match `findNext` would select, from the match list; undefined when only `findNext` can tell. */
+  nextMatch(): MatchRange | null | undefined {
+    const matches = this.index?.completeMatches();
+    const state = this.view.state;
+    if (!matches || searchPanelOpen(state)) return undefined;
+    return nextStringMatch(state, this.query, matches, DEFAULT_SCAN_LIMITS.clusterMargin);
+  }
+
+  /** The changes `replaceAll` would make, from the match list; undefined when only `replaceAll` can tell. */
+  replaceAllChanges(): Replacement[] | undefined {
+    const matches = this.index?.completeMatches();
+    const state = this.view.state;
+    return matches ? stringReplacements(state, getSearchQuery(state), matches) : undefined;
   }
 }
 

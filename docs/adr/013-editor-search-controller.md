@@ -133,8 +133,13 @@ text, while a match and its lookarounds stay within 4 KiB of where it starts
   from there the matches read before the edit move with it. For a query whose
   matches stay on one line that is the lines the edit touched; inside a line
   over 64 KiB, and for a query that crosses lines, it is 4 KiB either side
-  of the edit (for a literal, twice its length and 256 characters). The update
-  that made the edit reads up to 128 KiB again; the slices read any rest.
+  of the edit (for a literal, twice its length and 256 characters). A
+  whole-word pattern steps over the matches its word test turns down, so
+  inside a line over 64 KiB the reading notes, about every 16 KiB, a stretch
+  where it saw no match start; an edit there is read again from the last such
+  stretch before it and joins the old reading in the first one past it,
+  instead of reading the line again from its start. The update that made the
+  edit reads up to 128 KiB again; the slices read any rest.
 - The cap stays `MATCH_COUNT_CAP` (10,000): the reading stops right after the
   last match it counts, and an edit past that point reads nothing again.
 - The find field applies the query 80 ms after the last keystroke
@@ -185,9 +190,24 @@ such an attempt with no match instead, and the reading goes on past it:
 8 KiB, where the library's cursor counts none and the expression has one over
 the whole text.
 
-Moving to a match and Replace All still run the library's cursor from the
-selection. On a large file with one match far from the caret, Enter walks the
-document between them in one task.
+### Amended: Enter and Replace All read the match map
+
+For a string query whose reading has reached the end below the cap, Enter and
+Replace All take their matches from the match map instead of running the
+library's cursor from the selection. A cursor started at the selection reads
+as the map's chain does once it is 256 characters past its start, so Enter
+runs the library's cursor only over the 512 characters after the selection
+plus twice the folded query, and past those takes the map's next match; at
+the end of the document it wraps the same way from the top. Replace
+All replaces the matches the library replaces: those that start and end on
+whole folded code points, so a query `i` found inside `ﬁ` is left. Shift+Enter,
+Replace, regular expressions, a selection that splits a surrogate pair or
+ends inside a match, and a reading still under way or capped run the
+library's commands as before. `src/__tests__/editor/find-index-moves.test.ts`
+holds both to `findNext` and `replaceAll` over random text with case folding,
+NFC and NFD forms, combining marks, ligatures, RTL letters with harakat and
+surrogate pairs, and counts the characters Enter reads for a match 800,000
+characters from the caret.
 
 The budgets for one find keystroke and one edit with the overlay open (a word
 and patterns that cross lines, on 4.9 MiB to 20 MiB, and a 5 MiB line), and

@@ -17,6 +17,7 @@
 //! never has to parse HTML.
 
 use std::borrow::Cow;
+use std::collections::VecDeque;
 
 use serde::{Deserialize, Serialize};
 use unicode_normalization::UnicodeNormalization;
@@ -317,6 +318,184 @@ impl MarkedFragment {
             path: None,
         }
     }
+
+    /// Line `line` (1-based) of a note's `text` as it stands, cut to what a
+    /// snippet shows around the first place a term matches it once both are
+    /// folded ([`fold_for_search`]), with every match on it marked.
+    ///
+    /// The folded index finds the note and the line but holds only the folded
+    /// text, Arabic without its harakat and with one spelling of each letter
+    /// variant; this is the line in the note's own spelling. Case and Latin
+    /// diacritics are matched loosely, as that index's tokenizer matches them.
+    /// The line is folded a character at a time and only the stretch a snippet
+    /// can show is kept, so a long line holds no more memory than a short one.
+    ///
+    /// `None` when `text` has no such line or no term matches it.
+    pub fn from_folded_line(text: &str, line: u32, terms: &[String]) -> Option<Self> {
+        let index = usize::try_from(line.checked_sub(1)?).ok()?;
+        let raw = text.split('\n').nth(index)?;
+        let raw = raw.strip_suffix('\r').unwrap_or(raw);
+        let keyed: Vec<Vec<char>> = terms
+            .iter()
+            .map(|term| term.chars().map(match_key).collect::<Vec<char>>())
+            .filter(|term| !term.is_empty())
+            .collect();
+        let longest = keyed.iter().map(Vec::len).max()?;
+
+        let mut kept: VecDeque<FoldedChar> = VecDeque::new();
+        let mut found: Option<usize> = None;
+        let mut read = 0usize;
+        let mut ended = true;
+        let mut pieces = raw.char_indices().peekable();
+        while let Some((start, first)) = pieces.next() {
+            if found
+                .is_some_and(|at| read >= at.saturating_sub(SNIPPET_LEAD_CHARS) + SNIPPET_MAX_CHARS)
+            {
+                ended = false;
+                break;
+            }
+            let mut end = start + first.len_utf8();
+            let mut count = 1;
+            while let Some(&(at, next)) = pieces.peek() {
+                if !joins_previous(next) {
+                    break;
+                }
+                end = at + next.len_utf8();
+                count += 1;
+                pieces.next();
+            }
+            for folded in raw[start..end].chars().nfc().filter_map(fold_composed) {
+                kept.push_back(FoldedChar {
+                    key: match_key(folded),
+                    bytes: (start, end),
+                    chars: (read, read + count),
+                });
+                if found.is_none() {
+                    found = keyed
+                        .iter()
+                        .find(|term| ends_with(&kept, term))
+                        .map(|term| kept[kept.len() - term.len()].chars.0);
+                    if found.is_none() && kept.len() > SNIPPET_MAX_CHARS + longest {
+                        kept.pop_front();
+                    }
+                }
+            }
+            read += count;
+        }
+        found?;
+
+        let keys: Vec<char> = kept.iter().map(|c| c.key).collect();
+        let keyed: Vec<String> = keyed.iter().map(|term| term.iter().collect()).collect();
+        let spans = match_spans(&keys, &keyed);
+        let first = kept[spans.first()?.0].chars.0;
+        let (from_char, from_byte) =
+            if (!ended || read > SNIPPET_MAX_CHARS) && first > SNIPPET_LEAD_CHARS {
+                let head = kept
+                    .iter()
+                    .find(|c| c.chars.0 >= first - SNIPPET_LEAD_CHARS)?;
+                (head.chars.0, head.bytes.0)
+            } else {
+                (0, 0)
+            };
+        let limit = from_char + SNIPPET_MAX_CHARS;
+        let (to_char, to_byte) = if ended && read <= limit {
+            (read, raw.len())
+        } else {
+            let tail = kept.iter().rev().find(|c| c.chars.1 <= limit)?;
+            (tail.chars.1, tail.bytes.1)
+        };
+
+        let mut marked: Vec<(usize, usize)> = Vec::with_capacity(spans.len());
+        for (s, e) in spans {
+            let s = kept[s].chars.0.max(from_char);
+            let e = kept[e - 1].chars.1.min(to_char);
+            if s >= e {
+                continue;
+            }
+            let (s, e) = (s - from_char, e - from_char);
+            match marked.last_mut() {
+                Some(last) if s <= last.1 => last.1 = last.1.max(e),
+                _ => marked.push((s, e)),
+            }
+        }
+        if marked.is_empty() {
+            return None;
+        }
+        Some(Self {
+            text: raw[from_byte..to_byte].to_string(),
+            spans: marked,
+            cut_before: from_byte > 0,
+            cut_after: to_byte < raw.len(),
+        })
+    }
+
+    /// The first line of a note's `text` with something on it, as it stands
+    /// and no longer than a snippet shows, for a hit that matched only the
+    /// note's name.
+    pub fn opening(text: &str) -> Self {
+        let line = text
+            .lines()
+            .find(|line| !line.trim().is_empty())
+            .unwrap_or_default()
+            .trim_start();
+        let end = line
+            .char_indices()
+            .nth(SNIPPET_MAX_CHARS + 1)
+            .map_or(line.len(), |(at, _)| at);
+        Self {
+            text: line[..end].to_string(),
+            spans: Vec::new(),
+            cut_before: false,
+            cut_after: false,
+        }
+    }
+}
+
+/// A character of a line folded for search, and where on the line the
+/// characters it was folded from sit.
+#[derive(Debug, Clone, Copy)]
+struct FoldedChar {
+    /// The folded character as a match compares it ([`match_key`]).
+    key: char,
+    /// Byte range of the characters it was folded from.
+    bytes: (usize, usize),
+    /// The same range in characters.
+    chars: (usize, usize),
+}
+
+/// Whether `c` is folded together with the character before it: a combining
+/// mark, or a Hangul vowel or final consonant that NFC joins to the syllable
+/// before it.
+fn joins_previous(c: char) -> bool {
+    unicode_normalization::char::canonical_combining_class(c) != 0
+        || ('\u{1160}'..='\u{11FF}').contains(&c)
+}
+
+/// `c` as a match compares it: lowercase, and a Latin letter without its
+/// diacritics, the two the folded index's tokenizer leaves out.
+fn match_key(c: char) -> char {
+    let lower = c.to_lowercase().next().unwrap_or(c);
+    if lower.is_ascii() {
+        return lower;
+    }
+    let mut base = None;
+    unicode_normalization::char::decompose_canonical(lower, |part| {
+        base.get_or_insert(part);
+    });
+    match base {
+        Some(base) if base.is_ascii_alphabetic() => base,
+        _ => lower,
+    }
+}
+
+/// Whether the last characters of `kept` are `term`.
+fn ends_with(kept: &VecDeque<FoldedChar>, term: &[char]) -> bool {
+    kept.len() >= term.len()
+        && kept
+            .iter()
+            .skip(kept.len() - term.len())
+            .zip(term)
+            .all(|(c, t)| c.key == *t)
 }
 
 /// Appends a run of a note's text to `text`, returning how many characters it
@@ -420,8 +599,20 @@ pub fn content_snippet(line: &str, query: &str, max_bytes: usize) -> Vec<Snippet
 /// Minimum length of a usable search token. Single characters produce a
 /// prefix scan that matches almost every buffer; below this the query is
 /// treated as empty and yields no results, which is also the server-side
-/// minimum-query-length guard.
+/// minimum-query-length guard. A Han, kana or Hangul character is a word on
+/// its own and is kept ([`is_cjk_character`]).
 pub const MIN_TOKEN_LEN: usize = 2;
+
+/// Whether `token` is one Han, kana or Hangul character, which the folded
+/// index finds as a substring like any other run.
+fn is_cjk_character(token: &str) -> bool {
+    let mut chars = token.chars();
+    matches!(
+        (chars.next(), chars.next()),
+        (Some(c), None) if crate::prompt::estimate::dense_script(c)
+            == Some(crate::prompt::estimate::DenseScript::Cjk)
+    )
+}
 
 /// Splits raw search input into alphanumeric tokens.
 ///
@@ -436,7 +627,7 @@ pub const MIN_TOKEN_LEN: usize = 2;
 fn tokenize(raw: &str) -> Vec<String> {
     fold_for_search(raw)
         .split(|c: char| !c.is_alphanumeric())
-        .filter(|t| t.chars().count() >= MIN_TOKEN_LEN)
+        .filter(|t| t.chars().count() >= MIN_TOKEN_LEN || is_cjk_character(t))
         .map(|t| t.to_lowercase())
         .collect()
 }
@@ -458,21 +649,23 @@ pub fn fold_for_search(text: &str) -> Cow<'_, str> {
     if text.is_ascii() {
         return Cow::Borrowed(text);
     }
-    let composed: String = text.nfc().collect();
-    let mut folded = String::with_capacity(composed.len());
-    for c in composed.chars() {
-        match c {
-            '\u{064B}'..='\u{065F}' | '\u{0670}' | '\u{06D6}'..='\u{06ED}' | '\u{0640}' => {}
-            '\u{0623}' | '\u{0625}' | '\u{0622}' | '\u{0671}' => folded.push('\u{0627}'),
-            '\u{0629}' => folded.push('\u{0647}'),
-            '\u{0649}' => folded.push('\u{064A}'),
-            other => folded.push(other),
-        }
-    }
+    let folded: String = text.nfc().filter_map(fold_composed).collect();
     if folded == text {
         Cow::Borrowed(text)
     } else {
         Cow::Owned(folded)
+    }
+}
+
+/// What [`fold_for_search`] makes of one character of NFC text: nothing for a
+/// mark it drops, the one letter it reads a variant as, else the character.
+fn fold_composed(c: char) -> Option<char> {
+    match c {
+        '\u{064B}'..='\u{065F}' | '\u{0670}' | '\u{06D6}'..='\u{06ED}' | '\u{0640}' => None,
+        '\u{0623}' | '\u{0625}' | '\u{0622}' | '\u{0671}' => Some('\u{0627}'),
+        '\u{0629}' => Some('\u{0647}'),
+        '\u{0649}' => Some('\u{064A}'),
+        other => Some(other),
     }
 }
 
@@ -846,6 +1039,114 @@ mod tests {
             }
         );
         assert_eq!(with.terms, vec!["ملاحظه"]);
+    }
+
+    fn shown(text: &str, line: u32, raw: &str) -> Option<(String, Vec<String>)> {
+        let fragment = MarkedFragment::from_folded_line(text, line, &terms(raw))?;
+        let hit = fragment.into_hit("note.md", Some(line), &terms(raw));
+        Some((snippet_text(&hit), matched_text(&hit)))
+    }
+
+    #[test]
+    fn a_folded_line_is_shown_with_its_harakat_and_letters_as_written() {
+        let text = "عنوان\nهذه مُلاحَظةٌ مهمة\r\nرسالة إلى أحمد\n";
+        assert_eq!(
+            shown(text, 2, "ملاحظة"),
+            Some(("هذه مُلاحَظةٌ مهمة".to_string(), vec!["مُلاحَظةٌ".to_string()]))
+        );
+        assert_eq!(
+            shown(text, 3, "الي احمد"),
+            Some((
+                "رسالة إلى أحمد".to_string(),
+                vec!["إلى".to_string(), "أحمد".to_string()]
+            ))
+        );
+        assert_eq!(
+            shown("مـحمد وصل", 1, "محمد").map(|(_, matched)| matched),
+            Some(vec!["مـحمد".to_string()])
+        );
+    }
+
+    #[test]
+    fn a_folded_line_marks_decomposed_and_accented_text_as_written() {
+        let text = "Cafe\u{301} مع أحمد";
+        assert_eq!(
+            shown(text, 1, "café احمد").map(|(_, matched)| matched),
+            Some(vec!["Cafe\u{301}".to_string(), "أحمد".to_string()])
+        );
+        assert_eq!(
+            shown("갈 \u{1100}\u{1161}", 1, "가").map(|(_, matched)| matched),
+            Some(vec!["\u{1100}\u{1161}".to_string()])
+        );
+    }
+
+    #[test]
+    fn a_folded_line_counts_a_character_outside_the_basic_plane_once() {
+        let fragment =
+            MarkedFragment::from_folded_line("我\u{20B9F}猫", 1, &terms("猫")).expect("fragment");
+        assert_eq!(fragment.spans, vec![(2, 3)]);
+        let fragment = MarkedFragment::from_folded_line("\u{20B9F}猫", 1, &terms("\u{20B9F}"))
+            .expect("fragment");
+        assert_eq!(fragment.spans, vec![(0, 1)]);
+    }
+
+    #[test]
+    fn a_long_folded_line_keeps_only_the_stretch_a_snippet_shows() {
+        let filler = "كَلِمَةٌ ".repeat(4_000);
+        let text = format!("{filler}مُلاحَظةٌ {filler}");
+        let fragment =
+            MarkedFragment::from_folded_line(&text, 1, &terms("ملاحظة")).expect("fragment");
+        assert!(fragment.text.chars().count() <= SNIPPET_MAX_CHARS);
+        assert!(fragment.cut_before && fragment.cut_after);
+        let hit = fragment.into_hit("note.md", Some(1), &terms("ملاحظة"));
+        assert_eq!(matched_text(&hit), vec!["مُلاحَظةٌ"]);
+        let segments = &hit.snippet;
+        assert_eq!(segments.first().map(|s| s.text.as_str()), Some("…"));
+        assert_eq!(segments.last().map(|s| s.text.as_str()), Some("…"));
+    }
+
+    #[test]
+    fn a_folded_line_with_no_match_or_no_such_line_gives_nothing() {
+        assert_eq!(
+            MarkedFragment::from_folded_line("هذه ملاحظة", 1, &terms("رسالة")),
+            None
+        );
+        assert_eq!(
+            MarkedFragment::from_folded_line("هذه ملاحظة", 2, &terms("ملاحظة")),
+            None
+        );
+        assert_eq!(
+            MarkedFragment::from_folded_line("هذه ملاحظة", 0, &terms("ملاحظة")),
+            None
+        );
+    }
+
+    #[test]
+    fn an_opening_is_the_first_line_with_something_on_it_as_written() {
+        let opening = MarkedFragment::opening("\n  \n  نصٌّ قصير\nبعده\n");
+        assert_eq!(opening.text, "نصٌّ قصير");
+        let long = "ب".repeat(500);
+        assert_eq!(
+            MarkedFragment::opening(&long).text.chars().count(),
+            SNIPPET_MAX_CHARS + 1
+        );
+    }
+
+    #[test]
+    fn a_one_character_cjk_word_is_a_short_run() {
+        for word in ["猫", "か", "집", "\u{20B9F}"] {
+            let query = plan_search(word).expect("query");
+            assert_eq!(
+                query.plan,
+                SearchPlan::Folded {
+                    expression: None,
+                    short: vec![word.to_string()],
+                }
+            );
+        }
+        assert_eq!(plan_search("x"), None);
+        assert_eq!(plan_search("و"), None);
+        assert_eq!(terms("猫 x"), vec!["猫"]);
     }
 
     #[test]

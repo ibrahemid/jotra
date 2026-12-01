@@ -191,7 +191,7 @@ const names = getReleaseNames(release);
     a file, replace one passage, and make or add to today's file. No tool deletes a file. A write is checked against the
     version the program read: it is refused if the file changed since, and the program's text is saved beside the
     file. A file the program has not read is not replaced unless it asks to overwrite it, and the text a write
-    replaces is kept as a version in Jotra's data folder. A file outside your folder is out of reach of these tools,
+    replaces, up to 2 MB, is kept as a version in Jotra's data folder. A file outside your folder is out of reach of these tools,
     unless the program starts the server with <code>{names.notesDirVariable}</code> naming another folder. A write to a file
     outside your folder keeps no version.
   </p>

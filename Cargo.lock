@@ -2862,7 +2862,7 @@ dependencies = [
 
 [[package]]
 name = "jotra-ai"
-version = "1.1.0-1"
+version = "1.1.0"
 dependencies = [
  "apple-native-keyring-store",
  "dbus-secret-service",
@@ -2888,7 +2888,7 @@ dependencies = [
 
 [[package]]
 name = "jotra-audio"
-version = "1.1.0-1"
+version = "1.1.0"
 dependencies = [
  "cpal",
  "jotra-core",
@@ -2901,7 +2901,7 @@ dependencies = [
 
 [[package]]
 name = "jotra-cli"
-version = "1.1.0-1"
+version = "1.1.0"
 dependencies = [
  "chrono",
  "clap",
@@ -2917,7 +2917,7 @@ dependencies = [
 
 [[package]]
 name = "jotra-core"
-version = "1.1.0-1"
+version = "1.1.0"
 dependencies = [
  "base64 0.23.1",
  "chardetng",
@@ -2944,7 +2944,7 @@ dependencies = [
 
 [[package]]
 name = "jotra-lint"
-version = "1.1.0-1"
+version = "1.1.0"
 dependencies = [
  "jotra-core",
  "pulldown-cmark",
@@ -2954,7 +2954,7 @@ dependencies = [
 
 [[package]]
 name = "jotra-mcp"
-version = "1.1.0-1"
+version = "1.1.0"
 dependencies = [
  "chrono",
  "jotra-core",
@@ -2971,7 +2971,7 @@ dependencies = [
 
 [[package]]
 name = "jotra-plugin"
-version = "1.1.0-1"
+version = "1.1.0"
 dependencies = [
  "criterion",
  "jotra-core",
@@ -2982,7 +2982,7 @@ dependencies = [
 
 [[package]]
 name = "jotra-render"
-version = "1.1.0-1"
+version = "1.1.0"
 dependencies = [
  "pulldown-cmark",
  "serde",
@@ -2992,7 +2992,7 @@ dependencies = [
 
 [[package]]
 name = "jotra-storage"
-version = "1.1.0-1"
+version = "1.1.0"
 dependencies = [
  "chrono",
  "criterion",
@@ -3017,7 +3017,7 @@ dependencies = [
 
 [[package]]
 name = "jotra-tauri"
-version = "1.1.0-1"
+version = "1.1.0"
 dependencies = [
  "arboard",
  "block2",
@@ -7420,7 +7420,7 @@ dependencies = [
 
 [[package]]
 name = "writ-tauri"
-version = "1.1.0-1"
+version = "1.1.0"
 
 [[package]]
 name = "writeable"

@@ -265,7 +265,7 @@ impl std::fmt::Display for IndexError {
         match self {
             IndexError::Absent(path) => write!(
                 f,
-                "there is no index at {}. Jotra builds one the first time it runs.",
+                "there is no index at {}. Open Jotra once to build it.",
                 path.display()
             ),
             IndexError::Older { db, binary } => write!(
@@ -866,6 +866,7 @@ mod tests {
         let stale = IndexError::Older { db: 0, binary: 42 }.to_string();
 
         assert!(absent.contains("there is no index at"), "{absent}");
+        assert!(absent.ends_with("Open Jotra once to build it."), "{absent}");
         assert!(
             unreadable.contains("could not be read as an index"),
             "{unreadable}"

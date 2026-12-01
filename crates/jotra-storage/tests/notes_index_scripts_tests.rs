@@ -70,6 +70,49 @@ fn a_query_without_harakat_finds_a_note_written_with_them() {
     assert_eq!(names(&conn, "مُلاحَظةٌ"), vec!["with.md", "without.md"]);
 }
 
+fn shown(hit: &SearchHit) -> String {
+    hit.snippet
+        .iter()
+        .map(|segment| segment.text.as_str())
+        .collect()
+}
+
+#[test]
+fn a_folded_hit_shows_the_note_as_written() {
+    let (_dir, conn, notes) = fixture();
+    indexed(
+        &conn,
+        &notes,
+        &[
+            ("with.md", "عنوان\nهذه مُلاحَظةٌ مهمة\n"),
+            ("hamza.md", "رسالة إلى أحمد\n"),
+            ("short.md", "ذهبتُ فِي الصباح\n"),
+            ("ملاحظات.md", "نصٌّ قصير\n"),
+        ],
+    );
+
+    let with = hits(&conn, "مُلاحَظةٌ مهمة");
+    assert_eq!(with.len(), 1);
+    assert_eq!(with[0].line, Some(2));
+    assert_eq!(shown(&with[0]), "هذه مُلاحَظةٌ مهمة");
+    assert_eq!(matched(&with[0]), vec!["مُلاحَظةٌ", "مهمة"]);
+
+    let hamza = hits(&conn, "احمد");
+    assert_eq!(hamza.len(), 1);
+    assert_eq!(shown(&hamza[0]), "رسالة إلى أحمد");
+    assert_eq!(matched(&hamza[0]), vec!["أحمد"]);
+
+    let short = hits(&conn, "في");
+    assert_eq!(short.len(), 1);
+    assert_eq!(short[0].line, Some(1));
+    assert_eq!(matched(&short[0]), vec!["فِي"]);
+
+    let named = hits(&conn, "ملاحظات");
+    assert_eq!(named.len(), 1);
+    assert_eq!(named[0].line, None);
+    assert_eq!(shown(&named[0]), "نصٌّ قصير");
+}
+
 #[test]
 fn letter_variants_find_each_other() {
     let (_dir, conn, notes) = fixture();
@@ -111,6 +154,26 @@ fn a_cjk_word_is_found_inside_a_run() {
     assert_eq!(matched(&long[0]), vec!["喜欢写"]);
 
     assert!(hits(&conn, "作文").is_empty());
+}
+
+#[test]
+fn a_one_character_cjk_word_is_found_inside_a_run() {
+    let (_dir, conn, notes) = fixture();
+    indexed(
+        &conn,
+        &notes,
+        &[
+            ("cat.md", "第一行\n我的猫很可爱\n"),
+            ("house.md", "우리 집\n"),
+            ("other.md", "别的内容\n"),
+        ],
+    );
+
+    let cat = hits(&conn, "猫");
+    assert_eq!(cat.len(), 1);
+    assert_eq!(cat[0].title, "cat.md");
+    assert_eq!(cat[0].line, Some(2));
+    assert_eq!(names(&conn, "집"), vec!["house.md"]);
 }
 
 #[test]

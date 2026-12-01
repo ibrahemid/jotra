@@ -15,6 +15,7 @@ import {
   type ModelListError,
 } from "../../../stores/global/ai-connection";
 import { runtimeRunning } from "../../../lib/local-runtimes";
+import { connectionConsentText, consentRouteOf } from "../../../lib/ai-sends";
 import { aiProvidersStore } from "../../../stores/global/ai-providers";
 import { modelOptions, resolveAutoModel } from "../../../stores/global/ai-models";
 import { linkStore } from "../../../stores/global/link";
@@ -373,32 +374,9 @@ export default function AiConnectionRows(props: { withChatModel: boolean }) {
 
       <Show when={hostedUnconsented()}>
         <div class="settings-ai-consent" role="note">
-          <Show
-            when={endpoint()?.is_private_network}
-            fallback={
-              <p class="settings-ai-consent-text">
-                The files you attach and the text you rewrite are sent to {endpointHost()} with your
-                API key. Jotra also sends the key on its own to check the host is reachable. The check
-                sends no text.
-              </p>
-            }
-          >
-            <Show
-              when={endpoint()?.sends_key}
-              fallback={
-                <p class="settings-ai-consent-text">
-                  The files you attach and the text you rewrite are sent to {endpointHost()} on your
-                  local network. Jotra also checks the address is reachable. The check sends no text.
-                </p>
-              }
-            >
-              <p class="settings-ai-consent-text">
-                The files you attach and the text you rewrite are sent to {endpointHost()} on your
-                local network with your API key. Jotra also sends the key on its own to check the
-                address is reachable. The check sends no text.
-              </p>
-            </Show>
-          </Show>
+          <p class="settings-ai-consent-text">
+            {connectionConsentText(endpointHost(), consentRouteOf(endpoint()))}
+          </p>
           <Button data-action="ai-consent" onClick={() => void onConsent()}>
             Allow
           </Button>

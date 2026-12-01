@@ -4,6 +4,13 @@ import type { MatchState, MatchTick } from "./types";
 
 export const MATCH_COUNT_CAP = 10_000;
 
+/** A stretch the reading stood free over, as `ReadSink.span` reports it. */
+interface FreeSpan {
+  from: number;
+  skipEmpty: boolean;
+  to: number;
+}
+
 /** The matches an edit left standing past itself, waiting for the reading to catch up with them. */
 interface Tail {
   /** The last match before the tail's own, or -1. */
@@ -16,9 +23,35 @@ interface Tail {
   /** Where the old reading stood, or null when it had reached the end. */
   end: Resume | null;
   stopped: { from: number; to: number } | null;
+  spans: FreeSpan[];
 }
 
-function lowerBound(values: number[], pos: number): number {
+/** Every match of a query, in order. */
+export interface MatchList {
+  readonly from: readonly number[];
+  readonly to: readonly number[];
+}
+
+/** The last span starting at or before `pos`, or -1. */
+function spanBefore(spans: readonly FreeSpan[], pos: number): number {
+  let lo = 0;
+  let hi = spans.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (spans[mid].from <= pos) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo - 1;
+}
+
+function standsFreeAt(spans: readonly FreeSpan[], at: Resume): boolean {
+  const i = spanBefore(spans, at.pos);
+  if (i < 0) return false;
+  const span = spans[i];
+  return at.pos === span.from ? at.skipEmpty === span.skipEmpty : at.pos <= span.to && !at.skipEmpty;
+}
+
+export function lowerBound(values: readonly number[], pos: number): number {
   let lo = 0;
   let hi = values.length;
   while (lo < hi) {
@@ -47,6 +80,9 @@ export class MatchIndex {
   private done = false;
   private stopped: { from: number; to: number } | null = null;
   private tail: Tail | null = null;
+  // Sampled about once every quarter window, so an edit reads again at most
+  // that far before itself.
+  private spans: FreeSpan[] = [];
   // Set when a reading ends with the engine giving up; it stands through the
   // reading an edit starts until that one settles.
   private gaveUp = false;
@@ -82,6 +118,7 @@ export class MatchIndex {
     if (!scanner.resumable || this.gaveUp) {
       this.from = [];
       this.to = [];
+      this.spans = [];
       this.frontier = null;
       this.done = false;
       this.stopped = null;
@@ -129,10 +166,14 @@ export class MatchIndex {
         floor,
         end: frontier && !this.done ? { pos: frontier.pos + delta, skipEmpty: frontier.skipEmpty } : null,
         stopped: this.stopped ? { from: this.stopped.from + delta, to: this.stopped.to + delta } : null,
+        spans: this.spans
+          .filter((span) => span.to + delta >= floor)
+          .map((span) => ({ from: span.from + delta, skipEmpty: span.skipEmpty, to: span.to + delta })),
       };
     }
     this.from.length = keep;
     this.to.length = keep;
+    this.spans = this.spansBefore(this.spans, at.pos);
     this.frontier = at;
     this.done = false;
     this.stopped = null;
@@ -157,6 +198,11 @@ export class MatchIndex {
     const ticks: MatchTick[] = new Array(count);
     for (let i = 0; i < count; i++) ticks[i] = { fraction: this.from[i] / span };
     return ticks;
+  }
+
+  /** Every match in the document once the reading has reached its end below the cap; null before. */
+  completeMatches(): MatchList | null {
+    return this.done && !this.gaveUp && !this.capped ? { from: this.from, to: this.to } : null;
   }
 
   ranges(): { from: number; to: number }[] {
@@ -187,6 +233,7 @@ export class MatchIndex {
           }
           return at.pos < stopAt && inTime();
         },
+        span: (since, to) => this.keepSpan(since, to),
       };
       reader.advance(sink);
       if (joined) {
@@ -203,6 +250,7 @@ export class MatchIndex {
         if (reader.failed) {
           this.from = [];
           this.to = [];
+          this.spans = [];
         }
       } else {
         this.frontier = reader.resume;
@@ -227,11 +275,12 @@ export class MatchIndex {
       i > 0
         ? this.scanner.stateAt(doc, tail.from[i - 1], tail.to[i - 1], at.pos)
         : this.scanner.stateAt(doc, tail.prevFrom, tail.prevTo, at.pos);
-    if (!old || old.skipEmpty !== at.skipEmpty) return false;
+    if (old ? old.skipEmpty !== at.skipEmpty : !standsFreeAt(tail.spans, at)) return false;
     for (let j = i; j < tail.from.length && this.from.length < MATCH_COUNT_CAP; j++) {
       this.from.push(tail.from[j]);
       this.to.push(tail.to[j]);
     }
+    this.joinSpans(tail.spans, at);
     this.tail = null;
     if (this.from.length >= MATCH_COUNT_CAP) {
       const last = this.from.length - 1;
@@ -249,6 +298,45 @@ export class MatchIndex {
     return true;
   }
 
+  private keepSpan(since: Resume, to: number): void {
+    const spans = this.spans;
+    const last = spans.length > 0 ? spans[spans.length - 1] : null;
+    if (last && last.from === since.pos && last.skipEmpty === since.skipEmpty) {
+      if (to > last.to) last.to = to;
+      return;
+    }
+    if (last && to < last.to + this.scanner.limits.window / 4) return;
+    spans.push({ from: since.pos, skipEmpty: since.skipEmpty, to });
+  }
+
+  /** The spans before `pos`, cut short at it. */
+  private spansBefore(spans: FreeSpan[], pos: number): FreeSpan[] {
+    const kept = spans.slice(0, spanBefore(spans, pos - 1) + 1);
+    const last = kept.length > 0 ? kept[kept.length - 1] : null;
+    if (last && last.to > pos) kept[kept.length - 1] = { from: last.from, skipEmpty: last.skipEmpty, to: pos };
+    return kept;
+  }
+
+  /** Takes a tail's spans from where the reading joined it. */
+  private joinSpans(spans: readonly FreeSpan[], at: Resume): void {
+    const i = spanBefore(spans, at.pos);
+    if (i >= 0 && spans[i].from < at.pos && spans[i].to > at.pos) {
+      this.spans.push({ from: at.pos, skipEmpty: at.skipEmpty, to: spans[i].to });
+    }
+    for (let j = Math.max(0, i); j < spans.length; j++) {
+      if (spans[j].from >= at.pos) this.spans.push(spans[j]);
+    }
+  }
+
+  /** The last point at or before `pos` a span holds. */
+  private freePointBefore(pos: number): Resume | null {
+    const i = spanBefore(this.spans, pos);
+    if (i < 0) return null;
+    const span = this.spans[i];
+    const point = Math.min(pos, span.to);
+    return { pos: point, skipEmpty: point === span.from && span.skipEmpty };
+  }
+
   /** A point at or before `pos` the reading so far stood at, and how many matches lie before it. */
   private restartPoint(doc: Text, pos: number): { at: Resume; keep: number } {
     const scanner = this.scanner;
@@ -258,6 +346,8 @@ export class MatchIndex {
       const at = scanner.stateAt(doc, prevFrom, keep > 0 ? this.to[keep - 1] : -1, p);
       if (at) return { at, keep };
       const lineStart = doc.lineAt(p).from;
+      const free = this.freePointBefore(p);
+      if (free && free.pos > prevFrom && free.pos >= lineStart) return { at: free, keep: lowerBound(this.from, free.pos) };
       if (lineStart < p && lineStart > prevFrom) {
         p = lineStart;
         continue;
@@ -280,6 +370,10 @@ export class MatchIndex {
       tail.to[i] = map(tail.to[i]);
     }
     tail.floor = Math.max(map(tail.floor), this.scanner.settleAfter(doc, lastNew));
+    for (const span of tail.spans) {
+      span.from = map(span.from);
+      span.to = map(span.to);
+    }
     if (tail.end) tail.end = { pos: map(tail.end.pos), skipEmpty: tail.end.skipEmpty };
     if (tail.stopped) tail.stopped = { from: map(tail.stopped.from), to: map(tail.stopped.to) };
     if ((tail.end && tail.floor > tail.end.pos) || (tail.stopped && tail.floor > tail.stopped.from)) {

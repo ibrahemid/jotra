@@ -6,7 +6,7 @@ This directory documents Jotra's package-manager release channels and holds thei
 
 | Platform | Install |
 |---|---|
-| macOS | `brew install --cask ibrahemid/writ/writ` |
+| macOS | `brew install --cask ibrahemid/writ/jotra` |
 | Windows | `winget install -e --id ibrahemid.Writ` |
 | Any Linux | `curl -fsSL https://github.com/ibrahemid/jotra/raw/main/install.sh \| sh` |
 | Arch Linux | `yay -S writ-bin` (or any AUR helper) |
@@ -37,7 +37,7 @@ After the packaging bump PR merges, each channel takes one manual step:
 
 | Channel | Step |
 |---|---|
-| Homebrew tap `github.com/ibrahemid/homebrew-writ` | Copy `Casks/jotra.rb` and `cask_renames.json` into the tap, remove `Casks/writ.rb`, and push. |
+| Homebrew tap `github.com/ibrahemid/homebrew-writ` | Copy `Casks/jotra.rb` and `cask_renames.json` into the tap and push. |
 | winget | Open a manifest PR in `microsoft/winget-pkgs`. |
 | AUR `writ-bin` | Push `PKGBUILD` and `.SRCINFO` to `ssh://aur@aur.archlinux.org/writ-bin.git`. |
 

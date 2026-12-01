@@ -1653,10 +1653,12 @@ fn note_disk_state_in_turn(state: &AppState, turn: &Turn) -> Result<NoteDiskAnsw
 /// A tab switched back to keeps the editor it left when this answers `true`.
 /// It is the net for a change no watcher reported, an overflowed watcher or a
 /// network share (ADR-033): such a change moves the size, the modification
-/// time or the file, and the tab then reads the file. No file, no record of
-/// it, a record with no modification time, a file marked deleted or an id
-/// that differs or cannot be read all answer `false`, and so does a coarse
-/// modification time, where a same-size edit inside one tick keeps it
+/// time or the file, and the tab then reads the file. A note with no file yet
+/// answers `true`: it reads as empty, and the first text that lands for it
+/// makes its file. No file at the note's path, no record of it, a record with
+/// no modification time, a file marked deleted or an id that differs or
+/// cannot be read all answer `false`, and so does a coarse modification time,
+/// where a same-size edit inside one tick keeps it
 /// ([`crate::watcher::open_files::matches_last_look`]).
 #[tauri::command]
 pub async fn note_file_unchanged<R: Runtime>(
@@ -1688,12 +1690,12 @@ fn note_file_unchanged_in_turn(state: &AppState, turn: &Turn) -> bool {
             _ => return false,
         }
     };
-    let Some(source_path) = source_path else {
-        return false;
-    };
     if state.is_removed_on_disk(id) {
         return false;
     }
+    let Some(source_path) = source_path else {
+        return true;
+    };
     let path = Path::new(&source_path);
     let Some(metadata) = std::fs::metadata(path).ok().filter(|m| m.is_file()) else {
         return false;
@@ -2105,10 +2107,9 @@ pub async fn list_active_buffers<R: Runtime>(
 /// editor and the index read its tier from. Each file is measured with a
 /// stat, outside the store's lock and never with a read, and a size that
 /// moved is recorded on the row without the stamp a read leaves.
-/// A path with no file behind it is listed at no size, so nothing waits on the
-/// size it had and its read says at once what became of it. Its row keeps the
-/// size on record: a file that comes back large is still one the reads that
-/// pick files by the row's size leave alone.
+/// A path with no file behind it is listed at the size on record, so a tab
+/// whose file was over the size Jotra opens without asking stays unread until
+/// its file is measured again, and is asked about when it comes back.
 ///
 /// This is also where a restored tab starts being followed. A tab nobody has
 /// brought to the front is the one most likely to be sitting on a file that
@@ -2123,13 +2124,9 @@ pub fn list_active_buffers_inner(state: &AppState) -> Result<Vec<BufferDocument>
     };
     let mut moved: Vec<(String, u64)> = Vec::new();
     for doc in docs.iter_mut().filter(|doc| doc.source_path.is_some()) {
-        match measured_size(doc) {
-            Some(size) if size != doc.size_bytes => {
-                doc.size_bytes = size;
-                moved.push((doc.id.clone(), size));
-            }
-            Some(_) => {}
-            None => doc.size_bytes = 0,
+        if let Some(size) = measured_size(doc).filter(|size| *size != doc.size_bytes) {
+            doc.size_bytes = size;
+            moved.push((doc.id.clone(), size));
         }
     }
     if !moved.is_empty() {

@@ -4,11 +4,11 @@
 
 # Jotra
 
-Jotra is a text editor for macOS, Windows and Linux that opens any text file and searches every file in its folder. Markdown files render inline as you type, and connections, the graph, tags and chat are apps you switch on in Settings.
+Jotra is a text editor for macOS, Windows and Linux that opens any text file and searches every file in its folder. Markdown files render inline as you type, with images you paste or drop, and connections, the graph, tags, chat and dictation are apps you switch on in Settings.
 
 Jotra was called Writ through version 1.0.1.
 
-[**Download**](https://github.com/ibrahemid/jotra/releases/latest) · [**Website**](https://writ.ibrahemid.com)
+[**Download**](https://github.com/ibrahemid/jotra/releases/latest) · [**Website**](https://jotra.ibrahemid.com)
 
 </div>
 
@@ -21,7 +21,7 @@ Jotra was called Writ through version 1.0.1.
 
 ```sh
 brew trust ibrahemid/writ                                            # macOS 12 or later
-brew install --cask ibrahemid/writ/writ
+brew install --cask ibrahemid/writ/jotra
 winget install -e --id ibrahemid.Writ                                # Windows
 curl -fsSL https://github.com/ibrahemid/jotra/raw/main/install.sh | sh # Linux
 ```
@@ -50,7 +50,7 @@ Every verb and its exit codes are in [docs/cli-verbs.md](docs/cli-verbs.md).
 claude mcp add --scope user jotra -- "/Applications/Jotra.app/Contents/MacOS/jotra" mcp
 ```
 
-The walk-through is in [Connect a program to your folder with MCP](https://writ.ibrahemid.com/guides/agent-output/), and Claude Code's hooks are in [docs/integrations/claude-code.md](docs/integrations/claude-code.md).
+The walk-through is in [Connect a program to your folder with MCP](https://jotra.ibrahemid.com/guides/agent-output/), and Claude Code's hooks are in [docs/integrations/claude-code.md](docs/integrations/claude-code.md).
 
 ## Build from source
 

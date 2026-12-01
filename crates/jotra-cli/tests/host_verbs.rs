@@ -218,6 +218,11 @@ fn search_with_no_index_says_why_and_exits_one() {
         "{}",
         stderr(&output)
     );
+    assert!(
+        stderr(&output).contains("Open Jotra once to build it."),
+        "{}",
+        stderr(&output)
+    );
     assert!(stdout(&output).is_empty());
 }
 
@@ -291,6 +296,7 @@ fn append_adds_piped_text_through_the_guard_and_keeps_a_version() {
     assert_eq!(code(&output), 0, "{}", stderr(&output));
     let document = json(&output);
     assert_eq!(document["changed"], true);
+    assert_eq!(document["version_kept"], true);
     assert_eq!(
         std::fs::read_to_string(fixture.notes.join("Plan.txt")).expect("read"),
         "launch the site\nthen the app\nhi\n"
@@ -327,6 +333,76 @@ fn append_to_a_name_nothing_has_creates_it() {
         std::fs::read_to_string(fixture.notes.join("Log.txt")).expect("read"),
         "first line\n"
     );
+
+    let output = fixture.piped(&["append", "Journal", "--json"], "first line\n");
+    assert_eq!(code(&output), 0, "{}", stderr(&output));
+    let document = json(&output);
+    assert_eq!(document["changed"], true);
+    assert_eq!(document["version_kept"], false);
+}
+
+#[test]
+fn append_outside_the_app_folder_answers_that_no_version_was_kept() {
+    let fixture = Fixture::new();
+    let elsewhere = fixture.notes.parent().expect("parent").join("elsewhere");
+    std::fs::create_dir_all(&elsewhere).expect("elsewhere");
+    std::fs::write(elsewhere.join("Log.txt"), "first\n").expect("log");
+    let mut child = fixture
+        .command(&["append", "Log.txt", "--json"])
+        .env("JOTRA_NOTES_DIR", &elsewhere)
+        .current_dir(&elsewhere)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("run jotra");
+    child
+        .stdin
+        .take()
+        .expect("stdin")
+        .write_all(b"second\n")
+        .expect("write stdin");
+    let output = child.wait_with_output().expect("wait for jotra");
+    assert_eq!(code(&output), 0, "{}", stderr(&output));
+    let document = json(&output);
+    assert_eq!(document["changed"], true);
+    assert_eq!(document["version_kept"], false);
+    assert_eq!(
+        std::fs::read_to_string(elsewhere.join("Log.txt")).expect("read"),
+        "first\nsecond\n"
+    );
+}
+
+#[test]
+fn blank_text_appended_to_a_name_nothing_has_creates_nothing() {
+    let fixture = Fixture::new();
+    for blank in ["", "   ", "\n\n", " \t\r\n  \n"] {
+        let output = fixture.piped(&["append", "Log", "--json"], blank);
+        assert_eq!(code(&output), 0, "{blank:?}: {}", stderr(&output));
+        let document = json(&output);
+        assert_eq!(document["changed"], false, "{blank:?}");
+        assert_eq!(document["version_kept"], false, "{blank:?}");
+        assert_eq!(document["bytes"], 0, "{blank:?}");
+        assert!(
+            document["note"]
+                .as_str()
+                .expect("note")
+                .ends_with("Log.txt"),
+            "{blank:?}: {document}"
+        );
+        assert!(!fixture.notes.join("Log.txt").exists(), "{blank:?}");
+    }
+
+    let output = fixture.piped(&["append", "Log"], "  \n");
+    assert_eq!(code(&output), 0, "{}", stderr(&output));
+    assert!(!fixture.notes.join("Log.txt").exists());
+
+    let existing = fixture.piped(&["append", "Plan.txt", "--json"], " \n\n");
+    assert_eq!(json(&existing)["changed"], false);
+    assert_eq!(
+        std::fs::read_to_string(fixture.notes.join("Plan.txt")).expect("read"),
+        "launch the site\nthen the app\n"
+    );
 }
 
 #[test]
@@ -354,6 +430,7 @@ fn today_mints_the_days_file_and_appends_to_it_without_opening() {
     assert_eq!(code(&output), 0, "{}", stderr(&output));
     let document = json(&output);
     assert_eq!(document["created"], true);
+    assert_eq!(document["version_kept"], false);
     let note = PathBuf::from(document["note"].as_str().expect("note"));
     let name = note
         .file_name()
@@ -368,6 +445,7 @@ fn today_mints_the_days_file_and_appends_to_it_without_opening() {
     let document = json(&output);
     assert_eq!(document["created"], false);
     assert_eq!(document["changed"], true);
+    assert_eq!(document["version_kept"], true);
     assert_eq!(std::fs::read_to_string(&note).expect("read"), "- milk\n");
 }
 

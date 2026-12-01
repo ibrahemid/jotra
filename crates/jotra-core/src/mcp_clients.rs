@@ -213,7 +213,7 @@ impl McpClient {
     /// configuration encoded the way each documents it:
     ///
     /// - Cursor: `cursor://anysphere.cursor-deeplink/mcp/install?name=…&config=…`,
-    ///   the config base64 of the JSON (<https://cursor.com/docs/context/mcp/install-links>).
+    ///   the config base64 of the JSON (<https://cursor.com/docs/mcp/install-links>).
     /// - VS Code: `vscode:mcp/install?…`, `encodeURIComponent` of the JSON with
     ///   its name inside (<https://code.visualstudio.com/api/extension-guides/ai/mcp>).
     /// - LM Studio: `lmstudio://add_mcp?name=…&config=…`, the config base64 of
@@ -316,7 +316,7 @@ pub fn bundle_manifest(server: &str, version: &str) -> String {
         "version": version,
         "description": "Reads the files in your Jotra folder, and writes them if you allow it in Jotra.",
         "author": { "name": "Jotra" },
-        "homepage": "https://writ.ibrahemid.com",
+        "homepage": "https://jotra.ibrahemid.com",
         "server": {
             "type": "node",
             "entry_point": BUNDLE_LAUNCHER_PATH,

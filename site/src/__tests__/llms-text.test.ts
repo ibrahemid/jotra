@@ -14,7 +14,7 @@ import {
   type LlmsSite,
 } from '../lib/llms-text';
 
-const ORIGIN = 'https://writ.ibrahemid.com';
+const ORIGIN = 'https://jotra.ibrahemid.com';
 const PAGE = `${ORIGIN}/docs/`;
 
 const page = (body: string, head = '<title>How Jotra works | Jotra</title><meta name="description" content="Files &amp; folders.">'): string =>
@@ -164,7 +164,7 @@ describe('pageMeta', () => {
 describe('isStub', () => {
   it('knows the /vs/obsidian/ refresh from a page', () => {
     const stub =
-      '<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><title>Jotra and Obsidian on one folder | Jotra</title><meta name="robots" content="noindex"><link rel="canonical" href="https://writ.ibrahemid.com/guides/obsidian/"><meta http-equiv="refresh" content="0; url=/guides/obsidian/"></head><body><a href="/guides/obsidian/">Jotra and Obsidian on one folder</a></body></html>';
+      '<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><title>Jotra and Obsidian on one folder | Jotra</title><meta name="robots" content="noindex"><link rel="canonical" href="https://jotra.ibrahemid.com/guides/obsidian/"><meta http-equiv="refresh" content="0; url=/guides/obsidian/"></head><body><a href="/guides/obsidian/">Jotra and Obsidian on one folder</a></body></html>';
     expect(isStub(stub)).toBe(true);
     expect(isStub(page('<p>x</p>'))).toBe(false);
   });
@@ -238,7 +238,7 @@ describe('renderLlmsTxt and renderLlmsFull', () => {
 
   it('carries the body of every required page and none of the optional ones', () => {
     const full = renderLlmsFull(site);
-    expect(full.startsWith('# Jotra\n\n> A text app.\n\n## How Jotra works\n\nSource: https://writ.ibrahemid.com/docs/\n\nBody of How Jotra works.\n')).toBe(true);
+    expect(full.startsWith('# Jotra\n\n> A text app.\n\n## How Jotra works\n\nSource: https://jotra.ibrahemid.com/docs/\n\nBody of How Jotra works.\n')).toBe(true);
     for (const title of ['Guides', 'Privacy', 'Download']) expect(full).toContain(`## ${title}\n\nSource: `);
     expect(full).not.toContain('Changelog');
   });

@@ -397,6 +397,7 @@ export function createBootPlan(win: WindowState, shell: BootShell): BootPlan {
         () => onEvent("workspace:changed", (p) => workspaceStore.handleChanged(p.path, p.removed)),
       ],
       ["workspace:swept", () => onEvent("workspace:swept", () => workspaceStore.handleSwept())],
+      ["notes:indexed", () => onEvent("notes:indexed", (p) => workspaceStore.handleIndexed(p.paths))],
       [
         "inbox:file-arrived",
         () => onEvent("inbox:file-arrived", (p) => void inboxStore.handleFileArrived(p.path)),

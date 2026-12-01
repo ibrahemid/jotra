@@ -127,4 +127,4 @@ A `Stop` hook saves the final assistant message as a file:
 }
 ```
 
-Hook input arrives on stdin as JSON. Use `jq` to extract the relevant field and pipe the result to `jotra`. `jotra` ignores empty or whitespace-only input and opens no window for it.
+Hook input arrives on stdin as JSON. Use `jq` to extract the relevant field and pipe the result to `jotra`. `jotra --title` ignores empty or whitespace-only input and opens no window for it. `jotra append` opens no window, and blank input adds nothing to a file and creates none.

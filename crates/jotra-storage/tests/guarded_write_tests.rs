@@ -16,8 +16,8 @@ use jotra_core::notes::guard::{DiskState, SaveDecision, SF_DATALESS};
 use jotra_core::notes::WriteOrigin;
 use jotra_storage::errors::StorageError;
 use jotra_storage::guarded::{
-    create_note_guarded, guard_rename, keep_versions, write_note_guarded, ConflictPolicy,
-    CreateNote, DiskRead, GuardedWrite, TakenName, WriteCapture,
+    create_note_guarded, guard_rename, history_hook, keep_versions, write_note_guarded,
+    ConflictPolicy, CreateNote, DiskRead, GuardedWrite, TakenName, WriteCapture,
 };
 use jotra_storage::note_history::NoteHistoryStore;
 use jotra_storage::write_lock::WriteLock;
@@ -470,6 +470,47 @@ fn the_hook_the_crate_ships_keeps_both_texts_and_lets_the_write_through() {
     assert_eq!(
         versions.content(kept[1].id).expect("content"),
         b"what was there\n"
+    );
+}
+
+/// What [`history_hook`] answered for one save of `after` over `path`, with
+/// the store keyed against `notes_root`.
+fn kept_by_one_save(notes_root: &Path, path: &Path, after: &[u8]) -> Option<bool> {
+    let data = TempDir::new().expect("temp dir");
+    let versions = NoteHistoryStore::open(data.path()).expect("open the store");
+    versions.set_notes_root(notes_root.to_path_buf());
+    let answered = RefCell::new(None);
+    let hook = |capture: WriteCapture<'_>| {
+        *answered.borrow_mut() = Some(history_hook(&versions, capture).replaced);
+    };
+    let mut request = saving(path, after, Some(recorded(path)));
+    request.history = Some(&hook);
+    write_note_guarded(request, None).expect("write");
+    answered.into_inner()
+}
+
+#[test]
+fn the_hook_answers_whether_the_store_holds_the_text_a_write_replaced() {
+    let (root, path) = seeded("what was there\n");
+    assert_eq!(
+        kept_by_one_save(root.path(), &path, b"what is there now\n"),
+        Some(true)
+    );
+
+    let elsewhere = TempDir::new().expect("temp dir");
+    let (_outside_root, outside) = seeded("what was there\n");
+    assert_eq!(
+        kept_by_one_save(elsewhere.path(), &outside, b"what is there now\n"),
+        Some(false),
+        "a note outside the folder the store keys has no version"
+    );
+
+    let over = "x".repeat(jotra_core::note_history::MAX_NOTE_BYTES as usize + 1);
+    let (big_root, big) = seeded(&over);
+    assert_eq!(
+        kept_by_one_save(big_root.path(), &big, b"short now\n"),
+        Some(false),
+        "a text over the ceiling is not kept"
     );
 }
 

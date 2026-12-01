@@ -915,7 +915,7 @@ class UpgradeChecksWorkflowTests(unittest.TestCase):
                 self.assertEqual(job_field(self.release[name], "timeout-minutes"), str(minutes))
                 self.assertLessEqual(minutes, 30)
 
-    def test_the_macos_legs_run_on_the_intel_label_ci_uses_and_signing_keeps_its_runner(self) -> None:
+    def test_the_macos_legs_run_on_the_intel_label_ci_uses(self) -> None:
         self.assertIn(f"          - os: {INTEL_MACOS}\n", CI.read_text())
         build = self.jobs["build"]
         self.assertEqual(job_field(build, "runs-on"), "${{ matrix.runner }}")
@@ -924,8 +924,9 @@ class UpgradeChecksWorkflowTests(unittest.TestCase):
                 self.assertIn(f"          - os: {selector}\n            runner: {runner}\n", build)
         self.assertEqual(job_field(self.jobs["macos-upgrade"], "runs-on"), INTEL_MACOS)
         self.assertEqual(job_field(self.release["macos-upgrade"], "runs-on"), INTEL_MACOS)
-        self.assertEqual(job_field(self.release["sign-macos"], "runs-on"), "macos-latest")
-        self.assertIn("          - os: macos-latest\n", self.release["build"])
+        self.assertEqual(job_field(self.release["sign-macos"], "runs-on"), INTEL_MACOS)
+        self.assertIn(f"          - os: macos-latest\n            runner: {INTEL_MACOS}\n", self.release["build"])
+        self.assertEqual(job_field(self.release["build"], "runs-on"), "${{ matrix.runner }}")
 
     def test_no_checkout_runs_after_a_download_it_would_delete(self) -> None:
         for workflow, jobs in (("upgrade-checks.yml", self.jobs), ("release.yml", self.release)):

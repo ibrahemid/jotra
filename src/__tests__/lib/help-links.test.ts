@@ -7,7 +7,7 @@ const BUG_FORM = readFileSync(resolve(process.cwd(), ".github/ISSUE_TEMPLATE/bug
 
 describe("Help's links", () => {
   it("opens the site's docs page", () => {
-    expect(DOCS_URL).toBe("https://writ.ibrahemid.com/docs/");
+    expect(DOCS_URL).toBe("https://jotra.ibrahemid.com/docs/");
   });
 
   it("opens the bug form with the version and the system filled in", () => {
