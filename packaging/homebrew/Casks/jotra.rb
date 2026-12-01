@@ -1,6 +1,6 @@
 cask "jotra" do
-  version "1.0.1"
-  sha256 "f075695d24debddcfb61c9a3c253674e623f5c6ca80b27a4baf72e5794f8899a"
+  version "1.1.0"
+  sha256 "df92923e4e84d93f92158f5e114bf3586f666e4f601eb8f1375353c48861f169"
 
   url "https://github.com/ibrahemid/jotra/releases/download/v#{version}/Jotra_#{version}_universal.pkg"
 
