@@ -2,7 +2,7 @@
 pkgname=writ-bin
 _pkgname=jotra
 _legacy_name=writ
-pkgver=1.0.1
+pkgver=1.1.0
 pkgrel=1
 pkgdesc="Jotra, a light text editor for any text file, with full-text search and inline Markdown"
 arch=('x86_64')
@@ -20,9 +20,9 @@ source=("${_pkgname}-${pkgver}.AppImage::${url}/releases/download/v${pkgver}/Jot
         "${_pkgname}-${pkgver}.AppImage.minisign::${url}/releases/download/v${pkgver}/Jotra_${pkgver}_amd64.AppImage.sig"
         "LICENSE-${pkgver}::${url}/raw/v${pkgver}/LICENSE")
 noextract=("${_pkgname}-${pkgver}.AppImage")
-sha256sums=('4369ca3e4e5746b94debfaecc4b5add8f9e2f6589b6a2be8db64432c51d9be13'
+sha256sums=('25b7faf6ab5a8b7ff0e6238f20ec0f6aab2492a449c7ab73c23a3fa3ea693018'
             'SKIP'
-            'e851ba857f3adab0dea5d16a71684a9f046cd7e413f12334d3dd13cff1f4f10f')
+            'd957c6cfd8292045eb7bc6710d60e059830bb814d29d8b096cf350f2246adaf6')
 
 # Base64-decoded from the updater pubkey at src-tauri/tauri.conf.json ("plugins.updater.pubkey").
 _minisign_pubkey='RWT2Ic6WHdF65qf9kASdZd1XZWkUJbTZGCCEcnYK5DlCSDbKNEQX/OHk'

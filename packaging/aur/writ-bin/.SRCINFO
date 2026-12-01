@@ -1,6 +1,6 @@
 pkgbase = writ-bin
 	pkgdesc = Jotra, a light text editor for any text file, with full-text search and inline Markdown
-	pkgver = 1.0.1
+	pkgver = 1.1.0
 	pkgrel = 1
 	url = https://github.com/ibrahemid/jotra
 	arch = x86_64
@@ -17,12 +17,12 @@ pkgbase = writ-bin
 	conflicts = jotra
 	conflicts = writ
 	options = !strip
-	source = jotra-1.0.1.AppImage::https://github.com/ibrahemid/jotra/releases/download/v1.0.1/Jotra_1.0.1_amd64.AppImage
-	source = jotra-1.0.1.AppImage.minisign::https://github.com/ibrahemid/jotra/releases/download/v1.0.1/Jotra_1.0.1_amd64.AppImage.sig
-	source = LICENSE-1.0.1::https://github.com/ibrahemid/jotra/raw/v1.0.1/LICENSE
-	noextract = jotra-1.0.1.AppImage
-	sha256sums = 4369ca3e4e5746b94debfaecc4b5add8f9e2f6589b6a2be8db64432c51d9be13
+	source = jotra-1.1.0.AppImage::https://github.com/ibrahemid/jotra/releases/download/v1.1.0/Jotra_1.1.0_amd64.AppImage
+	source = jotra-1.1.0.AppImage.minisign::https://github.com/ibrahemid/jotra/releases/download/v1.1.0/Jotra_1.1.0_amd64.AppImage.sig
+	source = LICENSE-1.1.0::https://github.com/ibrahemid/jotra/raw/v1.1.0/LICENSE
+	noextract = jotra-1.1.0.AppImage
+	sha256sums = 25b7faf6ab5a8b7ff0e6238f20ec0f6aab2492a449c7ab73c23a3fa3ea693018
 	sha256sums = SKIP
-	sha256sums = e851ba857f3adab0dea5d16a71684a9f046cd7e413f12334d3dd13cff1f4f10f
+	sha256sums = d957c6cfd8292045eb7bc6710d60e059830bb814d29d8b096cf350f2246adaf6
 
 pkgname = writ-bin
