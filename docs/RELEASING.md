@@ -516,8 +516,7 @@ check:
 - The packaging bump PR carries the right SHAs. Merge it, then take each
   channel's push step in `packaging/homebrew/README.md`,
   `packaging/winget/README.md` and `packaging/aur/README.md`. The Homebrew step
-  copies `Casks/jotra.rb` and `cask_renames.json` into the tap and removes
-  `Casks/writ.rb` there.
+  copies `Casks/jotra.rb` and `cask_renames.json` into the tap and pushes.
 
 ## 3. Release-candidate builds
 

@@ -4,7 +4,7 @@ This directory holds the Homebrew Cask formula for Jotra. Jotra ships through a 
 
 ## Self-hosted tap layout
 
-The tap lives at a dedicated repository: `github.com/ibrahemid/homebrew-writ`. A release's tap step leaves it holding:
+The tap lives at a dedicated repository: `github.com/ibrahemid/homebrew-writ`. It holds:
 
 ```
 homebrew-writ/
@@ -21,13 +21,13 @@ To check the tap end to end:
 
 ```sh
 brew tap ibrahemid/writ
-brew install --cask ibrahemid/writ/writ
-brew info --cask ibrahemid/writ/writ
-brew uninstall --cask ibrahemid/writ/writ
+brew install --cask ibrahemid/writ/jotra
+brew info --cask ibrahemid/writ/jotra
+brew uninstall --cask ibrahemid/writ/jotra
 brew untap ibrahemid/writ
 ```
 
-`brew info` prints the version the tap installed. The `ibrahemid/writ/writ` token installs the cask the tap holds: `Casks/writ.rb` until a release's tap step removes it, and `Casks/jotra.rb` through `cask_renames.json` after that.
+`brew info` prints the version the tap installed.
 
 ## Updating the tap on a new release
 
@@ -35,7 +35,7 @@ The post-release workflow rewrites `packaging/homebrew/Casks/jotra.rb` in this r
 
 1. `cp packaging/homebrew/Casks/jotra.rb ../homebrew-writ/Casks/jotra.rb`
 2. `cp packaging/homebrew/cask_renames.json ../homebrew-writ/cask_renames.json`
-3. `cd ../homebrew-writ && git rm --ignore-unmatch Casks/writ.rb && git add Casks/jotra.rb cask_renames.json && git commit -m "jotra $VERSION" && git push`
+3. `cd ../homebrew-writ && git add Casks/jotra.rb cask_renames.json && git commit -m "jotra $VERSION" && git push`
 
 A follow-up enhancement will push directly from the workflow using a deploy key.
 
@@ -43,7 +43,7 @@ A follow-up enhancement will push directly from the workflow using a deploy key.
 
 ```sh
 brew tap ibrahemid/writ
-brew install --cask ibrahemid/writ/writ
+brew install --cask ibrahemid/writ/jotra
 ```
 
 ## Submitting to homebrew/homebrew-cask (later)
