@@ -24,6 +24,14 @@ export interface ChangelogRelease {
 
 export const releases: ChangelogRelease[] = [
   {
+    version: "1.2.0",
+    date: "2026-12-08",
+    notes: [
+      { kind: 'added', text: "the status bar shows a spelling item on any file spell check can run on: Spelling off, Spelling, or the number of flagged words. Its menu turns spell check on or off, opens the flagged words for review, and opens the spelling settings." },
+      { kind: 'fixed', text: "double-clicking a flagged word opened its corrections and took the keyboard from the editor, so Cmd+C (Ctrl+C on Windows and Linux) copied nothing and a paste inserted what was copied before. The editor keeps the keyboard and the selection now, and the Up and Down arrows move into the corrections." },
+    ],
+  },
+  {
     version: "1.1.0",
     date: "2026-12-01",
     notes: [

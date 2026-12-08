@@ -4,6 +4,16 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [1.2.0] - 2026-12-08
+
+### Added
+
+- The status bar shows a spelling item on any file spell check can run on: Spelling off, Spelling, or the number of flagged words. Its menu turns spell check on or off, opens the flagged words for review, and opens the spelling settings.
+
+### Fixed
+
+- Double-clicking a flagged word opened its corrections and took the keyboard from the editor, so Cmd+C (Ctrl+C on Windows and Linux) copied nothing and a paste inserted what was copied before. The editor keeps the keyboard and the selection now, and the Up and Down arrows move into the corrections.
+
 ## [1.1.0] - 2026-12-01
 
 Writ is now called Jotra. An existing install keeps its files, settings and connected programs. Images paste and drop into a Markdown file, and the Dictation app types what you say at the cursor.
