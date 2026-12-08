@@ -2,6 +2,7 @@ import { describe, it, expect, afterEach, vi } from "vitest";
 import { render, cleanup } from "@solidjs/testing-library";
 import { createSignal } from "solid-js";
 import type { BufferDocument } from "../../types/buffer";
+import type { MenuItem } from "../../components/ContextMenu/ContextMenu";
 
 const [counts, setCounts] = createSignal(false);
 const [buffer, setBuffer] = createSignal<BufferDocument | null>(null);
@@ -9,6 +10,9 @@ const [cursorLine, setCursorLine] = createSignal(1);
 const [cursorCol, setCursorCol] = createSignal(1);
 const [spellingOn, setSpellingOn] = createSignal(false);
 const [flagged, setFlagged] = createSignal(0);
+const [eligible, setEligible] = createSignal(true);
+const [bufferId, setBufferId] = createSignal<string | null>("tab-1");
+const setSpellingEnabled = vi.hoisted(() => vi.fn(() => Promise.resolve()));
 
 vi.mock("../../stores/global/save-status", () => ({
   saveStatusStore: { forNote: () => ({ state: "saved" as const, fileName: "draft.txt" }) },
@@ -17,11 +21,19 @@ vi.mock("../../stores/global/config", () => ({
   configStore: {
     config: () => ({ editor: { status_bar_counts: counts() }, spelling: { enabled: spellingOn() } }),
     isAppOn: () => false,
+    setSpellingEnabled,
   },
 }));
 vi.mock("../../stores/global/spelling", () => ({ spellingStore: { count: () => flagged() } }));
 const openSpellingPreview = vi.hoisted(() => vi.fn());
 vi.mock("../../components/Editor/SpellingPreview", () => ({ openSpellingPreview }));
+const openSettings = vi.hoisted(() => vi.fn());
+vi.mock("../../components/SettingsModal/state", () => ({ openSettings }));
+const menu = vi.hoisted(() => ({
+  showAnchoredMenu: vi.fn(),
+  isMenuOpenFor: () => false,
+}));
+vi.mock("../../components/ContextMenu/ContextMenu", () => menu);
 vi.mock("../../stores/global/window-registry", () => ({
   windowRegistry: { getActive: () => null },
 }));
@@ -34,7 +46,8 @@ vi.mock("../../components/WindowProvider/WindowProvider", () => ({
   useWindow: () => ({
     editor: {
       largeFileMode: () => null,
-      currentBufferId: () => "tab-1",
+      currentBufferId: bufferId,
+      spellingEligible: eligible,
       tierOffer: () => null,
       longestLine: () => 0,
       overridesOf: () => ({}),
@@ -75,7 +88,12 @@ afterEach(() => {
   setCursorCol(1);
   setSpellingOn(false);
   setFlagged(0);
+  setEligible(true);
+  setBufferId("tab-1");
   openSpellingPreview.mockClear();
+  openSettings.mockClear();
+  setSpellingEnabled.mockClear();
+  menu.showAnchoredMenu.mockClear();
   cleanup();
 });
 
@@ -174,32 +192,94 @@ describe("StatusBar fields", () => {
     ]);
   });
 
-  it("shows no spelling chip while spell check is off, whatever it counted", () => {
+  function spellingChip(container: HTMLElement): HTMLButtonElement | null {
+    return container.querySelector<HTMLButtonElement>(".statusbar-chip--spelling");
+  }
+
+  function openedItems(): MenuItem[] {
+    const calls = menu.showAnchoredMenu.mock.calls;
+    expect(calls.length).toBeGreaterThan(0);
+    return calls[calls.length - 1][1] as MenuItem[];
+  }
+
+  it("says spell check is off, muted, while it is off, whatever it counted", () => {
     setFlagged(4);
     setBuffer(fileNamed("draft.md"));
     const { container } = render(() => <StatusBar />);
-    expect(container.querySelector(".statusbar-chip--spelling")).toBeNull();
+    const chip = spellingChip(container)!;
+    expect(chip.textContent).toBe("Spelling off");
+    expect(chip.classList.contains("statusbar-chip--spelling-off")).toBe(true);
+    expect(chip.getAttribute("aria-haspopup")).toBe("menu");
   });
 
-  it("shows no spelling chip while spell check is on and nothing is flagged", () => {
+  it("names spell check while it is on and nothing is flagged", () => {
     setSpellingOn(true);
     setBuffer(fileNamed("draft.md"));
     const { container } = render(() => <StatusBar />);
-    expect(container.querySelector(".statusbar-chip--spelling")).toBeNull();
+    const chip = spellingChip(container)!;
+    expect(chip.textContent).toBe("Spelling");
+    expect(chip.classList.contains("statusbar-chip--spelling-off")).toBe(false);
   });
 
-  it("counts what spell check flagged and opens the review from the chip", () => {
+  it("counts what spell check flagged", () => {
     setSpellingOn(true);
     setFlagged(14);
     setBuffer(fileNamed("draft.md"));
     const { container } = render(() => <StatusBar />);
-    const chip = container.querySelector<HTMLButtonElement>(".statusbar-chip--spelling")!;
-    expect(chip.textContent).toBe("14 flagged");
-    chip.click();
-    expect(openSpellingPreview).toHaveBeenCalledTimes(1);
-
+    expect(spellingChip(container)!.textContent).toBe("14 flagged");
     setFlagged(0);
-    expect(container.querySelector(".statusbar-chip--spelling")).toBeNull();
+    expect(spellingChip(container)!.textContent).toBe("Spelling");
+  });
+
+  it("hides the chip for a note its tier does not spell check", () => {
+    setSpellingOn(true);
+    setEligible(false);
+    setBuffer(fileNamed("draft.md"));
+    const { container } = render(() => <StatusBar />);
+    expect(spellingChip(container)).toBeNull();
+    setEligible(true);
+    expect(spellingChip(container)).not.toBeNull();
+  });
+
+  it("hides the chip with no note in front", () => {
+    setBufferId(null);
+    const { container } = render(() => <StatusBar />);
+    expect(spellingChip(container)).toBeNull();
+  });
+
+  it("opens a menu against the chip that switches spell check on", () => {
+    setBuffer(fileNamed("draft.md"));
+    const { container } = render(() => <StatusBar />);
+    const chip = spellingChip(container)!;
+    chip.click();
+    expect(menu.showAnchoredMenu.mock.calls[0][2]).toBe(chip);
+    const items = openedItems();
+    expect(items.map((item) => item.label)).toEqual(["Spell check", "Spelling settings"]);
+    expect(items[0].checked).toBe(false);
+    items[0].action();
+    expect(setSpellingEnabled).toHaveBeenCalledWith(true);
+  });
+
+  it("switches spell check off and offers the review while words are flagged", () => {
+    setSpellingOn(true);
+    setFlagged(3);
+    setBuffer(fileNamed("draft.md"));
+    const { container } = render(() => <StatusBar />);
+    spellingChip(container)!.click();
+    const items = openedItems();
+    expect(items.map((item) => item.label)).toEqual([
+      "Spell check",
+      "Review fixes",
+      "Spelling settings",
+    ]);
+    expect(items[0].checked).toBe(true);
+    expect(items[2].separator).toBe(true);
+    items[0].action();
+    expect(setSpellingEnabled).toHaveBeenCalledWith(false);
+    items[1].action();
+    expect(openSpellingPreview).toHaveBeenCalledTimes(1);
+    items[2].action();
+    expect(openSettings).toHaveBeenCalledWith("editor", "editor.spelling");
   });
 
   it("shows no folder button, language label, rewrite chip, scripts toggle or palette hint", () => {

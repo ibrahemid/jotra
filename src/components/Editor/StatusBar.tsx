@@ -1,19 +1,18 @@
 import { createMemo, Show } from "solid-js";
 import { saveStatusStore } from "../../stores/global/save-status";
 import { configStore } from "../../stores/global/config";
-import { spellingStore } from "../../stores/global/spelling";
 import { useActiveBuffer } from "../../lib/use-active-buffer";
 import { encodingLabel } from "../../lib/text-encoding";
 import { isMarkdownBuffer } from "../../lib/content-type";
 import { explainTier } from "../../lib/tier-explainer";
 import { isMenuOpenFor, showAnchoredMenu, type MenuItem } from "../ContextMenu/ContextMenu";
 import { openEncodingPicker } from "./EncodingPicker";
-import { openSpellingPreview } from "./SpellingPreview";
 import Tooltip from "../Tooltip/Tooltip";
 import { useWindow } from "../WindowProvider/WindowProvider";
 import PreviewLayoutToggle from "../Preview/PreviewLayoutToggle";
 import PreviewScriptsField from "../Preview/PreviewScriptsField";
 import DictationIndicator from "./DictationIndicator";
+import SpellingChip from "./SpellingChip";
 import TokenEstimate from "./TokenEstimate";
 import WordCount from "./WordCount";
 import "./StatusBar.css";
@@ -93,10 +92,6 @@ export default function StatusBar() {
     });
   });
 
-  const flagged = createMemo(() =>
-    configStore.config().spelling.enabled ? spellingStore.count() : 0,
-  );
-
   let tierButton: HTMLButtonElement | undefined;
 
   function openTierMenu() {
@@ -161,18 +156,7 @@ export default function StatusBar() {
             )}
           </Show>
         </div>
-        <Show when={flagged() > 0}>
-          <Tooltip label="Review spelling fixes">
-            <button
-              type="button"
-              class="statusbar-chip statusbar-chip--spelling"
-              aria-haspopup="dialog"
-              onClick={() => openSpellingPreview()}
-            >
-              {flagged()} flagged
-            </button>
-          </Tooltip>
-        </Show>
+        <SpellingChip />
       </div>
       <div class="statusbar-spacer" />
       <div class="statusbar-right">

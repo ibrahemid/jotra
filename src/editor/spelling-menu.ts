@@ -18,7 +18,7 @@ import { spellingAt, MAX_SUGGESTIONS, type EditorMenuItem } from "./context-menu
  */
 
 export interface SpellingMenuDeps {
-  /** Opens the menu against `rect`, confined to `bounds`. */
+  /** Opens the menu against `rect`, confined to `bounds`, leaving focus in the editor. */
   showAt(rect: DOMRect, items: EditorMenuItem[], bounds: DOMRect): void;
   entries(): readonly SpellingEntry[];
   apply(entry: SpellingEntry, replacement: string): void;

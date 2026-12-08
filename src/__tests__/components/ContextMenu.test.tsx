@@ -477,3 +477,193 @@ describe("ContextMenu platform chrome", () => {
     expect(row.get("padding")).toBe("0 var(--jotra-space-4)");
   });
 });
+
+describe("ContextMenu keepFocus", () => {
+  const nextFrame = () => new Promise<void>((done) => requestAnimationFrame(() => done()));
+
+  function focusedField(): HTMLTextAreaElement {
+    const field = document.createElement("textarea");
+    document.body.append(field);
+    field.focus();
+    return field;
+  }
+
+  function openKeepingFocus(items = [
+    { label: "the", action: () => {} },
+    { label: "tea", action: () => {} },
+    { label: "Add to dictionary", action: () => {}, separator: true },
+  ]) {
+    showAnchoredMenu(new DOMRect(10, 10, 30, 16), items, undefined, undefined, { keepFocus: true });
+  }
+
+  function rows(): HTMLButtonElement[] {
+    return [...document.querySelectorAll<HTMLButtonElement>(".context-menu-item")];
+  }
+
+  it("leaves the focus where it was when the menu opens", async () => {
+    const field = focusedField();
+    render(() => <ContextMenu />);
+    openKeepingFocus();
+    await nextFrame();
+    expect(document.querySelector(".context-menu")).not.toBeNull();
+    expect(document.activeElement).toBe(field);
+    field.remove();
+  });
+
+  it("closes on a key meant for the focused element and lets it through", () => {
+    const field = focusedField();
+    render(() => <ContextMenu />);
+    openKeepingFocus();
+    const notCancelled = fireEvent.keyDown(field, { key: "c", metaKey: true });
+    expect(notCancelled).toBe(true);
+    expect(document.querySelector(".context-menu")).toBeNull();
+    expect(document.activeElement).toBe(field);
+    field.remove();
+  });
+
+  it("closes on a non-printable key too and lets it through", () => {
+    const field = focusedField();
+    render(() => <ContextMenu />);
+    openKeepingFocus();
+    expect(fireEvent.keyDown(field, { key: "ArrowLeft" })).toBe(true);
+    expect(document.querySelector(".context-menu")).toBeNull();
+    field.remove();
+  });
+
+  it("stays open on a bare modifier", () => {
+    const field = focusedField();
+    render(() => <ContextMenu />);
+    openKeepingFocus();
+    for (const key of ["Meta", "Control", "Alt", "Shift", "CapsLock"]) {
+      expect(fireEvent.keyDown(field, { key }), key).toBe(true);
+    }
+    expect(document.querySelector(".context-menu")).not.toBeNull();
+    expect(document.activeElement).toBe(field);
+    field.remove();
+  });
+
+  it("closes on Escape and consumes it, leaving the focus in place", () => {
+    const field = focusedField();
+    const reached = vi.fn();
+    field.addEventListener("keydown", reached);
+    render(() => <ContextMenu />);
+    openKeepingFocus();
+    expect(fireEvent.keyDown(field, { key: "Escape" })).toBe(false);
+    expect(reached).not.toHaveBeenCalled();
+    expect(document.querySelector(".context-menu")).toBeNull();
+    expect(document.activeElement).toBe(field);
+    field.remove();
+  });
+
+  it("moves the focus to the first row on ArrowDown, and Escape hands it back", async () => {
+    const field = focusedField();
+    render(() => <ContextMenu />);
+    openKeepingFocus();
+    expect(fireEvent.keyDown(field, { key: "ArrowDown" })).toBe(false);
+    await nextFrame();
+    expect(document.activeElement).toBe(rows()[0]);
+
+    fireEvent.keyDown(rows()[0], { key: "Escape" });
+    expect(document.querySelector(".context-menu")).toBeNull();
+    expect(document.activeElement).toBe(field);
+    field.remove();
+  });
+
+  it("moves the focus to the last row on ArrowUp, and a row run there hands it back", async () => {
+    const field = focusedField();
+    const action = vi.fn();
+    render(() => <ContextMenu />);
+    openKeepingFocus([
+      { label: "the", action: () => {} },
+      { label: "Add to dictionary", action, separator: true },
+    ]);
+    expect(fireEvent.keyDown(field, { key: "ArrowUp" })).toBe(false);
+    await nextFrame();
+    const last = rows()[1];
+    expect(document.activeElement).toBe(last);
+
+    fireEvent.keyDown(last, { key: "Enter" });
+    expect(action).toHaveBeenCalledTimes(1);
+    expect(document.activeElement).toBe(field);
+    field.remove();
+  });
+
+  it("keeps a row's mousedown from taking the focus, and runs the row on click", () => {
+    const field = focusedField();
+    const action = vi.fn();
+    render(() => <ContextMenu />);
+    openKeepingFocus([{ label: "the", action }]);
+    const row = rows()[0];
+    expect(fireEvent.mouseDown(row)).toBe(false);
+    fireEvent.click(row);
+    expect(action).toHaveBeenCalledTimes(1);
+    expect(document.activeElement).toBe(field);
+    field.remove();
+  });
+
+  it("leaves the focus on whatever an outside click focused", () => {
+    vi.useFakeTimers();
+    const field = focusedField();
+    const elsewhere = document.createElement("input");
+    document.body.append(elsewhere);
+    render(() => <ContextMenu />);
+    openKeepingFocus();
+    vi.advanceTimersByTime(1);
+    elsewhere.focus();
+    fireEvent.click(elsewhere);
+    expect(document.querySelector(".context-menu")).toBeNull();
+    expect(document.activeElement).toBe(elsewhere);
+    field.remove();
+    elsewhere.remove();
+  });
+
+  it("is never the trigger's menu", () => {
+    const field = focusedField();
+    render(() => <ContextMenu />);
+    openKeepingFocus();
+    expect(isMenuOpenFor(field)).toBe(false);
+    field.remove();
+  });
+});
+
+describe("ContextMenu default focus", () => {
+  const nextFrame = () => new Promise<void>((done) => requestAnimationFrame(() => done()));
+
+  it("still moves the focus to the first row of an anchored menu", async () => {
+    const trigger = document.createElement("button");
+    document.body.append(trigger);
+    trigger.focus();
+    render(() => <ContextMenu />);
+    showAnchoredMenu(trigger.getBoundingClientRect(), [{ label: "Item A", action: () => {} }], trigger);
+    await nextFrame();
+    expect(document.activeElement).toBe(document.querySelector(".context-menu-item"));
+    trigger.remove();
+  });
+
+  it("still moves the focus to the first row of a cursor menu", async () => {
+    const field = document.createElement("textarea");
+    document.body.append(field);
+    field.focus();
+    render(() => <ContextMenu />);
+    showContextMenu(0, 0, [{ label: "Copy", action: () => {} }]);
+    await nextFrame();
+    expect(document.activeElement).toBe(document.querySelector(".context-menu-item"));
+    field.remove();
+  });
+
+  it("still lets a row's mousedown through", () => {
+    render(() => <ContextMenu />);
+    showContextMenu(0, 0, [{ label: "Copy", action: () => {} }]);
+    expect(fireEvent.mouseDown(document.querySelector(".context-menu-item")!)).toBe(true);
+  });
+
+  it("still stays open on a non-printable key outside it", () => {
+    const field = document.createElement("textarea");
+    document.body.append(field);
+    render(() => <ContextMenu />);
+    showContextMenu(0, 0, [{ label: "Copy", action: () => {} }]);
+    fireEvent.keyDown(field, { key: "ArrowLeft" });
+    expect(document.querySelector(".context-menu")).not.toBeNull();
+    field.remove();
+  });
+});

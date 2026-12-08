@@ -10,6 +10,8 @@ Jotra was called Writ through version 1.0.1.
 
 [**Download**](https://github.com/ibrahemid/jotra/releases/latest) · [**Website**](https://jotra.ibrahemid.com)
 
+[![Downloads](https://img.shields.io/github/downloads/ibrahemid/jotra/total)](https://github.com/ibrahemid/jotra/releases)
+
 </div>
 
 <picture>

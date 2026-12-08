@@ -58,7 +58,14 @@ interface ContextMenuState {
   restoreTo?: HTMLElement | null;
   /** Region the menu must stay inside. Defaults to the viewport. */
   bounds?: DOMRect;
+  keepFocus?: boolean;
 }
+
+export interface AnchoredMenuOptions {
+  keepFocus?: boolean;
+}
+
+const MODIFIER_KEYS = new Set(["Meta", "Control", "Alt", "Shift", "CapsLock"]);
 
 // Singleton state — Jotra is single-window, single-instance per component
 const [menu, setMenuState] = createSignal<ContextMenuState | null>(null);
@@ -79,9 +86,12 @@ export function showContextMenu(
   items: MenuItem[],
   bounds?: DOMRect,
 ) {
+  setMenu({ items, cursor: { x, y }, restoreTo: focusedElement(), bounds });
+}
+
+function focusedElement(): HTMLElement | null {
   const active = document.activeElement;
-  const restoreTo = active instanceof HTMLElement && active !== document.body ? active : null;
-  setMenu({ items, cursor: { x, y }, restoreTo, bounds });
+  return active instanceof HTMLElement && active !== document.body ? active : null;
 }
 
 /**
@@ -97,8 +107,17 @@ export function showAnchoredMenu(
   items: MenuItem[],
   trigger?: HTMLElement,
   bounds?: DOMRect,
+  options: AnchoredMenuOptions = {},
 ) {
-  setMenu({ items, anchor, trigger: trigger ?? null, restoreTo: trigger ?? null, bounds });
+  const keepFocus = options.keepFocus === true;
+  setMenu({
+    items,
+    anchor,
+    trigger: trigger ?? null,
+    restoreTo: keepFocus ? focusedElement() : trigger ?? null,
+    bounds,
+    keepFocus,
+  });
 }
 
 export function hideContextMenu() {
@@ -135,11 +154,24 @@ export default function ContextMenu() {
   }
 
   function close() {
-    const restoreTo = menu()?.restoreTo;
+    const m = menu();
+    const restoreTo = m?.restoreTo;
+    const restores = !m?.keepFocus || focusIsInMenuOrNowhere();
     setMenu(null);
     setFocused(-1);
     buttons = [];
-    restoreTo?.focus();
+    if (restores) restoreTo?.focus();
+  }
+
+  function focusIsInMenuOrNowhere(): boolean {
+    const active = document.activeElement;
+    if (active === null || active === document.body) return true;
+    return menuRef !== undefined && menuRef.contains(active);
+  }
+
+  function edgeIndex(items: MenuItem[], last: boolean): number {
+    const order = focusableIndices(items);
+    return (last ? order[order.length - 1] : order[0]) ?? -1;
   }
 
   function focusableIndices(items: MenuItem[]): number[] {
@@ -207,8 +239,7 @@ export default function ContextMenu() {
   createEffect(() => {
     const m = menu();
     if (!m) return;
-    const first = focusableIndices(m.items)[0] ?? -1;
-    setFocused(first);
+    setFocused(m.keepFocus ? -1 : edgeIndex(m.items, false));
   });
 
   // Measure once per open. The first paint may overflow the viewport by up to
@@ -254,19 +285,38 @@ export default function ContextMenu() {
     });
   });
 
-  // Focus does not always land in the menu (a spelling popover opens on a
-  // double-click the editor also handles, and the editor keeps the caret), so
-  // the menu's own key handler never sees Escape. At the document level:
-  // Escape closes; any other key outside the menu means the user has moved on,
-  // so the menu closes and the key goes wherever it was headed.
+  // Keys that reach the document while focus is outside the menu: a menu
+  // opened from a focused element can lose focus, and a `keepFocus` menu never
+  // takes it. Escape closes the menu and is consumed. In a `keepFocus` menu a
+  // bare modifier leaves it open, ArrowDown/ArrowUp move focus to its
+  // first/last row, and any other key closes it and goes on to the focused
+  // element. Any other menu closes on a printable key, Backspace or Enter and
+  // lets the key through.
   function handleDocumentKeyDown(event: KeyboardEvent) {
     if (menuRef && event.target instanceof Node && menuRef.contains(event.target)) return;
+    const m = menu();
+    if (!m) return;
     if (event.key === "Escape") {
       event.preventDefault();
+      if (m.keepFocus) event.stopPropagation();
       close();
       return;
     }
-    if (event.key.length === 1 || event.key === "Backspace" || event.key === "Enter") close();
+    if (!m.keepFocus) {
+      if (event.key.length === 1 || event.key === "Backspace" || event.key === "Enter") close();
+      return;
+    }
+    if (MODIFIER_KEYS.has(event.key)) return;
+    if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+      const index = edgeIndex(m.items, event.key === "ArrowUp");
+      if (index >= 0) {
+        event.preventDefault();
+        event.stopPropagation();
+        setFocused(index);
+        return;
+      }
+    }
+    close();
   }
 
   createEffect(() => {
@@ -328,6 +378,10 @@ export default function ContextMenu() {
           role="menu"
           style={positionStyle(m())}
           onClick={(e) => e.stopPropagation()}
+          onMouseDown={(e) => {
+            // WebView2 and WebKitGTK focus a button on mousedown.
+            if (m().keepFocus) e.preventDefault();
+          }}
           onKeyDown={onKeyDown}
         >
           <For each={m().items}>

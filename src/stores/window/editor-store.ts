@@ -317,6 +317,7 @@ function createPaneSlot(pane: PaneId) {
   const [mounted, setMounted] = createSignal(false);
   // Whether the note in front takes the Markdown formatting commands.
   const [editsMarkdown, setEditsMarkdown] = createSignal(false);
+  const [spellingEligible, setSpellingEligible] = createSignal(false);
   return {
     pane,
     cursorLine, setCursorLine,
@@ -332,6 +333,7 @@ function createPaneSlot(pane: PaneId) {
     readFailure, setReadFailure,
     mounted, setMounted,
     editsMarkdown, setEditsMarkdown,
+    spellingEligible, setSpellingEligible,
     view: null as EditorView | null,
     reading: null as NoteRead | null,
   };
@@ -1885,6 +1887,7 @@ export function createEditorStore(options: EditorStoreOptions = {}) {
         slots.left.mounted() ? "left" : slots.right.mounted() ? "right" : null,
       /** Whether the focused pane's note takes the Markdown formatting commands. */
       editsMarkdown: () => slotOf().editsMarkdown(),
+      spellingEligible: () => slotOf().spellingEligible(),
     };
   }
 
@@ -1894,6 +1897,7 @@ export function createEditorStore(options: EditorStoreOptions = {}) {
       pane: slot.pane,
       setMounted: (mounted: boolean) => slot.setMounted(mounted),
       setEditsMarkdown: (edits: boolean) => slot.setEditsMarkdown(edits),
+      setSpellingEligible: (eligible: boolean) => slot.setSpellingEligible(eligible),
       liveDocElsewhere: (id: string) => liveDocElsewhere(slot, id),
       beginRead: (id: string) => beginRead(slot, id),
       readElsewhere: (id: string) => readElsewhere(slot, id),
