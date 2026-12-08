@@ -22,8 +22,8 @@ fn default_ignored_words() -> Vec<String> {
 /// Spell-check surface configuration.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SpellingConfig {
-    /// Master switch. When `false`, no checking runs, no decorations are
-    /// drawn, and the status-bar chip is hidden.
+    /// Master switch. When `false`, no checking runs and no decorations are
+    /// drawn.
     #[serde(default = "default_enabled")]
     pub enabled: bool,
     /// English dialect the checker validates against. Accepted values are
