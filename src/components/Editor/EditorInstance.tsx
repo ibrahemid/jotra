@@ -379,7 +379,8 @@ export default function EditorInstance(props: Props) {
 
   // Double-click a flagged word to correct it in place.
   const spellingMenuExtension = spellingMenu({
-    showAt: (rect, items, bounds) => showAnchoredMenu(rect, items, undefined, bounds),
+    showAt: (rect, items, bounds) =>
+      showAnchoredMenu(rect, items, undefined, bounds, { keepFocus: true }),
     entries: () => spellingStore.entries(),
     apply: (entry, replacement) => spellingStore.applyOne(entry, replacement),
     addToDictionary: (word) => void spellingStore.ignoreWord(word),
@@ -387,8 +388,9 @@ export default function EditorInstance(props: Props) {
 
   // A buffer can be checked when it is in Normal mode and under the size cap,
   // independent of whether the feature is switched on: the switch itself lives
-  // in Settings and on the spelling.toggle palette command, and eligibility
-  // only decides whether the checker attaches.
+  // in Settings, on the spelling.toggle palette command and on the status
+  // bar's spelling chip, and eligibility only decides whether the checker
+  // attaches and whether that chip shows.
   function spellingIsEligible(): boolean {
     if (!view) return false;
     if (!currentFeatures().spelling) return false;
@@ -1290,11 +1292,7 @@ export default function EditorInstance(props: Props) {
       label: "Toggle spell check",
       scope: "app",
       execute: () => {
-        const cur = configStore.config();
-        void configStore.save({
-          ...cur,
-          spelling: { ...cur.spelling, enabled: !cur.spelling.enabled },
-        });
+        void configStore.setSpellingEnabled(!configStore.config().spelling.enabled);
       },
     });
     ownedCommands = true;
@@ -1595,6 +1593,14 @@ export default function EditorInstance(props: Props) {
         currentFeatures().markdown,
     );
   });
+
+  // Tracks the version and loaded id because the view's document length is not reactive.
+  createEffect(() => {
+    ed.docVersion();
+    ed.currentBufferId();
+    ed.setSpellingEligible(spellingIsEligible());
+  });
+  onCleanup(() => ed.setSpellingEligible(false));
 
   createEffect(() => {
     if (!ownsCommands()) return;

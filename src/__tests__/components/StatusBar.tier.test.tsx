@@ -38,6 +38,7 @@ vi.mock("../../components/ContextMenu/ContextMenu", () => ({
 }));
 vi.mock("../../components/Preview/PreviewLayoutToggle", () => ({ default: () => null }));
 vi.mock("../../components/Preview/PreviewScriptsField", () => ({ default: () => null }));
+vi.mock("../../components/Editor/SpellingChip", () => ({ default: () => null }));
 vi.mock("../../components/WindowProvider/WindowProvider", () => ({
   useWindow: () => ({
     editor: {

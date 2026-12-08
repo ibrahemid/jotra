@@ -1,0 +1,24 @@
+.statusbar-chip--spelling {
+  margin-left: var(--jotra-space-3);
+  border: 1px solid var(--jotra-border-soft);
+  background: transparent;
+  color: var(--jotra-fg-muted);
+  font-family: inherit;
+  cursor: pointer;
+  transition: color var(--jotra-motion), background var(--jotra-motion);
+}
+
+.statusbar-chip--spelling-off {
+  border-color: transparent;
+}
+
+.statusbar-chip--spelling:hover,
+.statusbar-chip--spelling[aria-expanded="true"] {
+  color: var(--jotra-fg);
+  background: var(--jotra-bg-hover);
+}
+
+.statusbar-chip--spelling:focus-visible {
+  outline: var(--jotra-focus-outline, 2px solid var(--jotra-accent));
+  outline-offset: var(--jotra-focus-offset, 2px);
+}

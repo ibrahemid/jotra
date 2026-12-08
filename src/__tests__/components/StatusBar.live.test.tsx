@@ -40,6 +40,7 @@ vi.mock("../../components/WindowProvider/WindowProvider", () => ({
     tabs: { activeTabId: () => "note-1" },
   }),
 }));
+vi.mock("../../components/Editor/SpellingChip", () => ({ default: () => null }));
 vi.mock("../../components/Editor/TokenEstimate", () => ({
   default: () => null,
 }));

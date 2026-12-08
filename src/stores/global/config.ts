@@ -428,6 +428,12 @@ function createConfigStore() {
     schedulePersist();
   }
 
+  /** Switches spell check on or off and writes the config. */
+  function setSpellingEnabled(enabled: boolean): Promise<void> {
+    const current = config();
+    return save({ ...current, spelling: { ...current.spelling, enabled } });
+  }
+
   // The drag handle commits on release, the keyboard on each step; both go
   // through the same debounce as every other setting.
   function setSidebarWidth(width: number) {
@@ -648,6 +654,7 @@ function createConfigStore() {
     load,
     noticeUnreadValues,
     save,
+    setSpellingEnabled,
     flushPending,
     applyAi,
     setEditorFontSize,

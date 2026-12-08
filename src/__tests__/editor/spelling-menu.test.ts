@@ -1,5 +1,9 @@
-import { describe, it, expect, vi } from "vitest";
-import { spellingMenuItems } from "../../editor/spelling-menu";
+import { describe, it, expect, vi, afterEach } from "vitest";
+import { render, fireEvent, cleanup } from "@solidjs/testing-library";
+import { EditorState } from "@codemirror/state";
+import { EditorView } from "@codemirror/view";
+import { spellingMenu, spellingMenuItems } from "../../editor/spelling-menu";
+import ContextMenu, { hideContextMenu, showAnchoredMenu } from "../../components/ContextMenu/ContextMenu";
 import { computeChosenFix } from "../../editor/spelling";
 import type { SpellingEntry } from "../../editor/spelling";
 
@@ -69,5 +73,75 @@ describe("single-word fix", () => {
   it("refuses to write through a stale offset", () => {
     // The word moved or was already edited: applying here would corrupt text.
     expect(computeChosenFix(entry(), docSlice("in cat middle"), "the")).toBeNull();
+  });
+});
+
+describe("double-clicking a flagged word in the editor", () => {
+  const nextFrame = () => new Promise<void>((done) => requestAnimationFrame(() => done()));
+  let view: EditorView | undefined;
+
+  afterEach(() => {
+    hideContextMenu();
+    view?.destroy();
+    view = undefined;
+    cleanup();
+  });
+
+  function editorWithFlaggedWord(apply = vi.fn()) {
+    render(() => ContextMenu());
+    view = new EditorView({
+      state: EditorState.create({
+        doc: "in teh middle",
+        extensions: [
+          spellingMenu({
+            showAt: (rect, items, bounds) =>
+              showAnchoredMenu(rect, items, undefined, bounds, { keepFocus: true }),
+            entries: () => [entry()],
+            apply,
+            addToDictionary: vi.fn(),
+          }),
+        ],
+      }),
+      parent: document.body,
+    });
+    view.posAtCoords = ((): number | null => 4) as EditorView["posAtCoords"];
+    view.coordsAtPos = (() => ({ left: 20, right: 40, top: 30, bottom: 46 })) as EditorView["coordsAtPos"];
+    view.focus();
+    view.dispatch({ selection: { anchor: 3, head: 6 } });
+    view.contentDOM.dispatchEvent(
+      new MouseEvent("dblclick", { bubbles: true, cancelable: true, button: 0, detail: 2 }),
+    );
+    return view;
+  }
+
+  it("opens the corrections and leaves the editor focused with the word selected", async () => {
+    const editor = editorWithFlaggedWord();
+    expect(document.querySelector(".context-menu")).not.toBeNull();
+    await nextFrame();
+    expect(editor.hasFocus).toBe(true);
+    expect(document.activeElement).toBe(editor.contentDOM);
+    expect(editor.state.selection.main).toMatchObject({ from: 3, to: 6 });
+  });
+
+  it("lets a copy shortcut reach the editor and closes the corrections", async () => {
+    const editor = editorWithFlaggedWord();
+    await nextFrame();
+    expect(fireEvent.keyDown(editor.contentDOM, { key: "c", metaKey: true })).toBe(true);
+    expect(document.querySelector(".context-menu")).toBeNull();
+    expect(editor.hasFocus).toBe(true);
+    expect(editor.state.selection.main).toMatchObject({ from: 3, to: 6 });
+  });
+
+  it("applies a clicked correction without taking the focus from the editor", async () => {
+    const apply = vi.fn();
+    const editor = editorWithFlaggedWord(apply);
+    await nextFrame();
+    const row = [...document.querySelectorAll<HTMLButtonElement>(".context-menu-item")].find(
+      (button) => button.textContent === "the",
+    )!;
+    expect(fireEvent.mouseDown(row)).toBe(false);
+    fireEvent.click(row);
+    expect(apply).toHaveBeenCalledWith(entry(), "the");
+    expect(document.activeElement).toBe(editor.contentDOM);
   });
 });
