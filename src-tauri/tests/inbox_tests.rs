@@ -166,6 +166,29 @@ fn inbox_watcher_never_emits_for_preexisting_backlog() {
 }
 
 #[test]
+fn lost_changes_open_only_the_files_not_announced_yet() {
+    let dir = TempDir::new().unwrap();
+    let state = make_state(&dir);
+    let inbox = TempDir::new().unwrap();
+    std::fs::write(inbox.path().join("old-report.md"), "stale").unwrap();
+    let rx = arrivals_on(&state);
+    let root = PathBuf::from(set_inbox_path_from_path(&state, inbox.path()).expect("set inbox"));
+    let watcher = state.inbox_watcher.lock().unwrap();
+    let watcher = watcher.as_ref().expect("the inbox watcher");
+    std::fs::write(root.join("announced.md"), "first").unwrap();
+    watcher
+        .deliver(&[root.join("announced.md")])
+        .expect("deliver the first file");
+    arrivals_through(&rx, "announced.md").expect("the first file arrived");
+
+    std::fs::write(root.join("missed.md"), "second").unwrap();
+    watcher.deliver_rescan().expect("deliver the rescan");
+
+    let seen = arrivals_through(&rx, "missed.md").expect("the missed file arrived");
+    assert_eq!(seen.len(), 1, "{seen:?}");
+}
+
+#[test]
 fn an_arrival_delivered_again_opens_once() {
     let inbox = TempDir::new().unwrap();
     let root = canonicalize_root(inbox.path()).unwrap();

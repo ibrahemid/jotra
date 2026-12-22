@@ -22,7 +22,6 @@ interface Tail {
   floor: number;
   /** Where the old reading stood, or null when it had reached the end. */
   end: Resume | null;
-  stopped: { from: number; to: number } | null;
   spans: FreeSpan[];
 }
 
@@ -78,7 +77,6 @@ export class MatchIndex {
   private frontier: Resume | null = null;
   private reader: ChainReader | null = null;
   private done = false;
-  private stopped: { from: number; to: number } | null = null;
   private tail: Tail | null = null;
   // Sampled about once every quarter window, so an edit reads again at most
   // that far before itself.
@@ -121,7 +119,6 @@ export class MatchIndex {
       this.spans = [];
       this.frontier = null;
       this.done = false;
-      this.stopped = null;
       this.tail = null;
       return;
     }
@@ -136,19 +133,17 @@ export class MatchIndex {
     if (firstFrom < 0) return;
     const doc = state.doc;
     const restart = scanner.restartBefore(oldDoc, firstFrom);
-    const readTo = this.done ? (this.stopped ? this.stopped.to : Infinity) : (this.frontier?.pos ?? 0);
+    const readTo = this.done ? Infinity : (this.frontier?.pos ?? 0);
     if (restart >= readTo) {
       this.moveTail(changes, oldDoc, restart, lastNew, doc);
       return;
     }
     const delta = doc.length - oldDoc.length;
-    // A chain that ended at a match its test turned down stands nowhere past that match's start.
-    const { at, keep } = this.restartPoint(doc, this.stopped ? Math.min(restart, this.stopped.from) : restart);
+    const { at, keep } = this.restartPoint(doc, restart);
     const floor = scanner.settleAfter(doc, lastNew);
     const frontier = this.frontier;
-    const reachesPast = this.done
-      ? !this.stopped || this.stopped.from + delta >= floor
-      : frontier !== null && lastOld <= frontier.pos && frontier.pos + delta >= floor;
+    const reachesPast =
+      this.done || (frontier !== null && lastOld <= frontier.pos && frontier.pos + delta >= floor);
     this.tail = null;
     if (reachesPast) {
       const count = this.from.length - keep;
@@ -165,7 +160,6 @@ export class MatchIndex {
         to,
         floor,
         end: frontier && !this.done ? { pos: frontier.pos + delta, skipEmpty: frontier.skipEmpty } : null,
-        stopped: this.stopped ? { from: this.stopped.from + delta, to: this.stopped.to + delta } : null,
         spans: this.spans
           .filter((span) => span.to + delta >= floor)
           .map((span) => ({ from: span.from + delta, skipEmpty: span.skipEmpty, to: span.to + delta })),
@@ -176,7 +170,6 @@ export class MatchIndex {
     this.spans = this.spansBefore(this.spans, at.pos);
     this.frontier = at;
     this.done = false;
-    this.stopped = null;
     this.read(state, Infinity, at.pos + scanner.limits.editRead);
   }
 
@@ -244,7 +237,6 @@ export class MatchIndex {
       if (reader.ended) {
         this.reader = null;
         this.done = true;
-        this.stopped = reader.stopped;
         this.tail = null;
         this.gaveUp = reader.failed;
         if (reader.failed) {
@@ -266,7 +258,7 @@ export class MatchIndex {
    */
   private join(at: Resume, doc: Text): boolean {
     const tail = this.tail as Tail;
-    if ((tail.end && at.pos > tail.end.pos) || (tail.stopped && at.pos > tail.stopped.from)) {
+    if (tail.end && at.pos > tail.end.pos) {
       this.tail = null;
       return false;
     }
@@ -286,14 +278,11 @@ export class MatchIndex {
       const last = this.from.length - 1;
       this.frontier = this.scanner.after(doc, this.from[last], this.to[last]);
       this.done = false;
-      this.stopped = null;
     } else if (tail.end) {
       this.frontier = tail.end;
       this.done = false;
-      this.stopped = null;
     } else {
       this.done = true;
-      this.stopped = tail.stopped;
     }
     return true;
   }
@@ -361,7 +350,7 @@ export class MatchIndex {
   private moveTail(changes: ChangeSet, oldDoc: Text, restart: number, lastNew: number, doc: Text): void {
     const tail = this.tail;
     if (!tail) return;
-    const end = tail.end ? tail.end.pos : tail.stopped ? tail.stopped.to : Infinity;
+    const end = tail.end ? tail.end.pos : Infinity;
     if (restart >= end) return;
     const delta = doc.length - oldDoc.length;
     const map = (pos: number) => (pos > oldDoc.length ? pos + delta : changes.mapPos(pos, 1));
@@ -375,8 +364,7 @@ export class MatchIndex {
       span.to = map(span.to);
     }
     if (tail.end) tail.end = { pos: map(tail.end.pos), skipEmpty: tail.end.skipEmpty };
-    if (tail.stopped) tail.stopped = { from: map(tail.stopped.from), to: map(tail.stopped.to) };
-    if ((tail.end && tail.floor > tail.end.pos) || (tail.stopped && tail.floor > tail.stopped.from)) {
+    if (tail.end && tail.floor > tail.end.pos) {
       this.tail = null;
     }
   }

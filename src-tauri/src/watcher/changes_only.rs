@@ -12,7 +12,10 @@
 use std::path::Path;
 
 use notify::event::{AccessKind, AccessMode};
-use notify::{Config, Event, EventHandler, EventKind, PathsMut, RecursiveMode, Watcher};
+use notify::{
+    Config, Event, EventHandler, EventKind, PathOp, RecursiveMode, UpdatePathsError,
+    WatchPathConfig, WatchedPath, Watcher,
+};
 
 /// Whether `kind` reports that a file was opened, read or closed after
 /// reading, none of which changes it. A close after writing is a change.
@@ -69,8 +72,16 @@ impl<W: Watcher> Watcher for ChangesOnly<W> {
         self.inner.unwatch(path)
     }
 
-    fn paths_mut<'me>(&'me mut self) -> Box<dyn PathsMut + 'me> {
-        self.inner.paths_mut()
+    fn watch_with(&mut self, path: &Path, config: WatchPathConfig) -> notify::Result<()> {
+        self.inner.watch_with(path, config)
+    }
+
+    fn update_paths(&mut self, ops: Vec<PathOp>) -> Result<(), UpdatePathsError> {
+        self.inner.update_paths(ops)
+    }
+
+    fn watched_paths(&self) -> notify::Result<Vec<WatchedPath>> {
+        self.inner.watched_paths()
     }
 
     fn configure(&mut self, option: Config) -> notify::Result<bool> {
@@ -170,6 +181,29 @@ mod tests {
             delivered.iter().filter(|event| event.is_err()).count(),
             1,
             "a backend error must still reach the debouncer"
+        );
+    }
+
+    #[test]
+    fn a_batch_of_paths_reaches_the_wrapped_backend() {
+        let (tx, rx) = mpsc::channel::<notify::Result<Event>>();
+        let mut watcher = ChangesOnly::<EveryKind>::new(tx, Config::default()).unwrap();
+
+        watcher
+            .update_paths(vec![
+                PathOp::watch_recursive("/notes/one"),
+                PathOp::watch_recursive("/notes/two"),
+            ])
+            .unwrap();
+
+        let named: std::collections::BTreeSet<PathBuf> = rx
+            .try_iter()
+            .filter_map(Result::ok)
+            .flat_map(|event| event.paths)
+            .collect();
+        assert_eq!(
+            named,
+            ["/notes/one", "/notes/two"].map(PathBuf::from).into()
         );
     }
 

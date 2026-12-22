@@ -732,3 +732,45 @@ fn the_platform_watcher_reports_a_rename_over_an_open_file() {
         "a temp-plus-rename over an open file never reached its tab"
     );
 }
+
+#[test]
+fn lost_changes_look_at_every_open_file_outside_the_notes_folder_again() {
+    let notes = TempDir::new().expect("notes dir");
+    let elsewhere = TempDir::new().expect("some other folder");
+    let file = elsewhere.path().join("shared.md");
+    let note = notes.path().join("note.md");
+    std::fs::write(&file, b"as another program left it\n").expect("seed file");
+    std::fs::write(&note, b"a note\n").expect("seed note");
+    let mut open = OpenFiles::new(
+        notes.path(),
+        &create_ignore_set(),
+        FileTracking::untracked(),
+    );
+    open.open("note-1", &file);
+    open.open("note-2", &note);
+
+    write_by_temp_and_rename(&file, b"rewritten unseen\n");
+    let told = open.deliveries.rescan(Instant::now());
+
+    assert_one_modified(&external(&told), "note-1", &file, b"rewritten unseen\n");
+}
+
+#[test]
+fn lost_changes_sweep_the_notes_folder_and_tell_its_open_tabs() {
+    let notes = TempDir::new().expect("notes dir");
+    let note = notes.path().join("note.md");
+    std::fs::write(&note, b"a note\n").expect("seed note");
+    std::fs::write(notes.path().join("closed.md"), b"no tab\n").expect("seed note");
+    let ignore = create_ignore_set();
+    let open = OpenFiles::new(notes.path(), &ignore, FileTracking::untracked());
+    open.open("note-1", &note);
+    let mut watcher =
+        open.notes_watcher(canonical(notes.path()), &ignore, FileTracking::untracked());
+
+    write_by_temp_and_rename(&note, b"rewritten unseen\n");
+    let mut told = Vec::new();
+    watcher.0.rescan(Instant::now, |event| told.push(event));
+
+    assert_one_modified(&external(&told), "note-1", &note, b"rewritten unseen\n");
+    assert_eq!(swept(&told), 1, "{told:?}");
+}

@@ -73,7 +73,7 @@ tracing-subscriber = { version = "0.3", default-features = false, features = ["r
 security-framework = "3"
 
 [target.'cfg(target_os = "windows")'.dev-dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Credentials"] }
+windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_Security_Credentials"] }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 dbus-secret-service = { version = "4.1", features = ["crypto-rust"] }

@@ -152,7 +152,7 @@ function referenceWordTest(doc: Text, categorizer: Categorizer) {
   return (from: number, to: number, chunk: string, chunkStart: number): boolean => {
     let buf = chunk;
     let bufPos = chunkStart;
-    if (bufPos > from || bufPos + buf.length < to) {
+    if (bufPos >= from || bufPos + buf.length <= to) {
       bufPos = Math.max(0, from - 2);
       buf = doc.sliceString(bufPos, Math.min(doc.length, to + 2));
     }
