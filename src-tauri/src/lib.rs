@@ -77,15 +77,7 @@ pub(crate) fn finish_shutdown(app_handle: &tauri::AppHandle) {
 
     capture::write_draft(app_handle);
 
-    let pending = state.fts_scheduler.drain_pending();
-    if !pending.is_empty() {
-        let store = state.lock_store();
-        for id in pending {
-            if let Err(e) = store.reindex_buffer(&id) {
-                tracing::debug!(buffer_id = %id, error = %e, "shutdown fts reindex failed");
-            }
-        }
-    }
+    commands::buffer::reindex_pending_at_quit(&state);
 
     let marked = {
         let store = state.lock_store();

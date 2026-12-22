@@ -540,3 +540,58 @@ fn a_rename_reads_its_file_with_the_store_free() {
         )
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn the_reindex_at_quit_reads_a_file_with_the_store_free() {
+    use jotra_tauri_lib::commands::buffer::reindex_pending_at_quit;
+    use std::io::Write;
+
+    let dir = TempDir::new().unwrap();
+    let state = Arc::new(make_state(&dir));
+    let notes = state.notes_root();
+    std::fs::create_dir_all(&notes).unwrap();
+    let file = notes.join("note.md");
+    std::fs::write(&file, "before\n").unwrap();
+    let file = std::path::PathBuf::from(canonicalize_for_authorization(&file).expect("canonical"));
+    let id = open(&state, &file);
+    std::fs::remove_file(&file).unwrap();
+    let made = std::process::Command::new("mkfifo")
+        .arg(&file)
+        .status()
+        .expect("mkfifo");
+    assert!(made.success(), "mkfifo failed");
+    state.fts_scheduler.on_edit(&id);
+
+    let (reading, read_started) = mpsc::channel();
+    let (go_on, let_go) = mpsc::channel::<()>();
+    let pipe = file.clone();
+    std::thread::spawn(move || {
+        let mut writer = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&pipe)
+            .expect("open the pipe");
+        reading.send(()).unwrap();
+        let_go.recv().unwrap();
+        writer.write_all(b"after\n").expect("feed the pipe");
+    });
+    let (done, finished) = mpsc::channel();
+    let quitting = Arc::clone(&state);
+    std::thread::spawn(move || {
+        reindex_pending_at_quit(&quitting);
+        done.send(()).unwrap();
+    });
+
+    read_started
+        .recv_timeout(Duration::from_secs(10))
+        .expect("the reindex read the file");
+    let store_was_free = state.store.try_lock().is_ok();
+    go_on.send(()).unwrap();
+    finished
+        .recv_timeout(Duration::from_secs(10))
+        .expect("the reindex finished");
+    assert!(
+        store_was_free,
+        "the reindex held the store while it read the file"
+    );
+}
