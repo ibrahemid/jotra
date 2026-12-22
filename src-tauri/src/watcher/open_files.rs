@@ -45,6 +45,7 @@ use jotra_storage::paths::file_name_only;
 use notify::{Config as NotifyConfig, RecursiveMode, Watcher};
 use notify_debouncer_mini::{
     new_debouncer_opt, Config as DebounceConfig, DebounceEventResult, DebouncedEvent,
+    DebouncedEventBatch, DebouncedEventKind,
 };
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -407,6 +408,15 @@ impl OpenFileRegistry {
             .map(|(id, _)| id.clone())
     }
 
+    /// The files open in the folders `covered` accepts.
+    fn files(&self, covered: impl Fn(Coverage) -> bool) -> Vec<PathBuf> {
+        self.dirs
+            .values()
+            .filter(|watched| covered(watched.coverage))
+            .flat_map(|watched| watched.notes.values().cloned())
+            .collect()
+    }
+
     /// Every folder this registry has armed a backend for.
     ///
     /// Folders inside the notes tree are recorded but not armed, so they are
@@ -429,11 +439,17 @@ impl OpenFileRegistry {
 pub trait OpenNotes: Send + Sync {
     /// The note `path` is open as, if any.
     fn note_at(&self, path: &Path) -> Option<String>;
+    /// Every open file, resolved by [`ignore_key_path`].
+    fn open_files(&self) -> Vec<PathBuf>;
 }
 
 impl OpenNotes for Arc<Mutex<OpenFileRegistry>> {
     fn note_at(&self, path: &Path) -> Option<String> {
         recover_poison(self.lock(), "watcher::open_files::OpenNotes::note_at").note_at(path)
+    }
+
+    fn open_files(&self) -> Vec<PathBuf> {
+        recover_poison(self.lock(), "watcher::open_files::OpenNotes::open_files").files(|_| true)
     }
 }
 
@@ -444,6 +460,10 @@ pub struct NoOpenNotes;
 impl OpenNotes for NoOpenNotes {
     fn note_at(&self, _path: &Path) -> Option<String> {
         None
+    }
+
+    fn open_files(&self) -> Vec<PathBuf> {
+        Vec::new()
     }
 }
 
@@ -529,14 +549,17 @@ pub fn start_open_file_watcher(
                     Err(_) => break,
                 },
             };
-            let events = match result {
-                Ok(events) => events,
+            let messages = match result {
+                Ok(DebouncedEventBatch::Events(events)) => {
+                    deliveries.deliver(&events, Instant::now())
+                }
+                Ok(_) => deliveries.rescan(Instant::now()),
                 Err(e) => {
                     error!("open file watcher error: {:?}", e);
                     continue;
                 }
             };
-            for message in deliveries.deliver(&events, Instant::now()) {
+            for message in messages {
                 bus.emit(message);
             }
         }
@@ -593,6 +616,19 @@ impl OpenFileDeliveries {
             .into_iter()
             .map(|(_, event)| event)
             .collect()
+    }
+
+    /// What a platform that lost changes leaves to tell: every open file in a
+    /// folder this registry watches is looked at as if it had been named. The
+    /// notes watcher does the same for the folders it covers.
+    pub fn rescan(&mut self, now: Instant) -> Vec<JotraEvent> {
+        let events: Vec<DebouncedEvent> =
+            recover_poison(self.registry.lock(), "watcher::open_files::rescan")
+                .files(|coverage| matches!(coverage, Coverage::Own(_)))
+                .into_iter()
+                .map(|file| DebouncedEvent::new(file, DebouncedEventKind::Any))
+                .collect();
+        self.deliver(&events, now)
     }
 
     /// What one delivery tells the tabs it names, in order.
