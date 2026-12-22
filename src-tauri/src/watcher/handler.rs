@@ -9,10 +9,10 @@ use jotra_core::watcher::pending::{hold_window, PendingRemovals};
 use jotra_core::watcher::sighting::{FileSighting, LastSeen, DEFAULT_SIGHTING_TTL};
 use jotra_core::workspace::WorkspaceKind;
 use jotra_storage::paths::file_name_only;
-use notify::{RecommendedWatcher, RecursiveMode};
+use notify::{Config as NotifyConfig, RecommendedWatcher, RecursiveMode};
 use notify_debouncer_mini::{
     new_debouncer_opt, Config as DebounceConfig, DebounceEventResult, DebouncedEvent,
-    DebouncedEventKind, Debouncer,
+    DebouncedEventBatch, DebouncedEventKind, Debouncer,
 };
 use std::cell::RefCell;
 use std::collections::HashSet;
@@ -134,11 +134,19 @@ fn is_writs_own_write(
 type ChangesWatcher = ChangesOnly<RecommendedWatcher>;
 
 /// A debouncer over [`ChangesWatcher`] coalescing into `timeout`.
+///
+/// The backend's own config is passed because the debouncer's leaves out the
+/// close that ends a write, which is a change ([`super::changes_only`]).
 fn new_changes_debouncer(
     timeout: Duration,
     tx: mpsc::Sender<DebounceEventResult>,
 ) -> Result<Debouncer<ChangesWatcher>, notify::Error> {
-    new_debouncer_opt(DebounceConfig::default().with_timeout(timeout), tx)
+    new_debouncer_opt(
+        DebounceConfig::default()
+            .with_timeout(timeout)
+            .with_notify_config(NotifyConfig::default()),
+        tx,
+    )
 }
 
 /// Opaque owner of the file watcher's debouncer.
@@ -161,7 +169,17 @@ impl WatcherHandle {
             .iter()
             .map(|path| DebouncedEvent::new(path.clone(), DebouncedEventKind::Any))
             .collect();
-        self.deliveries.send(Ok(events)).map_err(|_| WatcherStopped)
+        self.send(DebouncedEventBatch::Events(events))
+    }
+
+    /// Hands the watcher's thread the notice a platform gives when it lost
+    /// changes and cannot name them.
+    pub fn deliver_rescan(&self) -> Result<(), WatcherStopped> {
+        self.send(DebouncedEventBatch::Rescan)
+    }
+
+    fn send(&self, batch: DebouncedEventBatch) -> Result<(), WatcherStopped> {
+        self.deliveries.send(Ok(batch)).map_err(|_| WatcherStopped)
     }
 }
 
@@ -226,9 +244,14 @@ pub fn start_file_watcher(
     std::thread::spawn(move || {
         while let Ok(result) = rx.recv() {
             match result {
-                Ok(events) => {
-                    for event in events {
-                        if let Some(domain_event) = reports.report(&event.path, Instant::now()) {
+                Ok(batch) => {
+                    let paths = match batch {
+                        DebouncedEventBatch::Events(events) => paths_of(events),
+                        // Changes were lost, so each file is looked at again.
+                        _ => reports.files().map(Path::to_path_buf).to_vec(),
+                    };
+                    for path in paths {
+                        if let Some(domain_event) = reports.report(&path, Instant::now()) {
                             bus.emit(domain_event);
                         }
                     }
@@ -292,6 +315,11 @@ impl ConfigFolderEvents {
         &self.folders
     }
 
+    /// The files the folders are watched for.
+    pub fn files(&self) -> [&Path; 3] {
+        [&self.config_path, &self.pending_path, &self.off_call_path]
+    }
+
     /// What one delivered `path` is worth saying, or nothing.
     pub fn report(&mut self, path: &Path, now: Instant) -> Option<JotraEvent> {
         let ttl = DEFAULT_IGNORE_TTL;
@@ -315,6 +343,10 @@ impl ConfigFolderEvents {
         })
         .or_else(|| report_off_call_event(path, &self.off_call_path, &mut self.seen, now))
     }
+}
+
+fn paths_of(events: Vec<DebouncedEvent>) -> Vec<PathBuf> {
+    events.into_iter().map(|event| event.path).collect()
 }
 
 fn parent_of(path: &Path) -> Result<PathBuf, std::io::Error> {
@@ -379,10 +411,9 @@ pub fn start_workspace_watcher(
                 },
             };
             match result {
-                Ok(events) => {
-                    let paths: Vec<PathBuf> = events.into_iter().map(|event| event.path).collect();
+                Ok(DebouncedEventBatch::Events(events)) => {
                     for domain_event in report_workspace_batch(
-                        &paths,
+                        &paths_of(events),
                         &root,
                         kind,
                         &mut budget,
@@ -392,6 +423,8 @@ pub fn start_workspace_watcher(
                         bus.emit(domain_event);
                     }
                 }
+                // Changes were lost, so nothing names what moved.
+                Ok(_) => bus.emit(workspace_swept(&root, None)),
                 Err(e) => {
                     error!("workspace watcher error: {:?}", e);
                 }
@@ -498,9 +531,14 @@ pub fn start_inbox_watcher(
     std::thread::spawn(move || {
         while let Ok(result) = rx.recv() {
             match result {
-                Ok(events) => {
-                    for event in events {
-                        if let Some(domain_event) = inbox.report(&event.path, Instant::now()) {
+                Ok(batch) => {
+                    let paths = match batch {
+                        DebouncedEventBatch::Events(events) => paths_of(events),
+                        // Changes were lost, so the folder says what arrived.
+                        _ => inbox.unreported(),
+                    };
+                    for path in paths {
+                        if let Some(domain_event) = inbox.report(&path, Instant::now()) {
                             bus.emit(domain_event);
                         }
                     }
@@ -525,6 +563,8 @@ pub fn start_inbox_watcher(
 pub struct InboxEvents {
     root: PathBuf,
     preexisting: std::collections::HashSet<PathBuf>,
+    /// The arrivals already announced, which a rescan does not announce again.
+    arrived: HashSet<PathBuf>,
     ignore_set: IgnoreSet,
     seen: LastSeen,
 }
@@ -537,6 +577,7 @@ impl InboxEvents {
         Self {
             root,
             preexisting,
+            arrived: HashSet::new(),
             ignore_set,
             seen: LastSeen::new(),
         }
@@ -547,9 +588,18 @@ impl InboxEvents {
         self.preexisting.len()
     }
 
+    /// The files the folder holds that were not there at the start and have
+    /// not been announced since, for when the platform lost changes.
+    pub fn unreported(&self) -> Vec<PathBuf> {
+        snapshot_files(&self.root)
+            .into_iter()
+            .filter(|path| !self.preexisting.contains(path) && !self.arrived.contains(path))
+            .collect()
+    }
+
     /// What one delivered path is worth saying, or nothing.
     pub fn report(&mut self, path: &Path, now: Instant) -> Option<JotraEvent> {
-        report_inbox_event(
+        let event = report_inbox_event(
             path,
             &self.root,
             &self.preexisting,
@@ -557,7 +607,9 @@ impl InboxEvents {
             &mut self.seen,
             DEFAULT_IGNORE_TTL,
             now,
-        )
+        )?;
+        self.arrived.insert(path.to_path_buf());
+        Some(event)
     }
 }
 
@@ -743,9 +795,10 @@ pub fn start_notes_watcher(
                 },
             };
             match result {
-                Ok(events) => {
+                Ok(DebouncedEventBatch::Events(events)) => {
                     deliveries.deliver(&events, Instant::now, |event| bus.emit(event));
                 }
+                Ok(_) => deliveries.rescan(Instant::now, |event| bus.emit(event)),
                 Err(e) => {
                     error!("notes watcher error: {:?}", e);
                 }
@@ -832,6 +885,25 @@ impl NotesDeliveries {
             );
             emit(notes_swept(&self.root));
         }
+    }
+
+    /// Emits what a platform that lost changes leaves to say: the folder is
+    /// swept, and every open note in it is looked at as if it had been named.
+    pub fn rescan(&mut self, now: impl FnMut() -> Instant, mut emit: impl FnMut(JotraEvent)) {
+        info!(
+            root = %file_name_only(&self.root.to_string_lossy()),
+            "changes in the notes folder were lost; sweeping"
+        );
+        let resolved = ignore_key_path(&self.root);
+        let open: Vec<DebouncedEvent> = self
+            .open_notes
+            .open_files()
+            .iter()
+            .filter_map(|file| file.strip_prefix(&resolved).ok())
+            .map(|rel| DebouncedEvent::new(self.root.join(rel), DebouncedEventKind::Any))
+            .collect();
+        self.deliver(&open, now, &mut emit);
+        emit(notes_swept(&self.root));
     }
 
     /// Emits what one delivery says, in order, each event classified at the
@@ -1601,6 +1673,10 @@ mod tests {
     impl OpenNotes for FixedNotes {
         fn note_at(&self, path: &Path) -> Option<String> {
             self.0.get(path).cloned()
+        }
+
+        fn open_files(&self) -> Vec<PathBuf> {
+            self.0.keys().cloned().collect()
         }
     }
 
