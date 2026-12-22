@@ -174,6 +174,16 @@ impl FoldedFilter {
         }
     }
 
+    /// The column that reads a row's fragment. SQLite 3.55 answers `snippet()`
+    /// with an out-of-memory error in a query with no `MATCH`, which has no
+    /// phrase to mark, so a scan reads the start of the text.
+    fn fragment_column(&self) -> &'static str {
+        match self.expression {
+            true => "snippet(files_folded, 1, ?4, ?5, ?6, ?3)",
+            false => "substr(y.content, 1, 8 * ?3)",
+        }
+    }
+
     /// The clause, its parameters numbered from `first`. A run too short for
     /// its trigrams is matched with `LIKE`, against the name or the text.
     fn clause(&self, first: usize) -> String {
@@ -210,12 +220,13 @@ fn folded_hits(
     let rows: Vec<(i64, String, Vec<u8>)> = {
         let mut stmt = conn.prepare_cached(&format!(
             "SELECT y.rowid, f.path,
-                    CAST(snippet(files_folded, 1, ?4, ?5, ?6, ?3) AS BLOB)
+                    CAST({} AS BLOB)
                FROM files_folded y
                JOIN files f ON f.rowid = y.rowid
               WHERE {}
               ORDER BY rank, y.rowid
               LIMIT ?1 OFFSET ?2",
+            filter.fragment_column(),
             filter.clause(7)
         ))?;
         let fixed: [&dyn rusqlite::ToSql; 6] = [

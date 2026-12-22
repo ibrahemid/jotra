@@ -259,6 +259,27 @@ fn the_platform_watcher_reports_a_new_file_in_the_workspace() {
     assert!(heard, "a file written into the workspace never arrived");
 }
 
+#[test]
+fn lost_changes_sweep_the_workspace() {
+    let dir = TempDir::new().unwrap();
+    let state = make_state(&dir);
+    let ws = TempDir::new().unwrap();
+    let rx = workspace_reports(&state);
+    let root = set_workspace_root_from_path(&state, ws.path()).expect("set root");
+
+    state
+        .workspace_watcher
+        .lock()
+        .unwrap()
+        .as_ref()
+        .expect("the workspace watcher")
+        .deliver_rescan()
+        .expect("the workspace watcher takes the rescan");
+
+    let sweep = format!("swept:{root}");
+    assert!(reports_through(&rx, |report| report == sweep).is_some());
+}
+
 /// The notes folder opened as the workspace lists what the notes walk reads:
 /// a note under `vendor/` is in the tree as it is in search and backlinks, and
 /// only what another tool keeps for itself is left out (RC-D4).
