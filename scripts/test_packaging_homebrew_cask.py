@@ -32,5 +32,12 @@ class CaskUrlTests(unittest.TestCase):
         )
 
 
+class CaskZapTests(unittest.TestCase):
+    def test_zap_trashes_the_login_item(self) -> None:
+        zap = CASK_PATH.read_text().split("  zap trash: [", 1)[1].split("]", 1)[0]
+
+        self.assertIn('"~/Library/LaunchAgents/Jotra.plist"', zap)
+
+
 if __name__ == "__main__":
     unittest.main()
