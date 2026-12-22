@@ -37,8 +37,6 @@ export interface ReadSink {
 export interface ChainReader {
   readonly resume: Resume;
   readonly ended: boolean;
-  /** The match a regexp cursor reading across lines turned down, which ends its chain. */
-  readonly stopped: { from: number; to: number } | null;
   /** The regular expression engine gave up on a match attempt, which ends the reading. */
   readonly failed: boolean;
   advance(sink: ReadSink): void;
@@ -152,7 +150,7 @@ export function makeWordTest(doc: Text, categorizer: Categorizer) {
   return (from: number, to: number, chunk: string, chunkStart: number): boolean => {
     let buf = chunk;
     let bufPos = chunkStart;
-    if (bufPos > from || bufPos + buf.length < to) {
+    if (bufPos >= from || bufPos + buf.length <= to) {
       bufPos = Math.max(0, from - 2);
       buf = doc.sliceString(bufPos, Math.min(doc.length, to + 2));
     }
@@ -924,11 +922,10 @@ function windowChunk(doc: Text, text: string, base: number): ChunkAt {
 const MATCH = 0;
 const MOVED = 1;
 const END = 2;
-const STOP = 3;
-const FAIL = 4;
-/** A match that was not taken, stepped over as a cursor reading by lines does. */
-const SKIPPED = 5;
-type Step = typeof MATCH | typeof MOVED | typeof END | typeof STOP | typeof FAIL | typeof SKIPPED;
+const FAIL = 3;
+/** A match that was not taken, stepped over as CodeMirror's cursors do. */
+const SKIPPED = 4;
+type Step = typeof MATCH | typeof MOVED | typeof END | typeof FAIL | typeof SKIPPED;
 
 /**
  * A regular expression read over one stretch of the document (a line, or the
@@ -1023,11 +1020,10 @@ class RegexRun {
     this.to = to;
     const next = this.charEnd(to + (from === to ? 1 : 0));
     if (this.flow) {
-      if (this.test && !this.test(from, to, match)) return STOP;
       this.pos = next;
       this.skipEmpty = true;
       this.size = window;
-      return MATCH;
+      return this.test && !this.test(from, to, match) ? SKIPPED : MATCH;
     }
     const taken = (from < to || from > this.pos || !this.skipEmpty) && (!this.test || this.test(from, to, match));
     this.pos = next;
@@ -1089,7 +1085,6 @@ class LineReader implements ChainReader {
   resume: Resume;
   ended = false;
   failed = false;
-  readonly stopped = null;
   private lines: TextIterator | null = null;
   private lineFrom = 0;
   private lineText: string | null = null;
@@ -1201,10 +1196,13 @@ class FlowRegexReader implements ChainReader {
   resume: Resume;
   ended = false;
   failed = false;
-  stopped: { from: number; to: number } | null = null;
   private readonly run: RegexRun;
+  private readonly reportsSpans: boolean;
+  private since: Resume;
 
   constructor(re: RegExp, test: RegexpTest | null, private readonly doc: Text, at: Resume, limits: ScanLimits) {
+    this.reportsSpans = test !== null;
+    this.since = at;
     this.run = new RegexRun(re, true, test, doc, limits);
     this.run.begin(0, doc.length, null, at);
     this.resume = at;
@@ -1220,16 +1218,16 @@ class FlowRegexReader implements ChainReader {
         return;
       }
       if (step === END) {
+        if (this.reportsSpans) sink.span(this.since, this.doc.length);
         this.ended = true;
         this.resume = { pos: this.doc.length + 1, skipEmpty: false };
         return;
       }
-      if (step === STOP) {
-        this.ended = true;
-        this.stopped = { from: run.from, to: run.to };
-        return;
-      }
       this.resume = { pos: run.pos, skipEmpty: run.skipEmpty };
+      if (this.reportsSpans) {
+        sink.span(this.since, step === MOVED ? run.pos : run.from);
+        if (step !== MOVED) this.since = this.resume;
+      }
       if (step === MATCH && !sink.match(run.from, run.to)) return;
       if (!sink.free(this.resume)) return;
     }
@@ -1240,7 +1238,6 @@ class FlowStringReader implements ChainReader {
   resume: Resume;
   ended = false;
   readonly failed = false;
-  readonly stopped = null;
 
   constructor(
     private readonly plan: StringPlan,
@@ -1298,7 +1295,6 @@ class CursorReader implements ChainReader {
   resume: Resume = { pos: 0, skipEmpty: false };
   ended = false;
   failed = false;
-  readonly stopped = null;
   private readonly cursor: ReturnType<SearchQuery["getCursor"]>;
 
   constructor(query: SearchQuery, state: EditorState) {
@@ -1333,8 +1329,11 @@ const chainStart = () => CHAIN_START;
 interface ChainRules {
   start(doc: Text): Resume;
   after(doc: Text, from: number, to: number): Resume;
-  /** A point between matches is one the chain stands at; otherwise only line starts are. */
-  gapsResume: boolean;
+  /**
+   * Which points between two matches the chain stands at: every one, line
+   * starts, or none but those the reader reports as spans.
+   */
+  gapsResume: "all" | "lineStarts" | "none";
   /**
    * `RegExpCursor` steps past an empty match it turns down right after a match
    * with CodeMirror's toCharEnd, so it never stands on the low surrogates
@@ -1357,7 +1356,8 @@ function stateAt(rules: ChainRules, doc: Text, prevFrom: number, prevTo: number,
     if (after.pos >= pos) return after.pos === pos ? after : null;
     if (rules.skipJumps && after.skipEmpty && pos < toCharEnd(doc, after.pos + 1)) return null;
   }
-  return rules.gapsResume || isLineStart(doc, pos) ? { pos, skipEmpty: false } : null;
+  const stands = rules.gapsResume === "all" || (rules.gapsResume === "lineStarts" && isLineStart(doc, pos));
+  return stands ? { pos, skipEmpty: false } : null;
 }
 
 function chainScanner(
@@ -1425,7 +1425,8 @@ export function createQueryScanner(
       const rules: ChainRules = {
         start: (doc) => ({ pos: toCharEnd(doc, 0), skipEmpty: true }),
         after: (doc, from, to) => ({ pos: toCharEnd(doc, to + (from === to ? 1 : 0)), skipEmpty: true }),
-        gapsResume: true,
+        // A match the word test turns down can cross a line's start.
+        gapsResume: query.wholeWord ? "none" : "all",
         skipJumps: false,
         pointStarts: false,
       };
@@ -1442,7 +1443,7 @@ export function createQueryScanner(
         return { pos, skipEmpty: pos === to };
       },
       // A match the word test turns down is stepped over, unseen by the count.
-      gapsResume: !query.wholeWord,
+      gapsResume: query.wholeWord ? "lineStarts" : "all",
       skipJumps: true,
       pointStarts: false,
     };
@@ -1460,7 +1461,7 @@ export function createQueryScanner(
   const rules: ChainRules = {
     start: chainStart,
     after: (_doc, _from, to) => ({ pos: to, skipEmpty: false }),
-    gapsResume: true,
+    gapsResume: "all",
     skipJumps: false,
     pointStarts: true,
   };

@@ -287,3 +287,30 @@ fn the_platform_watcher_hears_an_edit_after_jotra_s_own_config_write() {
         "an edit after Jotra renamed its own write over the config never reached the app"
     );
 }
+
+#[test]
+fn lost_changes_look_at_the_config_again() {
+    let data = TempDir::new().expect("data dir");
+    let config_path = data.path().join("config.toml");
+    std::fs::write(&config_path, b"[editor]\nfont_size = 14\n").expect("seed config");
+    let bus = Arc::new(EventBus::new());
+    let (tx, rx) = mpsc::channel();
+    bus.subscribe(move |event| {
+        let _ = tx.send(event.clone());
+    });
+    let watcher = start_file_watcher(
+        bus,
+        config_path.clone(),
+        pending_beside(&config_path),
+        create_ignore_set(),
+    )
+    .expect("start the config watcher");
+
+    watcher.deliver_rescan().expect("deliver the rescan");
+
+    let heard = rx.recv_timeout(DELIVERY_BOUND).expect("the config is read");
+    assert!(
+        matches!(heard, JotraEvent::ConfigChanged { .. }),
+        "{heard:?}"
+    );
+}
