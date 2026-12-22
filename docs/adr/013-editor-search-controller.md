@@ -89,8 +89,7 @@ text, while a match and its lookarounds stay within 4 KiB of where it starts
   after each match where the library's cursors do: `RegExpCursor` line by
   line, or, for a pattern the library reads as able to cross lines (one
   holding `\s`, `\W`, `\D`, `\n`, `\r` or `[^`), `MultilineRegExpCursor`
-  across them, down to its stop at the first match the whole-word test turns
-  down.
+  across them. Both step over a match the whole-word test turns down.
 - A literal query, a line over 64 KiB, and a query that crosses lines are
   read in windows of 64 KiB. For a regular expression a window also reaches
   4 KiB behind the search, and a match is taken only when it ends 4 KiB
