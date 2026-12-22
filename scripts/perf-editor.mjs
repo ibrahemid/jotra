@@ -22,8 +22,8 @@ import {
   findRate,
   formatValue,
   holdsWholeDocumentCalls,
-  IDLE_WINDOW_MS,
   idleTasks,
+  idleWindowLeft,
   maximum,
   median,
   overBudget,
@@ -384,7 +384,8 @@ async function runScenario(browser, base, scenario, options) {
       window.__harness.startKeys();
     });
     await page.keyboard.type(TYPED, { delay: 110 });
-    await page.waitForTimeout(IDLE_WINDOW_MS);
+    const landed = await page.evaluate(() => window.__harness.keysLanded());
+    await page.waitForTimeout(idleWindowLeft(landed.keys, landed.now));
     const typedKeys = await page.evaluate(() => window.__harness.stopKeys());
     const typing = keyMs(typedKeys);
     wholeDocument.typing = (await page.evaluate(() => window.__harness.stopRecording())).bigCalls;

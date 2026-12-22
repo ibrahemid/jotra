@@ -395,6 +395,14 @@ export function idleTasks(tasks, keys, windowMs = IDLE_WINDOW_MS) {
   return filterTasksStartedIn(tasks, from, from + windowMs);
 }
 
+// How long the driver still waits at `now`, on the page's clock, for the
+// window after the last key to close.
+export function idleWindowLeft(keys, now, windowMs = IDLE_WINDOW_MS) {
+  const last = keys.at(-1);
+  if (!last) return windowMs;
+  return Math.max(0, last.at + last.ms + windowMs - now);
+}
+
 export function overBudget(scenarioId, measured, budgets = BUDGETS) {
   const budget = budgets[scenarioId];
   if (!budget) return [`${scenarioId} has no budget`];

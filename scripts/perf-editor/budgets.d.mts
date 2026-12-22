@@ -80,6 +80,11 @@ export function idleTasks(
   keys: readonly { at: number; ms: number }[],
   windowMs?: number,
 ): LongTask[] | null;
+export function idleWindowLeft(
+  keys: readonly { at: number; ms: number }[],
+  now: number,
+  windowMs?: number,
+): number;
 export function overBudget(
   scenarioId: string,
   measured: Measurements,
