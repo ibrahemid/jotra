@@ -92,6 +92,21 @@ class PerfGateTests(unittest.TestCase):
         self.assertRegex(result.stdout, r"^FAIL perf\s+\d+s  log: ")
         self.assertEqual(len(self.recorded()), 1)
 
+    def test_the_command_line_tests_run_apart_from_the_app_build(self) -> None:
+        result = self.gate("test")
+
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(
+            [line.split(" ", 2)[2] for line in self.recorded()],
+            ["test --workspace --exclude jotra-cli --quiet", "test -p jotra-cli --quiet"],
+        )
+
+    def test_a_failed_workspace_test_still_runs_the_command_line_tests(self) -> None:
+        result = self.gate("test", fail_tool="cargo")
+
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(len(self.recorded()), 2)
+
     def test_perf_is_not_in_the_default_set(self) -> None:
         result = self.gate()
 

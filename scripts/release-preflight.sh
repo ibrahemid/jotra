@@ -115,8 +115,11 @@ cargo deny --locked check advisories bans licenses sources
 step "2/10 cargo fmt --all --check"
 cargo fmt --all --check
 
+# Building the app copies the staged release sidecar over target/debug/jotra, so
+# the tests that run that binary go on their own.
 step "3/10 cargo test --workspace --locked"
-cargo test --workspace --locked
+cargo test --workspace --exclude jotra-cli --locked
+cargo test -p jotra-cli --locked
 
 step "4/10 cargo clippy --workspace --locked -- -D warnings"
 cargo clippy --workspace --locked -- -D warnings
