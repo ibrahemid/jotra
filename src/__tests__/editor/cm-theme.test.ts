@@ -1,7 +1,10 @@
 import { describe, it, expect } from "vitest";
+import { Compartment, EditorState } from "@codemirror/state";
+import { EditorView } from "@codemirror/view";
 import { tags as t } from "@lezer/highlight";
 import {
   JOTRA_HIGHLIGHT_SPECS,
+  editorFontSizeTheme,
   jotraCodeFace,
   jotraThemeSpec,
 } from "../../components/Editor/cm-theme";
@@ -148,6 +151,36 @@ describe("the editor theme", () => {
       const color = (spec as { color?: string }).color;
       if (color === undefined) continue;
       expect(color, color).toMatch(/^var\(--jotra-[a-z-]+\)$/);
+    }
+  });
+
+  it("carries the editor font size as a theme of its own, one per size", () => {
+    expect(editorFontSizeTheme(18)).toBe(editorFontSizeTheme(18));
+    expect(editorFontSizeTheme(18)).not.toBe(editorFontSizeTheme(19));
+
+    const size = new Compartment();
+    const view = new EditorView({
+      parent: document.body,
+      state: EditorState.create({ extensions: [size.of(editorFontSizeTheme(18))] }),
+    });
+    try {
+      const rules = () =>
+        Array.from(document.styleSheets)
+          .flatMap((sheet) => Array.from(sheet.cssRules))
+          .map((rule) => rule.cssText)
+          .filter((text) => text.includes("--jotra-editor-font-size"));
+      const classesAt18 = view.dom.className;
+      expect(rules().some((text) => text.includes("18px"))).toBe(true);
+
+      view.dispatch({ effects: size.reconfigure(editorFontSizeTheme(19)) });
+      const classesAt19 = view.dom.className;
+      expect(classesAt19).not.toBe(classesAt18);
+      expect(rules().some((text) => text.includes("19px"))).toBe(true);
+
+      view.dispatch({ effects: size.reconfigure(editorFontSizeTheme(18)) });
+      expect(view.dom.className).toBe(classesAt18);
+    } finally {
+      view.destroy();
     }
   });
 });

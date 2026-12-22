@@ -1,3 +1,4 @@
+import type { Extension } from "@codemirror/state";
 import { EditorView } from "@codemirror/view";
 import { HighlightStyle } from "@codemirror/language";
 import { tags as t } from "@lezer/highlight";
@@ -143,6 +144,24 @@ export const jotraThemeLight = EditorView.theme(jotraThemeSpec, { dark: false })
 
 export function editorThemeFor(polarity: ThemePolarity) {
   return polarity === "light" ? jotraThemeLight : jotraThemeDark;
+}
+
+// CodeMirror mounts a theme's rules once and keeps them, so each size is built
+// once and reused.
+const fontSizeThemes = new Map<number, Extension>();
+
+/**
+ * The editor font size as a theme. CodeMirror reads its line heights again
+ * when a theme changes, and not when a custom property changes under a
+ * document shorter than the pane, whose content box keeps its height.
+ */
+export function editorFontSizeTheme(size: number): Extension {
+  let theme = fontSizeThemes.get(size);
+  if (!theme) {
+    theme = EditorView.theme({ "&": { "--jotra-editor-font-size": `${size}px` } });
+    fontSizeThemes.set(size, theme);
+  }
+  return theme;
 }
 
 /**
