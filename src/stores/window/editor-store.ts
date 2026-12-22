@@ -1526,7 +1526,18 @@ export function createEditorStore(options: EditorStoreOptions = {}) {
     const offer = slot.tierOffer();
     if (offer === null) return;
     slot.setTierOffer(null);
+    if (savesAsChanges(offer.mode)) recordSavedText(offer.bufferId);
     setTierSwitch({ ...offer, seq: ++tierSeq });
+  }
+
+  // A note's saves went whole in the tier it leaves, so autosave holds no base
+  // for it. The text its file is known to hold becomes that base, and the
+  // first save in the new tier sends the changes since it.
+  function recordSavedText(id: string) {
+    const record = noteHashes().get(id);
+    const saved = viewed.get(id)?.saved ?? null;
+    if (saved === null || record?.diskHash === undefined || record.openInFlight === true) return;
+    if (!savesAreHeld(id)) recordOpenedText(id, saved, record.diskHash);
   }
 
   /**

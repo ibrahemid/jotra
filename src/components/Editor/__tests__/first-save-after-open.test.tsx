@@ -63,7 +63,7 @@ const mockedWhole = vi.mocked(saveBufferContent);
 const mockedChanges = vi.mocked(saveBufferChanges);
 const mockedDiskState = vi.mocked(noteDiskState);
 
-function big(): BufferDocument {
+function big(sizeBytes = 6 * 1024 * 1024): BufferDocument {
   return {
     id: "F1",
     title: "big.log",
@@ -78,7 +78,7 @@ function big(): BufferDocument {
     updated_at: new Date().toISOString(),
     closed_at: null,
     read_only: false,
-    size_bytes: 6 * 1024 * 1024,
+    size_bytes: sizeBytes,
     line_ending: "lf",
     encoding: "UTF-8",
   };
@@ -92,9 +92,9 @@ async function flushMicrotasks(n = 30) {
   for (let i = 0; i < n; i++) await Promise.resolve();
 }
 
-async function mount(): Promise<{ view: EditorView; win: WindowState }> {
+async function mount(sizeBytes?: number): Promise<{ view: EditorView; win: WindowState }> {
   const EditorInstance = (await import("../EditorInstance")).default;
-  const [buffer] = createSignal(big());
+  const [buffer] = createSignal(big(sizeBytes));
   let win: WindowState | null = null;
   function Capture() {
     win = useWindow();
@@ -221,6 +221,48 @@ describe("EditorInstance: the first save after the open", () => {
     expect((await win.editor.flushAutosave("F1")).ok).toBe(true);
 
     expect(mockedChanges).not.toHaveBeenCalled();
+    expect(h.file).toBe(view.state.doc.sliceString(0));
+  });
+
+  it("sends only the change after a note its saves wrote whole moves to the large tier", async () => {
+    h.file = "a small note\n";
+    const { view, win } = await mount(13);
+    expect(win.editor.largeFileMode()).toBeNull();
+    view.dispatch({
+      changes: { from: view.state.doc.length, insert: "pasted line of text\n".repeat(280_000) },
+      userEvent: "input.paste",
+    });
+    expect((await win.editor.flushAutosave("F1")).ok).toBe(true);
+    expect(mockedWhole).toHaveBeenCalledTimes(1);
+    const base = h.digestOf(h.file);
+
+    win.editor.acceptTierOffer();
+    await flushMicrotasks();
+    expect(win.editor.largeFileMode()?.kind).toBe("LargeFile");
+    type(view, 3, "typed");
+    expect((await win.editor.flushAutosave("F1")).ok).toBe(true);
+
+    expect(mockedWhole).toHaveBeenCalledTimes(1);
+    expect(mockedChanges).toHaveBeenCalledTimes(1);
+    expect(mockedChanges.mock.calls[0][1]).toBe(base);
+    expect(h.file).toBe(view.state.doc.sliceString(0));
+  });
+
+  it("writes the document as it stands when the note moves tier after a save that failed", async () => {
+    h.file = "a small note\n";
+    const { view, win } = await mount(13);
+    mockedWhole.mockRejectedValueOnce("ERR_WRITE_FAILED: the disk would not take the write");
+    view.dispatch({
+      changes: { from: view.state.doc.length, insert: "pasted line of text\n".repeat(280_000) },
+      userEvent: "input.paste",
+    });
+    expect((await win.editor.flushAutosave("F1")).ok).toBe(false);
+
+    win.editor.acceptTierOffer();
+    await flushMicrotasks();
+    type(view, 3, "typed");
+    expect((await win.editor.flushAutosave("F1")).ok).toBe(true);
+
     expect(h.file).toBe(view.state.doc.sliceString(0));
   });
 });
