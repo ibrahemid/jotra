@@ -15,16 +15,16 @@
     "test:dist": "vitest run --config vitest.dist.config.ts"
   },
   "dependencies": {
-    "@astrojs/sitemap": "^3.7.6",
-    "astro": "^7.4.13"
+    "@astrojs/sitemap": "^3.7.7",
+    "astro": "^7.4.14"
   },
   "devDependencies": {
     "@astrojs/check": "^0.9.12",
-    "entities": "8.1.0",
-    "sharp": "0.35.5",
+    "entities": "9.0.0",
+    "sharp": "0.35.6",
     "typescript": "^6.0.3",
     "ultrahtml": "1.7.0",
-    "vitest": "^5.1.1"
+    "vitest": "^5.1.2"
   },
   "pnpm": {
     "overrides": {

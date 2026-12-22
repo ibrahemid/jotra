@@ -1470,6 +1470,17 @@ impl OpenNotes for OpenTabs<'_> {
             (resolved == wanted).then_some(doc.id)
         })
     }
+
+    fn open_files(&self) -> Vec<PathBuf> {
+        let store = self.0.lock_store();
+        let rows = store
+            .list_by_status(jotra_core::buffer::document::BufferStatus::Active)
+            .unwrap_or_default();
+        rows.into_iter()
+            .filter_map(|doc| doc.source_path)
+            .map(|source| crate::watcher::handler::ignore_key_path(Path::new(&source)))
+            .collect()
+    }
 }
 
 /// Re-blesses the source paths of every open tab, returning how many.
