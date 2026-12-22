@@ -10,7 +10,7 @@ import { defaultKeymap, history, historyKeymap, indentWithTab } from "@codemirro
 import { syntaxHighlighting, bracketMatching, indentOnInput } from "@codemirror/language";
 import { closeBrackets, closeBracketsKeymap } from "@codemirror/autocomplete";
 import { search, highlightSelectionMatches } from "@codemirror/search";
-import { editorThemeFor, jotraCodeFace, jotraHighlight } from "./cm-theme";
+import { editorFontSizeTheme, editorThemeFor, jotraCodeFace, jotraHighlight } from "./cm-theme";
 import { themeStore } from "../../stores/global/theme";
 import { isMarkdownBuffer } from "../../lib/content-type";
 import { markdownInlineExtension } from "../../editor/markdown-typography";
@@ -213,6 +213,7 @@ export default function EditorInstance(props: Props) {
   let lastDetectLen = 0;
   const languageCompartment = new Compartment();
   const themeCompartment = new Compartment();
+  const fontSizeCompartment = new Compartment();
   const typographyCompartment = new Compartment();
   const codeFaceCompartment = new Compartment();
   const codeChromeCompartment = new Compartment();
@@ -679,6 +680,7 @@ export default function EditorInstance(props: Props) {
         indentWithTab,
       ]),
       themeCompartment.of(editorThemeFor(themeStore.polarity())),
+      fontSizeCompartment.of(editorFontSizeTheme(editorZoom.fontSize())),
       wrapCompartment.of(lineWrappingFor(configStore.config().editor.word_wrap, features.wrap)),
       indentationCompartment.of(indentationFor(configStore.config().editor.tab_size)),
       measureCompartment.of(measureExtension(configStore.config().editor, langId, mode)),
@@ -943,6 +945,7 @@ export default function EditorInstance(props: Props) {
         directionCompartment.reconfigure(features.direction ? autoTextDirection : []),
         placeholderCompartment.reconfigure(placeholderFor(markdown, mode)),
         themeCompartment.reconfigure(editorThemeFor(themeStore.polarity())),
+        fontSizeCompartment.reconfigure(editorFontSizeTheme(editorZoom.fontSize())),
         readOnlyCompartment.reconfigure(
           mode.kind === "Binary" ? [EditorState.readOnly.of(true), EditorView.editable.of(false)] : [],
         ),
@@ -1636,10 +1639,16 @@ export default function EditorInstance(props: Props) {
     { defer: true },
   ));
 
-  // The font size lands through CSS at once, and the editor measures again
-  // only when its ResizeObserver fires a frame later, so the cursor and the
-  // selection paint at the old size for that frame. Measure in this frame.
-  createEffect(on(editorZoom.fontSize, () => view?.requestMeasure(), { defer: true }));
+  // The size reaches the view as a theme. A note shorter than the pane keeps
+  // its content box height at every size, and CodeMirror then reads its line
+  // heights again only for a theme change, not for a requested measure.
+  createEffect(on(
+    editorZoom.fontSize,
+    (size) => {
+      view?.dispatch({ effects: fontSizeCompartment.reconfigure(editorFontSizeTheme(size)) });
+    },
+    { defer: true },
+  ));
 
   onCleanup(() => {
     loadTicket += 1;
