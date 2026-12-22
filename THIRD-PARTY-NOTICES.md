@@ -29,7 +29,7 @@ Each block is one distinct licence text and the crates it covers. Crates offerin
 
 ### Apache-2.0
 
-audio-codec-algorithms 0.8.1, constant_time_eq 0.6.1, dunce 1.0.5, rmcp 3.13.0, rmcp-macros 3.16.0, sync_wrapper 1.0.2
+audio-codec-algorithms 0.8.1, constant_time_eq 0.6.1, dunce 1.0.5, rmcp 3.14.0, rmcp-macros 3.16.0, sync_wrapper 1.0.2
 
 ```
 Apache License
@@ -7817,7 +7817,7 @@ DEALINGS IN THE SOFTWARE.
 
 ### MIT
 
-tracing 0.1.44, tracing-appender 0.2.5, tracing-attributes 0.1.31, tracing-core 0.1.36, tracing-log 0.2.0, tracing-subscriber 0.3.23
+tracing 0.1.45, tracing-appender 0.2.5, tracing-attributes 0.1.32, tracing-core 0.1.36, tracing-log 0.2.0, tracing-subscriber 0.3.24
 
 ```
 Copyright (c) 2019 Tokio Contributors
