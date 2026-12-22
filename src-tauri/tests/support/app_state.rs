@@ -161,7 +161,7 @@ impl AppStateBuilder {
             notes_root: RwLock::new(notes_root),
             first_run: false,
             first_run_finished: AtomicBool::new(false),
-            menu_apps: Mutex::new(None),
+            menu_plan: Mutex::new(None),
             retitle_watch: Arc::new(jotra_tauri_lib::first_run::RetitleWatch::new()),
             notes_root_fallback: RwLock::new(self.notes_root_fallback),
             watcher_ignore: create_ignore_set(),
