@@ -463,30 +463,47 @@ fn an_unterminated_attribute_cannot_hide_a_later_navigation() {
     }
 }
 
+/// The quickest of three readings of `html`, so a pause in one does not count.
+fn quickest_reading(html: &str) -> std::time::Duration {
+    (0..3)
+        .map(|_| {
+            let started = std::time::Instant::now();
+            let out = disarm_frame_navigations(html);
+            let took = started.elapsed();
+            assert!(out.len() >= html.len());
+            took
+        })
+        .min()
+        .expect("three readings")
+}
+
 #[test]
 fn overlapping_candidates_are_read_in_linear_time() {
     // Every candidate opens an attribute the next one sits inside, so reading
-    // each tag on its own would read to the end of the text every time.
-    let documents = [
-        "<iframe title=\"".repeat(200_000),
-        "<iframe title=\"<iframe title='".repeat(100_000) + "\" src=http://leak.example/>",
-        "<meta http-equiv=".repeat(200_000) + "refresh>",
-        "<frame/src=".repeat(200_000) + ">",
-        "<iframe src=a ".repeat(200_000) + ">",
-        "<iframe </src \n".repeat(200_000),
-        format!("<iframe </src{}=x>", " ".repeat(1_000_000)),
+    // each tag on its own would read to the end of the text every time, and
+    // eight times the text would take sixty-four times as long.
+    const SMALL: usize = 12_500;
+    const GROWTH: usize = 8;
+    const MOST_GROWTH: u32 = 24;
+    let documents: [fn(usize) -> String; 7] = [
+        |n| "<iframe title=\"".repeat(n),
+        |n| "<iframe title=\"<iframe title='".repeat(n / 2) + "\" src=http://leak.example/>",
+        |n| "<meta http-equiv=".repeat(n) + "refresh>",
+        |n| "<frame/src=".repeat(n) + ">",
+        |n| "<iframe src=a ".repeat(n) + ">",
+        |n| "<iframe </src \n".repeat(n),
+        |n| format!("<iframe </src{}=x>", " ".repeat(5 * n)),
     ];
-    for html in &documents {
-        let started = std::time::Instant::now();
-        let out = disarm_frame_navigations(html);
+    for (index, document) in documents.iter().enumerate() {
+        let small = quickest_reading(&document(SMALL));
+        let large = quickest_reading(&document(SMALL * GROWTH));
         assert!(
-            started.elapsed() < std::time::Duration::from_secs(5),
-            "took {:?}",
-            started.elapsed()
+            large < small * MOST_GROWTH,
+            "document {index}: {small:?} grew to {large:?}"
         );
-        assert!(out.len() >= html.len());
     }
-    let out = disarm_frame_navigations(&documents[1]);
+    let html = documents[1](SMALL * GROWTH);
+    let out = disarm_frame_navigations(&html);
     assert!(out.ends_with("\" data-jotra-blocked-src=http://leak.example/>"));
 }
 
