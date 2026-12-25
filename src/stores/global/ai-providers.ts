@@ -36,9 +36,10 @@ export function groupProviders(rows: readonly AiProviderInfo[]): ProviderGrouped
   })).filter((entry) => entry.providers.length > 0);
 }
 
-// Singleton state — Jotra is single-window. The table is data Rust owns and it
-// does not change while the app runs, so it is fetched once and read
-// synchronously afterwards by the picker, the probe and `connectionDisplay`.
+// Singleton state — Jotra is single-window. The table is data Rust owns, so it
+// is fetched once and read synchronously afterwards by the picker, the probe
+// and `connectionDisplay`. Only the on-device row can change while the app
+// runs: a machine without it is still shown the row while it is configured.
 function createAiProvidersStore() {
   const [rows, setRows] = createSignal<AiProviderInfo[]>([]);
   let inFlight: Promise<void> | null = null;
@@ -62,6 +63,16 @@ function createAiProvidersStore() {
     await inFlight;
   }
 
+  /** Reads the table again, keeping the rows shown when that fails. */
+  async function refresh(): Promise<void> {
+    if (inFlight) await inFlight;
+    try {
+      setRows(await aiProviders());
+    } catch {
+      return;
+    }
+  }
+
   function byId(id: string): AiProviderInfo | null {
     return rows().find((row) => row.id === id) ?? null;
   }
@@ -70,6 +81,7 @@ function createAiProvidersStore() {
     rows,
     grouped: () => groupProviders(rows()),
     load,
+    refresh,
     byId,
     /** The group a provider id belongs to, or `null` while the table is
      * unloaded or the id is not in it. */
