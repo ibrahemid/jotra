@@ -32,6 +32,8 @@ cask "jotra" do
     "~/Library/Caches/com.writ.editor",
     "~/Library/Caches/jotra",
     "~/Library/Caches/writ",
+    "~/Library/LaunchAgents/Jotra.plist",
+    "~/Library/LaunchAgents/Writ.plist",
     "~/Library/Logs/jotra",
     "~/Library/Logs/writ",
     "~/Library/Preferences/com.writ.editor.plist",

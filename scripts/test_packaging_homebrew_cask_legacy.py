@@ -38,6 +38,7 @@ class LegacyCaskTests(unittest.TestCase):
                 with self.subTest(folder=folder, name=name):
                     self.assertIn(f"~/Library/{folder}/{name}", trash)
         self.assertIn("~/Library/Preferences/com.writ.editor.plist", trash)
+        self.assertIn("~/Library/LaunchAgents/Writ.plist", trash)
 
     def test_the_tap_renames_the_old_cask_to_the_new_one(self) -> None:
         self.assertEqual(json.loads(RENAMES_PATH.read_text()), {"writ": "jotra"})
