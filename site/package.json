@@ -29,7 +29,8 @@
   "pnpm": {
     "overrides": {
       "esbuild@<0.28.1": "^0.28.1",
-      "@astrojs/astro2tsx@<0.1.4": "0.1.4"
+      "@astrojs/astro2tsx@<0.1.4": "0.1.4",
+      "css-select>domutils": "^4.1.0"
     },
     "auditConfig": {
       "ignoreGhsas": [
