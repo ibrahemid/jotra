@@ -83,13 +83,23 @@ perf_gate() {
     && JOTRA_PERF_GATE=1 node scripts/perf-editor.mjs
 }
 
+# Building the app copies the staged sidecar over target/debug/jotra, so the
+# tests that run that binary go on their own, after cargo puts its build back.
+# shellcheck disable=SC2329
+test_gate() {
+  local rc=0
+  cargo test --workspace --exclude jotra-cli --quiet || rc=1
+  cargo test -p jotra-cli --quiet || rc=1
+  return $rc
+}
+
 GATES=("$@")
 [ ${#GATES[@]} -eq 0 ] && GATES=(fmt test clippy tsc build)
 
 for g in "${GATES[@]}"; do
   case "$g" in
     fmt)    run_gate fmt cargo fmt --all --check ;;
-    test)   run_gate test cargo test --workspace --quiet ;;
+    test)   run_gate test test_gate ;;
     clippy) run_gate clippy cargo clippy --workspace --all-targets --quiet -- -D warnings ;;
     tsc)    run_gate tsc npx tsc --noEmit ;;
     build)  run_gate build pnpm build ;;
