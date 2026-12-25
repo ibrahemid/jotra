@@ -50,6 +50,7 @@ CHECK_DEADLINES = {
 }
 UPGRADE_CHECKS_DEADLINES = {"plan": 5, "build": 90, **CHECK_DEADLINES}
 INTEL_MACOS = "macos-15-intel"
+CI_MACOS = "macos-15"
 PREVIOUS_RELEASE_LINES = (
     "GH_TOKEN: ${{ github.token }}",
     "SOURCE_REPOSITORY_ID: '1278853784'",
@@ -915,8 +916,12 @@ class UpgradeChecksWorkflowTests(unittest.TestCase):
                 self.assertEqual(job_field(self.release[name], "timeout-minutes"), str(minutes))
                 self.assertLessEqual(minutes, 30)
 
-    def test_the_macos_legs_run_on_the_intel_label_ci_uses(self) -> None:
-        self.assertIn(f"          - os: {INTEL_MACOS}\n", CI.read_text())
+    def test_the_ci_macos_legs_and_the_dns_step_name_one_label(self) -> None:
+        ci = CI.read_text()
+        self.assertEqual(ci.count(f"          - os: {CI_MACOS}\n            label: macOS\n"), 2)
+        self.assertEqual(re.findall(r"matrix\.os == '(macos[^']*)'", ci), [CI_MACOS])
+
+    def test_the_macos_legs_run_on_the_intel_label(self) -> None:
         build = self.jobs["build"]
         self.assertEqual(job_field(build, "runs-on"), "${{ matrix.runner }}")
         for selector, runner in (("macos-latest", INTEL_MACOS), ("windows-latest", "windows-latest"), ("ubuntu-22.04", "ubuntu-22.04")):
