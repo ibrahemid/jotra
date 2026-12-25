@@ -17,6 +17,7 @@ import {
   holdsWholeDocumentCalls,
   IDLE_WINDOW_MS,
   idleTasks,
+  idleWindowLeft,
   maximum,
   median,
   middle,
@@ -112,6 +113,13 @@ describe("editor perf gate window after typing", () => {
     const saveAt102 = { start: 1_212, duration: 54 };
     const late = { start: 1_130 + IDLE_WINDOW_MS, duration: 70 };
     expect(idleTasks([lastKey, saveAt102, late], keys)).toEqual([saveAt102]);
+  });
+
+  it("is waited out from the last key's frame, not from the driver's next call", () => {
+    expect(idleWindowLeft(keys, 1_130)).toBe(IDLE_WINDOW_MS);
+    expect(idleWindowLeft(keys, 1_530)).toBe(IDLE_WINDOW_MS - 400);
+    expect(idleWindowLeft(keys, 1_131 + IDLE_WINDOW_MS)).toBe(0);
+    expect(idleWindowLeft([], 1_530)).toBe(IDLE_WINDOW_MS);
   });
 
   it("has no window when no key was recorded", () => {

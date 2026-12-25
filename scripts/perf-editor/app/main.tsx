@@ -499,6 +499,13 @@ function stopKeys(): KeySample[] {
   return keySamples.slice();
 }
 
+// The keys recorded so far once the last one's frame has landed, and the page's
+// clock then.
+async function keysLanded(): Promise<{ keys: KeySample[]; now: number }> {
+  await new Promise<void>((resolve) => requestAnimationFrame(() => setTimeout(resolve, 0)));
+  return { keys: keySamples.slice(), now: performance.now() };
+}
+
 async function waitViewportAtEnd(timeoutMs: number): Promise<number | null> {
   const view = activeWindow().editor.getView();
   if (!view) return null;
@@ -648,6 +655,7 @@ Object.assign(window, {
     focusEditor,
     startKeys,
     stopKeys,
+    keysLanded,
     waitViewportAtEnd,
     findStatus,
     waitFindSettled,
