@@ -98,7 +98,7 @@ mod imp {
             let config = recover_poison(state.config.lock(), "app_menu::redraw");
             MenuPlan::new(MenuPlatform::Mac, &config.apps_on(), &config.keybindings)
         };
-        let mut drawn = recover_poison(state.menu_apps.lock(), "app_menu::redraw");
+        let mut drawn = recover_poison(state.menu_plan.lock(), "app_menu::redraw");
         if drawn.as_ref() == Some(&plan) {
             return;
         }
