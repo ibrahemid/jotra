@@ -379,6 +379,19 @@ pub fn resolve_proposal_path<'a>(
     resolve_named(named, context).ok()
 }
 
+/// The one attached note whose name is the `path` value exactly as written,
+/// its character references left alone.
+///
+/// An earlier turn spells a name plainly, so a name that itself holds a
+/// reference (`a&amp;b.md`) can come back without the escape the prompt gives
+/// it, and undoing that reference names no note.
+fn shown_as_written<'a>(info: &str, context: &'a [AttachedNote]) -> Option<&'a AttachedNote> {
+    let written = attribute(info, "path")?;
+    one_note(context, &mut false, |note| {
+        note.prompt_path == written || note.path == written
+    })
+}
+
 /// Reads every proposal a reply carries, and what became of the rest.
 ///
 /// A block naming a note that is not in `context` is dropped rather than
@@ -438,7 +451,9 @@ pub fn parse_proposals(reply: &str, context: &[AttachedNote], truncated: bool) -
             });
             continue;
         }
-        match resolve_named(&named, context) {
+        let resolved = resolve_named(&named, context)
+            .or_else(|reason| shown_as_written(opening.info, context).ok_or(reason));
+        match resolved {
             Ok(note) if parsed.proposals.iter().any(|held| held.path == note.path) => {
                 parsed.dropped.push(DroppedProposal {
                     named,

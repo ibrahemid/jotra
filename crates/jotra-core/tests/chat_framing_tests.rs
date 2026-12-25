@@ -201,3 +201,23 @@ fn a_name_copied_back_with_a_bare_ampersand_still_reads_as_that_note() {
     let opening = "```jotra-proposal path=\"R&D.md\" summary=\"Tidy\"";
     assert_eq!(proposal_named(&context, opening).as_deref(), Some("R&D.md"));
 }
+
+#[test]
+fn a_name_holding_a_reference_is_found_written_plainly_or_escaped() {
+    let context = vec![note("a&amp;b.md", "Old.\n")];
+    for written in ["a&amp;b.md", "a&amp;amp;b.md"] {
+        let opening = format!("```jotra-proposal path=\"{written}\" summary=\"Tidy\"");
+        assert_eq!(
+            proposal_named(&context, &opening).as_deref(),
+            Some("a&amp;b.md"),
+            "{written}"
+        );
+    }
+}
+
+#[test]
+fn a_written_name_reads_as_the_note_its_references_spell_first() {
+    let context = vec![note("a&amp;b.md", "Old.\n"), note("a&b.md", "Old.\n")];
+    let opening = "```jotra-proposal path=\"a&amp;b.md\" summary=\"Tidy\"";
+    assert_eq!(proposal_named(&context, opening).as_deref(), Some("a&b.md"));
+}
