@@ -163,7 +163,7 @@ pub struct AppState {
     pub first_run_finished: AtomicBool,
     /// The plan (apps that are on, saved chords) the macOS menu bar was last
     /// drawn with, `None` before the first draw ([`crate::app_menu::sync`]).
-    pub menu_apps: Mutex<Option<crate::menu::MenuPlan>>,
+    pub menu_plan: Mutex<Option<crate::menu::MenuPlan>>,
     /// What has happened to each note Jotra minted and has not yet retitled
     /// from its first line.
     pub retitle_watch: Arc<crate::first_run::RetitleWatch>,
@@ -592,7 +592,7 @@ impl AppState {
             notes_root: RwLock::new(notes_root),
             first_run,
             first_run_finished: AtomicBool::new(false),
-            menu_apps: Mutex::new(None),
+            menu_plan: Mutex::new(None),
             retitle_watch: Arc::new(crate::first_run::RetitleWatch::new()),
             notes_root_fallback: RwLock::new(notes_root_fallback),
             watcher_ignore,

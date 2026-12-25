@@ -269,12 +269,22 @@ fn folded_hits(
                 None => (fragment, None),
             },
         };
-        let fragment = original_fragment(conn, rowid, line, terms)?.unwrap_or(fragment);
+        let fragment = match is_match_without_a_line(&fragment, line) {
+            true => fragment,
+            false => original_fragment(conn, rowid, line, terms)?.unwrap_or(fragment),
+        };
         let mut hit = fragment.into_hit(file_name_of(&path), line, terms);
         hit.path = Some(path);
         hits.push(hit);
     }
     Ok(hits)
+}
+
+/// Whether `fragment` marks a match the folded text could not place on a line.
+/// The note's opening would stand in for it without the mark, so the folded
+/// fragment is the one to show.
+fn is_match_without_a_line(fragment: &MarkedFragment, line: Option<u32>) -> bool {
+    line.is_none() && fragment.first_match().is_some()
 }
 
 /// The fragment a folded hit shows, cut from the note's text as the word index
@@ -1031,5 +1041,28 @@ impl NotesIndex<'_> {
     /// resolved and the heading unreported: the note still opens.
     pub fn heading_line(&self, path: &str, slug: &str) -> StorageResult<Option<u32>> {
         heading_line(self.conn, path, slug)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_marked_fragment_with_no_line_is_kept_over_the_opening() {
+        let marked = MarkedFragment::read(
+            &[
+                b"a ".as_slice(),
+                &[FRAGMENT_MATCH_OPEN],
+                b"word",
+                &[FRAGMENT_MATCH_CLOSE],
+            ]
+            .concat(),
+        );
+        let unmarked = MarkedFragment::read(b"a word");
+
+        assert!(is_match_without_a_line(&marked, None));
+        assert!(!is_match_without_a_line(&marked, Some(1)));
+        assert!(!is_match_without_a_line(&unmarked, None));
     }
 }

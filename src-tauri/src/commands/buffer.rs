@@ -1289,6 +1289,14 @@ pub fn reindex_pending_now(state: &AppState) {
     }
 }
 
+/// Reindexes every note still waiting as the app quits, each file read with the
+/// store released. Nothing is announced: no listener outlives the quit.
+pub fn reindex_pending_at_quit(state: &AppState) {
+    for id in state.fts_scheduler.drain_pending() {
+        reindex_buffer_now(state, &id);
+    }
+}
+
 /// Reindexes a buffer whose edits have settled: the step the deferred worker
 /// runs once its debounce window passes with no newer edit (ADR-020).
 ///

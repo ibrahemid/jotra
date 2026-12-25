@@ -877,13 +877,14 @@ export default function EditorInstance(props: Props) {
   }
 
   // The pane takes the view's place until the tab's open answers. A tab
-  // waiting on the question asks it; a refused one says why and waits for
-  // Try again.
+  // waiting on the question asks it; one refused from the size on record is
+  // measured first, since its file may be gone; any other refused one says why
+  // and waits for Try again.
   function showUnreadPane(id: string, unread: UnreadTab) {
     dropView();
     ed.clearReadFailure();
     unreadPaneFor = id;
-    if (unread.kind === "waiting") openUnreadTab(id);
+    if (unread.kind === "waiting" || unread.fromRecord) openUnreadTab(id);
   }
 
   // The language this file is shown in: the one chosen for it, else what its

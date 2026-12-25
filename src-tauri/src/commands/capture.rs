@@ -311,11 +311,12 @@ pub async fn capture_draft<R: Runtime>(app: AppHandle<R>) -> Result<String, Stri
     .await
 }
 
-/// IPC: holds the capture note's text, written to disk when the note hides
-/// and when the app quits. On the main thread, in order with `capture_close`.
+/// IPC: holds the capture note's text, written to disk soon after it changes,
+/// when the note hides and when the app quits. On the main thread, in order
+/// with `capture_close`.
 #[tauri::command]
-pub fn capture_keep_draft(text: String) {
-    crate::capture::DRAFT.hold(text);
+pub fn capture_keep_draft<R: Runtime>(app: AppHandle<R>, text: String) {
+    crate::capture::keep_draft(&app, text);
 }
 
 /// IPC: hides the capture note. With `return_focus`, the app that was in front

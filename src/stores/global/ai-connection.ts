@@ -204,12 +204,14 @@ function createAiConnectionStore() {
    * of a chat model that belonged to the old one happen in one place for every
    * surface that offers the choice. */
   async function selectProvider(id: string): Promise<void> {
+    const left = configStore.config().ai.provider;
     const saved = await aiSetProvider(id);
     setHeld(null);
     // The command wrote the file and answered what it wrote, so that answer is
     // what the running config takes; reading the file back would race whatever
     // else is writing it and could land on the connection this one replaced.
     configStore.applyAi(saved);
+    if (left === ON_DEVICE_PROVIDER && saved.provider !== left) await aiProvidersStore.refresh();
   }
 
   /** Records the send notice for the host this connection reaches, then

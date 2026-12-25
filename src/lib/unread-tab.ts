@@ -10,11 +10,13 @@ import { describeUnopenedFile } from "./read-failure";
  * - `waiting`: the file is over the size Jotra opens without asking. Showing
  *   the tab measures it again and asks; `sizeBytes` is the last size measured.
  * - `refused`: the file is over the size Jotra opens. `reason` is the second
- *   half of "Could not open this file: ".
+ *   half of "Could not open this file: ". `fromRecord` marks a size the
+ *   launch listed, which is the last one recorded when nothing is at the path:
+ *   showing the tab measures the file again before that size is believed.
  */
 export type UnreadTab =
   | { kind: "waiting"; sizeBytes: number }
-  | { kind: "refused"; reason: string };
+  | { kind: "refused"; reason: string; fromRecord?: true };
 
 /**
  * Whether a tab restored at launch stays unread until its open answers, from
@@ -25,7 +27,7 @@ export type UnreadTab =
 export function unreadTabFor(doc: BufferDocument): UnreadTab | null {
   if (doc.source_path === null) return null;
   if (doc.size_bytes > MAX_OPEN_BYTES) {
-    return { kind: "refused", reason: tooLargeReason(doc.size_bytes) };
+    return { kind: "refused", reason: tooLargeReason(doc.size_bytes), fromRecord: true };
   }
   if (!doc.read_only && doc.size_bytes > THRESHOLD_LARGE_BYTES) {
     return { kind: "waiting", sizeBytes: doc.size_bytes };

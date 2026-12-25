@@ -5,11 +5,13 @@
 //! `jotra_core::capture`, and the append is `commands::capture`.
 
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
+use std::time::Duration;
 
 use jotra_storage::capture_draft;
 use tauri::{
-    AppHandle, Manager, PhysicalPosition, WebviewUrl, WebviewWindow, WebviewWindowBuilder,
+    AppHandle, Manager, PhysicalPosition, Runtime, WebviewUrl, WebviewWindow, WebviewWindowBuilder,
 };
 use tracing::{info, warn};
 
@@ -76,11 +78,17 @@ pub trait CaptureSurface {
 /// What was in front when the note was last shown, until it hides.
 static PREVIOUS: Mutex<Option<Previous>> = Mutex::new(None);
 
+/// How long typing in the note goes on before its text is written, so a crash
+/// costs no more than this.
+const DRAFT_WRITE_DELAY: Duration = Duration::from_secs(1);
+
 /// The note's text as its page last sent it, until it is written to the data
-/// folder: when the note hides, and when the app quits.
+/// folder: [`DRAFT_WRITE_DELAY`] after it changes, when the note hides, and
+/// when the app quits.
 pub struct DraftSlot {
     held: Mutex<Option<String>>,
     writing: Mutex<()>,
+    due: AtomicBool,
 }
 
 impl DraftSlot {
@@ -88,7 +96,14 @@ impl DraftSlot {
         Self {
             held: Mutex::new(None),
             writing: Mutex::new(()),
+            due: AtomicBool::new(false),
         }
+    }
+
+    /// Whether the caller is the one to write the held text later: true until
+    /// [`Self::write`] runs, for the first of the changes made before it.
+    pub fn claims_write(&self) -> bool {
+        !self.due.swap(true, Ordering::AcqRel)
     }
 
     /// Holds `text` until the next [`Self::write`].
@@ -107,6 +122,7 @@ impl DraftSlot {
     /// text held unless a newer one arrived.
     pub fn write(&self, dir: &Path) {
         let _writing = self.writing.lock().unwrap_or_else(|e| e.into_inner());
+        self.due.store(false, Ordering::Release);
         let Some(text) = self.held.lock().unwrap_or_else(|e| e.into_inner()).take() else {
             return;
         };
@@ -129,9 +145,23 @@ impl Default for DraftSlot {
 /// The running app's [`DraftSlot`].
 pub static DRAFT: DraftSlot = DraftSlot::new();
 
+/// Holds the note's text and writes it once [`DRAFT_WRITE_DELAY`] has passed,
+/// with whatever was typed since.
+pub fn keep_draft<R: Runtime>(app: &AppHandle<R>, text: String) {
+    DRAFT.hold(text);
+    if !DRAFT.claims_write() {
+        return;
+    }
+    let app = app.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(DRAFT_WRITE_DELAY);
+        write_draft(&app);
+    });
+}
+
 /// Writes the note's text to the data folder, on the calling thread. The
 /// shutdown path calls it once nothing more can come from the page.
-pub fn write_draft(app: &AppHandle) {
+pub fn write_draft<R: Runtime>(app: &AppHandle<R>) {
     DRAFT.write(&app.state::<AppState>().jotra_dir);
 }
 
@@ -491,6 +521,22 @@ mod tests {
         slot.write(dir.path());
         assert_eq!(capture_draft::read(dir.path()), "call the bank");
         assert_eq!(DraftSlot::new().read(dir.path()), "call the bank");
+    }
+
+    #[test]
+    fn one_change_in_a_run_of_typing_claims_the_write_and_it_carries_the_last() {
+        let dir = tempfile::tempdir().unwrap();
+        let slot = DraftSlot::new();
+        slot.hold("call".into());
+        assert!(slot.claims_write());
+        slot.hold("call the bank".into());
+        assert!(!slot.claims_write());
+
+        slot.write(dir.path());
+        assert_eq!(capture_draft::read(dir.path()), "call the bank");
+
+        slot.hold("call the bank today".into());
+        assert!(slot.claims_write(), "typing after a write is written too");
     }
 
     #[test]

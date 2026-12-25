@@ -89,8 +89,6 @@ pub struct IndexStatus {
 enum Change {
     /// A file the index keeps exists at this relative path.
     Upsert(String),
-    /// Nothing is at this relative path any more.
-    Remove(String),
     /// What is at or under each of `cleared` is now exactly the `found` files
     /// a walk of those paths listed.
     Replace {
@@ -194,6 +192,16 @@ impl WorkspaceIndex {
             .copied()
     }
 
+    /// Whether the index holds a file inside the folder `rel`.
+    fn holds_under(&self, rel: &str) -> bool {
+        self.entries.iter().any(|entry| {
+            entry
+                .path
+                .strip_prefix(rel)
+                .is_some_and(|rest| rest.starts_with('/'))
+        })
+    }
+
     /// Rebuilds `positions` from `entries`.
     fn reindex_positions(&mut self) {
         let Self {
@@ -272,7 +280,6 @@ impl WorkspaceIndex {
     fn apply_change(&mut self, change: Change) {
         match change {
             Change::Upsert(rel) => self.upsert(rel),
-            Change::Remove(rel) => self.remove(&rel),
             Change::Replace { cleared, found } => self.replace(&cleared, found),
         }
     }
@@ -532,7 +539,9 @@ fn reread_rules_and_rebuild(index: &SharedIndex, root: &Path) {
 /// write lock is taken, against the root's policy read once. During a build
 /// the change is queued for the swap; otherwise the one path is patched in
 /// place. A change to the root's own `.gitignore` or `.ignore` reads the policy
-/// again and walks the tree, since it can change what every path answers.
+/// again and walks the tree, since it can change what every path answers. A
+/// folder, one that went included, and a nested rule file stand for more than
+/// one entry, so they are patched as a sweep of that one path ([`patch_swept`]).
 pub fn on_workspace_changed(index: &SharedIndex, path: &str, removed: bool) {
     let abs = Path::new(path);
     let (root, ignore) = {
@@ -551,15 +560,21 @@ pub fn on_workspace_changed(index: &SharedIndex, path: &str, removed: bool) {
         return;
     }
 
+    if is_rules_file_name(abs) || abs.is_dir() {
+        patch_swept(index, &[path.to_string()], MAX_SWEEP_WALK);
+        return;
+    }
+
     let change = if removed || !abs.exists() {
         let idx = read(index);
-        if !idx.building && idx.position(&rel).is_none() {
+        if !idx.building && idx.position(&rel).is_none() && !idx.holds_under(&rel) {
             return;
         }
-        Change::Remove(rel)
+        Change::Replace {
+            cleared: vec![rel],
+            found: Vec::new(),
+        }
     } else if abs.is_file() && ignore.is_indexed(abs) {
-        // The watcher fires for directory creation too and does not distinguish
-        // it from a file; the index holds files only, matching the build walk.
         Change::Upsert(rel)
     } else {
         return;
@@ -675,6 +690,52 @@ mod tests {
         on_workspace_changed(&index, old.to_str().unwrap(), true);
         on_workspace_changed(&index, new.to_str().unwrap(), false);
         assert_eq!(paths(&write(&index)), vec!["new.rs".to_string()]);
+    }
+
+    #[test]
+    fn a_renamed_folder_takes_its_files_to_the_new_name() {
+        let dir = TempDir::new().unwrap();
+        write_file(dir.path(), "keep.rs", "x");
+        write_file(dir.path(), "old/a.rs", "x");
+        write_file(dir.path(), "old/deep/b.rs", "x");
+        write_file(dir.path(), "older.rs", "x");
+        let index: SharedIndex = Arc::new(RwLock::new(WorkspaceIndex::new(Some(
+            dir.path().to_path_buf(),
+        ))));
+        build_now(&index);
+
+        let old = dir.path().join("old");
+        let new = dir.path().join("new");
+        fs::rename(&old, &new).unwrap();
+        on_workspace_changed(&index, old.to_str().unwrap(), true);
+        on_workspace_changed(&index, new.to_str().unwrap(), false);
+
+        assert_eq!(
+            paths(&write(&index)),
+            ["keep.rs", "new/a.rs", "new/deep/b.rs", "older.rs"]
+        );
+    }
+
+    #[test]
+    fn a_nested_rule_file_edit_drops_what_it_now_hides() {
+        let dir = TempDir::new().unwrap();
+        write_file(dir.path(), "sub/a.rs", "x");
+        write_file(dir.path(), "sub/a.log", "x");
+        let index: SharedIndex = Arc::new(RwLock::new(WorkspaceIndex::new(Some(
+            dir.path().to_path_buf(),
+        ))));
+        build_now(&index);
+
+        write_file(dir.path(), "sub/.ignore", "*.log\n");
+        let rules = dir.path().join("sub/.ignore");
+        on_workspace_changed(&index, rules.to_str().unwrap(), false);
+        let held = paths(&write(&index));
+        assert!(held.contains(&"sub/a.rs".to_string()), "{held:?}");
+        assert!(!held.contains(&"sub/a.log".to_string()), "{held:?}");
+
+        fs::remove_file(&rules).unwrap();
+        on_workspace_changed(&index, rules.to_str().unwrap(), true);
+        assert!(paths(&write(&index)).contains(&"sub/a.log".to_string()));
     }
 
     #[test]

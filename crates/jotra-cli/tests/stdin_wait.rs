@@ -1,5 +1,5 @@
-//! How `new`, `append` and `today` treat stdin, driven through the built
-//! `jotra` binary: read without limit after `-`, within
+//! How `new`, `append`, `today` and a bare `jotra` treat stdin, driven through
+//! the built `jotra` binary: read without limit after `-` and bare, within
 //! [`PIPE_FIRST_BYTE_WAIT`] for its first byte otherwise, and never written
 //! from before the read has ended.
 
@@ -266,6 +266,24 @@ fn with_a_dash_a_writer_slower_than_the_wait_is_read_whole() {
         read(&fixture.notes.join(format!("{today}.txt"))),
         "late text\n"
     );
+}
+
+#[test]
+fn a_bare_command_says_it_is_waiting_and_saves_what_comes_late() {
+    let fixture = Fixture::new();
+    let mut running = Running::start(&fixture, &["--no-open", "--title", "Slow"]);
+
+    running.wait_for_line(WAITING);
+    assert_eq!(fixture.names(), ["Two.md"]);
+    running.write(b"late text\n");
+    running.close_stdin();
+
+    let (status, _) = running.wait();
+    assert!(status.success(), "{status}: {:?}", running.stderr_lines());
+    let names = fixture.names();
+    assert_eq!(names.len(), 2, "{names:?}");
+    let saved = names.iter().find(|name| *name != "Two.md").expect("saved");
+    assert_eq!(read(&fixture.notes.join(saved)), "late text\n");
 }
 
 #[test]

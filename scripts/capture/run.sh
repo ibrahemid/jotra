@@ -539,7 +539,16 @@ run_command() {
   key return; sleep 1.2
 }
 # go_to_line <n>: the cursor to the start of line n of the active file.
+# The win and linux shells on a Mac do not take the search chord, so there the
+# arrow keys move it.
 go_to_line() {
+  if [ "$SHELL_KIND" != mac ]; then
+    local line
+    key up cmd
+    for (( line = 1; line < $1; line++ )); do key down; done
+    sleep 0.5
+    return
+  fi
   key f cmd,shift; sleep 0.5
   typetext ":$1"; sleep 0.8
   key return; sleep 1

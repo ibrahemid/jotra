@@ -136,12 +136,25 @@ describe("EditorInstance: a tab restored unread at launch", () => {
     expect(container.querySelector(".note-read-failure-line")?.textContent).toBe(
       `Could not open this file: ${REFUSAL}`,
     );
-    expect(h.openUnreadTab).not.toHaveBeenCalled();
+    expect(h.openUnreadTab).toHaveBeenCalledTimes(1);
+    expect(h.openUnreadTab).toHaveBeenCalledWith("H3");
     expect(h.readContent).not.toHaveBeenCalled();
     expect(container.querySelector(".cm-editor")).toBeNull();
 
     fireEvent.click(getByRole("button", { name: "Try again" }));
 
-    expect(h.openUnreadTab).toHaveBeenCalledWith("H3");
+    expect(h.openUnreadTab).toHaveBeenCalledTimes(2);
+  });
+
+  it("does not measure again a file its own open has just refused", async () => {
+    const doc = unreadRow("H3", 600_000_000);
+    unreadTabs.takeRefused("H3", REFUSAL);
+
+    const { container } = await mount(doc);
+
+    expect(container.querySelector(".note-read-failure-line")?.textContent).toBe(
+      `Could not open this file: ${REFUSAL}`,
+    );
+    expect(h.openUnreadTab).not.toHaveBeenCalled();
   });
 });

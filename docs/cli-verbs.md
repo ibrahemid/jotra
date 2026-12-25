@@ -99,7 +99,8 @@ when the command had to start Jotra), it is withdrawn and the command exits 1.
 ADR-017 records the channel.
 
 `--no-open` on piped text saves it and prints its path without opening Jotra:
-`make 2>&1 | jotra --no-open --title "build log"`. Given with a file path it is
+`make 2>&1 | jotra --no-open --title "build log"`. Piped text is read until
+stdin closes, and stderr says it is waiting once 5 seconds pass. Given with a file path it is
 exit 2. `today --no-open` prints the day's path without opening it.
 
 `jotra mcp` is started by the client, opens no port, and answers no tool call

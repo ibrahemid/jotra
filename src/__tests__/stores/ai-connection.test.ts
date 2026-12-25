@@ -19,6 +19,7 @@ const hoisted = vi.hoisted(() => ({
   aiSetProvider: vi.fn(),
   configLoad: vi.fn(),
   configSave: vi.fn(),
+  applyAi: vi.fn(),
   // Assigned once solid is imported; nothing reads it before then.
   read: null as null | (() => { ai: AiFixture }),
   ai: {
@@ -46,6 +47,7 @@ vi.mock("../../stores/global/config", () => ({
     config: () => hoisted.read!(),
     load: (...a: unknown[]) => hoisted.configLoad(...a),
     save: (...a: unknown[]) => hoisted.configSave(...a),
+    applyAi: (ai: AiFixture) => hoisted.applyAi(ai),
   },
 }));
 
@@ -112,6 +114,35 @@ describe("ai connection store", () => {
     hoisted.ai = { ...hoisted.ai, model: "llama3", consented_hosts: [] };
     await setProvider("ollama");
     aiConnectionStore.reset();
+  });
+
+  it("reads the provider table again once the on-device row is switched away from", async () => {
+    hoisted.applyAi.mockImplementation((ai: AiFixture) => setConfigValue({ ai }));
+    hoisted.aiSetProvider.mockImplementation(async (id: string) => ({ ...hoisted.ai, provider: id }));
+    await loadTable();
+    await setProvider("apple");
+    hoisted.aiProviders.mockResolvedValue([
+      providerRow("ollama", "local"),
+      { ...providerRow("apple", "local"), group: "on_device" as const },
+    ]);
+    await aiProvidersStore.refresh();
+    expect(aiProvidersStore.byId("apple")).not.toBeNull();
+
+    await loadTable();
+    hoisted.aiProviders.mockClear();
+    await aiConnectionStore.selectProvider("ollama");
+    expect(aiProvidersStore.byId("apple")).toBeNull();
+
+    await aiConnectionStore.selectProvider("groq");
+    expect(hoisted.aiProviders).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps the rows shown when the table cannot be read again", async () => {
+    await loadTable();
+    const shown = aiProvidersStore.rows();
+    hoisted.aiProviders.mockRejectedValueOnce(new Error("stopped"));
+    await aiProvidersStore.refresh();
+    expect(aiProvidersStore.rows()).toEqual(shown);
   });
 
   it("checks and stores the status when enabled", async () => {

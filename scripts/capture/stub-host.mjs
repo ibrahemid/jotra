@@ -1,12 +1,15 @@
 // A chat host on localhost for the chat capture. It answers every
 // chat-completions request with the same short reply and one proposal for
-// the note the pane attached, so nothing leaves the machine and the frame is
+// the note the pane attached, and lists the one model the scene names, so nothing leaves the machine and the frame is
 // the same on every run.
 //
 //   node scripts/capture/stub-host.mjs [port]     (default 8791)
 import { createServer } from 'node:http';
 
 const port = Number(process.argv[2] ?? 8791);
+
+/** The model `run.sh` writes in the chat scene's config. */
+const MODEL = 'local-model';
 
 // The pane sends attached notes as <note path="...">text</note>; the reply
 // proposes a change to the first one.
@@ -56,6 +59,11 @@ function sse(res, chunks) {
 }
 
 const server = createServer((req, res) => {
+  if (req.method === 'GET' && req.url?.endsWith('/models')) {
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ data: [{ id: MODEL }] }));
+    return;
+  }
   if (req.method !== 'POST' || !req.url?.endsWith('/chat/completions')) {
     res.writeHead(404).end();
     return;
@@ -89,5 +97,5 @@ const server = createServer((req, res) => {
 });
 
 server.listen(port, '127.0.0.1', () => {
-  console.log(`stub host on http://127.0.0.1:${port}/v1`);
+  console.log(`stub host on http://127.0.0.1:${server.address().port}/v1`);
 });

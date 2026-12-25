@@ -42,6 +42,7 @@ describe("unreadTabFor", () => {
       expect(unreadTabFor(restored({ size_bytes: 600_000_000, read_only }))).toEqual({
         kind: "refused",
         reason: "it is 600 MB, and Jotra opens files up to 524 MB.",
+        fromRecord: true,
       });
     }
   });
