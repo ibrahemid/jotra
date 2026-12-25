@@ -129,11 +129,18 @@ const asks: FileOpenResult = {
   doc: null,
 };
 
+const refuses: FileOpenResult = {
+  mode: { kind: "Refused", reason: "ERR_OPEN_TOO_LARGE: the file is 600000000 bytes" },
+  size_bytes: SIX_HUNDRED_MB,
+  doc: null,
+};
+
 // The launch restores `small` and `front`, with `front` in front. A tab over
-// 50 MiB asks as it is shown, and Cancel answers.
+// 50 MiB asks as it is shown, and Cancel answers; one past the size Jotra
+// opens is measured again and refused.
 async function launchWithInFront(front: BufferDocument) {
   restored = [small, front];
-  mockedApi.restoreBuffer.mockResolvedValue(asks);
+  mockedApi.restoreBuffer.mockImplementation(async (id) => (id === huge.id ? refuses : asks));
   await bufferRegistry.loadSession();
   const mounted = await mountArea();
   mounted.win().tabs.setActiveTabId(front.id);

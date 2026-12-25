@@ -131,6 +131,7 @@ describe("the session Jotra restores at launch", () => {
     expect(unreadTabs.stateOf(huge.id)).toEqual({
       kind: "refused",
       reason: "it is 600 MB, and Jotra opens files up to 524 MB.",
+      fromRecord: true,
     });
     await expect(bufferRegistry.readContent(huge.id)).rejects.toThrow();
     expect(mockedApi.readBufferContent).not.toHaveBeenCalled();
@@ -265,6 +266,17 @@ describe("an unread tab, when it is shown", () => {
     expect((await second).kind).toBe("declined");
     expect(mockedApi.restoreBuffer).toHaveBeenCalledTimes(1);
     expect(largeFileOpen.state()).toBeNull();
+  });
+
+  it("says a file past the limit is gone once its open finds nothing there", async () => {
+    await bufferRegistry.loadSession();
+    mockedApi.restoreBuffer.mockRejectedValueOnce(
+      "ERR_OPEN_FILE_MISSING: the tab's file is not there",
+    );
+
+    await tabStore().openUnreadTab(huge.id);
+
+    expect(unreadTabs.stateOf(huge.id)).toEqual({ kind: "refused", reason: "it does not exist." });
   });
 
   it("measures a refused tab again when it is asked to", async () => {
