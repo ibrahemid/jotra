@@ -1,5 +1,5 @@
 use std::ffi::OsString;
-use std::io::{self, Read};
+use std::io;
 use std::path::PathBuf;
 use std::process;
 
@@ -97,15 +97,7 @@ fn open_paths(paths: Vec<OsString>, title: Option<String>, wait: bool, no_open: 
                 process::exit(verbs::EXIT_USAGE);
             }
             NoPathAction::ReadStdin => {
-                let mut piped = Vec::new();
-                if let Err(e) = io::stdin().read_to_end(&mut piped) {
-                    eprintln!("jotra: failed to read stdin: {e}");
-                    process::exit(verbs::EXIT_FAILED);
-                }
-                let Some(content) = piped_text(&piped) else {
-                    eprintln!("jotra: stdin is not text");
-                    process::exit(verbs::EXIT_FAILED);
-                };
+                let content = read_piped_stdin(true).unwrap_or_default();
 
                 if is_empty_payload(&content) {
                     if no_open {
@@ -326,8 +318,8 @@ fn run_verb(verb: verbs::Verb) -> ! {
 /// The text piped to stdin, or `None` when stdin is a terminal or nothing a
 /// pipe could fill.
 ///
-/// With `dash_given` a pipe is read until it ends, however long its writer
-/// takes, and stderr says the command is waiting once
+/// With `dash_given`, and for a bare `jotra`, a pipe is read until it ends,
+/// however long its writer takes, and stderr says the command is waiting once
 /// [`jotra_cli::PIPE_FIRST_BYTE_WAIT`] passes with nothing come. Without it, a
 /// pipe with nothing in it for that long ends the command with exit 1; `-`
 /// given with nothing piped exits 2. A failed read or bytes that are not text
