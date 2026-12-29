@@ -4429,7 +4429,7 @@ DEALINGS IN THE SOFTWARE.
 
 ### MIT
 
-field-offset 0.3.6
+field-offset 0.3.8
 
 ```
 MIT License
@@ -8740,7 +8740,7 @@ SOFTWARE.
 
 ### MIT
 
-zbus 5.19.0, zbus_macros 5.19.0, zbus_names 4.3.4, zvariant 5.15.0, zvariant_derive 5.15.0
+zbus 5.19.1, zbus_macros 5.19.1, zbus_names 4.3.4, zvariant 5.15.0, zvariant_derive 5.15.0
 
 ```
 Copyright (c) 2024 Zeeshan Ali Khan & zbus contributors
