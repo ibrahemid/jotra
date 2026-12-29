@@ -29,7 +29,7 @@ Each block is one distinct licence text and the crates it covers. Crates offerin
 
 ### Apache-2.0
 
-audio-codec-algorithms 0.8.1, constant_time_eq 0.6.1, dunce 1.0.5, rmcp 3.14.0, rmcp-macros 3.16.0, sync_wrapper 1.0.2
+audio-codec-algorithms 0.8.1, constant_time_eq 0.6.1, dunce 1.0.5, rmcp 3.16.0, rmcp-macros 3.16.0, sync_wrapper 1.0.2
 
 ```
 Apache License
@@ -1784,7 +1784,7 @@ DEALINGS IN THE SOFTWARE.
 
 ### CC0-1.0
 
-notify 9.0.0
+notify 9.0.1
 
 ```
 Creative Commons CC0 1.0 Universal
@@ -1980,7 +1980,7 @@ DEALINGS IN THE SOFTWARE.
 
 ### MIT
 
-aho-corasick 1.1.5, byteorder 1.5.0, byteorder-lite 0.1.0, encoding_rs_io 0.1.8, globset 0.4.22, grep-matcher 0.1.10, grep-regex 0.1.14, grep-searcher 0.1.17, ignore 0.4.35, jiff 1.0.3, jiff-core 1.0.2, memchr 2.8.3, walkdir 2.5.0
+aho-corasick 1.1.5, byteorder 1.5.0, byteorder-lite 0.1.0, encoding_rs_io 0.1.8, globset 0.4.22, grep-matcher 0.1.10, grep-regex 0.1.15, grep-searcher 0.1.18, ignore 0.4.35, jiff 1.0.3, jiff-core 1.0.2, memchr 2.8.3, walkdir 2.5.0
 
 ```
 The MIT License (MIT)
@@ -5618,7 +5618,7 @@ THE SOFTWARE.
 
 ### MIT
 
-libc 0.2.191
+libc 0.2.192
 
 ```
 Copyright (c) The Rust Project Developers
@@ -5976,7 +5976,7 @@ SOFTWARE.
 
 ### MIT
 
-mio 1.2.4
+mio 1.2.6
 
 ```
 Copyright (c) 2014 Carl Lerche and other MIO contributors
@@ -6321,7 +6321,7 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 ### MIT
 
-plist 1.10.5
+plist 1.11.0
 
 ```
 Copyright (c) 2015 Edward Barnard
@@ -7664,7 +7664,7 @@ SOFTWARE.
 
 ### MIT
 
-tokio 1.54.2, tokio-util 0.7.20
+tokio 1.55.0, tokio-util 0.7.20
 
 ```
 MIT License
@@ -7817,7 +7817,7 @@ DEALINGS IN THE SOFTWARE.
 
 ### MIT
 
-tracing 0.1.45, tracing-appender 0.2.5, tracing-attributes 0.1.32, tracing-core 0.1.36, tracing-log 0.2.0, tracing-subscriber 0.3.24
+tracing 0.1.45, tracing-appender 0.2.6, tracing-attributes 0.1.32, tracing-core 0.1.36, tracing-log 0.2.0, tracing-subscriber 0.3.24
 
 ```
 Copyright (c) 2019 Tokio Contributors
@@ -8900,7 +8900,7 @@ DEALINGS IN THE SOFTWARE.
 
 ### MIT
 
-zip 9.9.0
+zip 9.10.0
 
 ```
 The MIT License (MIT)
