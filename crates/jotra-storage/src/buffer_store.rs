@@ -224,8 +224,11 @@ impl BufferStore {
     /// section 7), so a row on its own indexes nothing: a new note enters the
     /// index when its file is written, through [`Self::save_to_source`] or the
     /// reconcile walk.
+    ///
+    /// An open note's tab goes after the others.
     pub fn insert(&self, doc: &BufferDocument) -> StorageResult<()> {
-        queries::insert_buffer(&self.conn, doc)
+        queries::insert_buffer(&self.conn, doc)?;
+        queries::place_tab_last(&self.conn, &doc.id)
     }
 
     /// Reads a buffer row by id.
@@ -278,6 +281,8 @@ impl BufferStore {
     pub fn restore(&self, id: &str) -> StorageResult<()> {
         if queries::get_buffer(&self.conn, id)?.status == BufferStatus::History {
             UnsavedJournal::new(&self.conn).release(id)?;
+            queries::restore_buffer(&self.conn, id)?;
+            return queries::place_tab_last(&self.conn, id);
         }
         queries::restore_buffer(&self.conn, id)
     }
@@ -574,9 +579,18 @@ impl BufferStore {
         self.index_note(&renamed, content)
     }
 
-    /// Updates the persistent tab order for a buffer.
-    pub fn update_tab_order(&self, id: &str, order: u32) -> StorageResult<()> {
-        queries::update_tab_order(&self.conn, id, order)
+    /// Keeps the open tabs in the order `ids` gives, all or none.
+    ///
+    /// An id with no row is skipped: its tab closed while the order was on its
+    /// way. Nothing else on the rows changes, `updated_at` included, since
+    /// moving a tab is not an edit to its note.
+    pub fn reorder_tabs(&self, ids: &[String]) -> StorageResult<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        for (position, id) in ids.iter().enumerate() {
+            queries::update_tab_order(&tx, id, position as u32)?;
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     /// Finds the active buffer whose `source_path` matches, if any.
@@ -694,7 +708,7 @@ impl BufferStore {
     /// outside the notes folder, over [`THRESHOLD_NORMAL_BYTES`], or read-only
     /// is not indexed.
     pub fn open_from_path(&self, doc: &BufferDocument, content: &str) -> StorageResult<()> {
-        queries::insert_buffer(&self.conn, doc)?;
+        self.insert(doc)?;
         self.index_note(doc, content)
     }
 
@@ -704,7 +718,7 @@ impl BufferStore {
     /// writing, so it must never enter the search index no matter how small the
     /// file is, or where it sits.
     pub fn open_from_path_unindexed(&self, doc: &BufferDocument) -> StorageResult<()> {
-        queries::insert_buffer(&self.conn, doc)
+        self.insert(doc)
     }
 
     /// Persists content back to the note's file, refreshing the search index.

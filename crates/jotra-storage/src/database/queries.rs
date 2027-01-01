@@ -129,7 +129,7 @@ pub fn list_buffers_by_status(
         "SELECT id, title, filename, status, language, source_path,
                 cursor_pos, scroll_pos, tab_order, created_at, updated_at, closed_at,
                 read_only, size_bytes, line_ending, encoding
-         FROM buffers WHERE status = ?1 ORDER BY tab_order ASC",
+         FROM buffers WHERE status = ?1 ORDER BY tab_order ASC, rowid ASC",
     )?;
     let rows = stmt.query_map(params![status], row_to_document)?;
     let mut docs = Vec::new();
@@ -161,6 +161,21 @@ pub fn restore_buffer(conn: &Connection, id: &str) -> StorageResult<()> {
 /// Deletes a buffer row by id.
 pub fn delete_buffer(conn: &Connection, id: &str) -> StorageResult<()> {
     conn.execute("DELETE FROM buffers WHERE id = ?1", params![id])?;
+    Ok(())
+}
+
+/// Puts an open buffer's tab after every other open one.
+pub fn place_tab_last(conn: &Connection, id: &str) -> StorageResult<()> {
+    conn.execute(
+        "UPDATE buffers
+         SET tab_order = (
+             SELECT COALESCE(MAX(tab_order), -1) + 1
+             FROM buffers
+             WHERE status = 'active' AND id <> ?1
+         )
+         WHERE id = ?1 AND status = 'active'",
+        params![id],
+    )?;
     Ok(())
 }
 

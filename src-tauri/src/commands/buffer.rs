@@ -2383,6 +2383,24 @@ pub async fn set_buffer_view_position<R: Runtime>(
     .await
 }
 
+/// Keeps the open tabs in the order `ids` gives.
+pub fn reorder_tabs_inner(state: &AppState, ids: &[String]) -> Result<(), String> {
+    state
+        .lock_store()
+        .reorder_tabs(ids)
+        .map_err(|e| e.to_string())
+}
+
+/// IPC: [`reorder_tabs_inner`], on the blocking pool so a store held by other
+/// work never holds the window.
+#[tauri::command]
+pub async fn reorder_tabs<R: Runtime>(app: AppHandle<R>, ids: Vec<String>) -> Result<(), String> {
+    run_blocking(app, ERR_COMMAND_STOPPED, move |state| {
+        reorder_tabs_inner(state, &ids)
+    })
+    .await
+}
+
 /// Code a reopen carries when the encoding asked for is not one Jotra reads.
 pub const ERR_UNKNOWN_ENCODING: &str = "ERR_UNKNOWN_ENCODING";
 

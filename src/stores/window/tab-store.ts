@@ -9,7 +9,7 @@ import { basename } from "../../lib/path";
 import type { DownloadStore } from "./download-store";
 import { saveStatusStore } from "../global/save-status";
 import { createPaneStore, type PaneStore } from "./pane-store";
-import { otherPane, type PaneId } from "../../lib/pane-layout";
+import { otherPane, withTabMoved, type PaneId } from "../../lib/pane-layout";
 
 export type TabStore = ReturnType<typeof createTabStore>;
 
@@ -436,7 +436,20 @@ export function createTabStore(deps: {
     panes.moveToOther(from, tab, open);
   }
 
+  /**
+   * Puts tab `id` in front of `before` in `pane`'s strip, or after its last tab
+   * when `before` is null. A tab dragged out of the other pane moves here too.
+   */
+  function dropTab(id: string, from: PaneId, pane: PaneId, before: string | null): void {
+    if (from !== pane) moveToOtherPane(id, from);
+    if (!panes.holds(pane, id)) return;
+    const open = openIds();
+    const next = withTabMoved(panes.layout(), pane, open, id, before);
+    if (next !== open) void registry.reorderTabs(next);
+  }
+
   return {
+    dropTab,
     activeTabId,
     setActiveTabId,
     selectIn,

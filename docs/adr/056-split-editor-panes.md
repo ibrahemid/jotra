@@ -23,5 +23,5 @@ Every store read one active tab and one editor view. Callers of `win.tabs.active
 ## Consequences
 
 - Kept editor states share one ADR-022 budget, keyed by pane and tab.
-- A drag from one strip to the other moves a tab; dropping elsewhere does nothing.
+- A tab dragged along its strip, or onto the other one, lands at the insertion line; dropping elsewhere does nothing. The order is the rows' `tab_order`, one order for both panes, and a note opened or reopened goes last.
 - Typing into a note open twice dispatches into two views.

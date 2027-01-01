@@ -705,15 +705,47 @@ fn list_by_status() {
 }
 
 #[test]
-fn update_tab_order() {
+fn reordered_tabs_keep_their_order_and_their_dates() {
     let (_dir, store) = setup();
-    let doc = make_doc("buf-6", "Tab Order");
-    store.insert(&doc).expect("insert failed");
+    for id in ["a", "b", "c"] {
+        store.insert(&make_doc(id, id)).expect("insert failed");
+    }
+    let edited = store.get("c").expect("get failed").updated_at;
+
     store
-        .update_tab_order("buf-6", 5)
-        .expect("update_tab_order failed");
-    let fetched = store.get("buf-6").expect("get failed");
-    assert_eq!(fetched.tab_order, 5);
+        .reorder_tabs(&["c".into(), "gone".into(), "a".into(), "b".into()])
+        .expect("reorder_tabs failed");
+
+    assert_eq!(open_tabs(&store), ["c", "a", "b"]);
+    assert_eq!(store.get("c").expect("get failed").updated_at, edited);
+}
+
+#[test]
+fn an_opened_and_a_reopened_note_go_after_the_other_tabs() {
+    let (_dir, store) = setup();
+    for id in ["a", "b", "c"] {
+        store.insert(&make_doc(id, id)).expect("insert failed");
+    }
+    store
+        .reorder_tabs(&["c".into(), "b".into(), "a".into()])
+        .expect("reorder_tabs failed");
+
+    store.close("c").expect("close failed");
+    store.insert(&make_doc("d", "d")).expect("insert failed");
+    store.restore("c").expect("restore failed");
+    assert_eq!(open_tabs(&store), ["b", "a", "d", "c"]);
+
+    store.restore("b").expect("restore failed");
+    assert_eq!(open_tabs(&store), ["b", "a", "d", "c"]);
+}
+
+fn open_tabs(store: &BufferStore) -> Vec<String> {
+    store
+        .list_by_status(BufferStatus::Active)
+        .expect("list failed")
+        .into_iter()
+        .map(|doc| doc.id)
+        .collect()
 }
 
 #[test]

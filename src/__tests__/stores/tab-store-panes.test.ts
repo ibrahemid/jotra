@@ -45,6 +45,7 @@ vi.mock("../../services/tauri", () => ({
   previewClose: vi.fn().mockResolvedValue(undefined),
   recordUnsavedNotes: vi.fn().mockResolvedValue(undefined),
   deleteNote: vi.fn().mockResolvedValue(null),
+  reorderTabs: vi.fn().mockResolvedValue(undefined),
 }));
 
 import { createTabStore } from "../../stores/window/tab-store";
@@ -250,5 +251,47 @@ describe("the panes at launch", () => {
     expect(after.tabs.tabsIn("right")).toEqual([before.c]);
     expect(after.tabs.activeTabId()).toBe(before.a);
     expect(after.panes.focused()).toBe("left");
+  });
+});
+
+describe("a dropped tab", () => {
+  it("lands at the gap in its own strip, and the order is kept", async () => {
+    const { tabs, a, b, c } = await threeTabs();
+    const shown = bufferRegistry.activeTabs();
+    tabs.dropTab(c, "left", "left", a);
+    expect(open()).toEqual([c, a, b]);
+    expect(mockedApi.reorderTabs).toHaveBeenLastCalledWith([c, a, b]);
+    expect(bufferRegistry.activeTabs()[1]).toBe(shown[0]);
+
+    tabs.dropTab(c, "left", "left", null);
+    expect(open()).toEqual([a, b, c]);
+  });
+
+  it("asks for nothing when it is dropped where it was", async () => {
+    const { tabs, a, b, c } = await threeTabs();
+    tabs.dropTab(a, "left", "left", a);
+    tabs.dropTab(a, "left", "left", b);
+    tabs.dropTab(c, "left", "left", null);
+    expect(open()).toEqual([a, b, c]);
+    expect(mockedApi.reorderTabs).not.toHaveBeenCalled();
+  });
+
+  it("joins the other pane at the gap", async () => {
+    const { tabs, panes, a, b, c } = await threeTabs();
+    tabs.moveToOtherPane(c);
+    tabs.dropTab(a, "left", "right", c);
+    expect(tabs.tabsIn("left")).toEqual([b]);
+    expect(tabs.tabsIn("right")).toEqual([a, c]);
+    expect(panes.focused()).toBe("right");
+    tabs.dropTab(a, "right", "right", null);
+    expect(tabs.tabsIn("right")).toEqual([c, a]);
+  });
+
+  it("keeps the order on screen when it could not be saved", async () => {
+    const { tabs, a, b, c } = await threeTabs();
+    mockedApi.reorderTabs.mockRejectedValueOnce(new Error("no"));
+    tabs.dropTab(b, "left", "left", a);
+    await Promise.resolve();
+    expect(open()).toEqual([b, a, c]);
   });
 });

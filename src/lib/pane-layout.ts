@@ -55,6 +55,32 @@ export function tabsIn(layout: PaneLayout, pane: PaneId, open: readonly string[]
   return open.filter((id) => holds(layout, pane, id));
 }
 
+/**
+ * The open tabs with `id` moved in front of `before` in `pane`'s strip, or
+ * after the strip's last tab when `before` is null. Answers `open` itself when
+ * that is where the tab already stands.
+ */
+export function withTabMoved(
+  layout: PaneLayout,
+  pane: PaneId,
+  open: readonly string[],
+  id: string,
+  before: string | null,
+): readonly string[] {
+  if (!open.includes(id) || before === id) return open;
+  const rest = open.filter((other) => other !== id);
+  const shown = tabsIn(layout, pane, rest);
+  const at =
+    before !== null && rest.includes(before)
+      ? rest.indexOf(before)
+      : shown.length > 0
+        ? rest.indexOf(shown[shown.length - 1]) + 1
+        : rest.length;
+  const next = [...rest.slice(0, at), id, ...rest.slice(at)];
+  const strip = tabsIn(layout, pane, open).join("\n");
+  return tabsIn(layout, pane, next).join("\n") === strip ? open : next;
+}
+
 /** Whether the right pane shows anything. Settled layouts name open tabs only. */
 export function isSplit(layout: PaneLayout): boolean {
   return layout.placement.size > 0;

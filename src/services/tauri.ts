@@ -609,6 +609,11 @@ export async function setBufferViewPosition(
   return invoke("set_buffer_view_position", { id, cursorPos, scrollPos });
 }
 
+/** Keeps the open tabs in the order `ids` gives, across launches too. */
+export async function reorderTabs(ids: string[]): Promise<void> {
+  return invoke("reorder_tabs", { ids });
+}
+
 /**
  * Writes a note whose file was deleted outside Jotra back to the path it names.
  *

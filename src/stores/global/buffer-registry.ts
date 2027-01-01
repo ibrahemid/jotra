@@ -551,9 +551,29 @@ function createBufferRegistry() {
     setBuffers((prev) => prev.map((b) => (b.id === doc.id ? doc : b)));
   }
 
+  /**
+   * Puts the open tabs in the order `ids` gives and keeps it. The rows stay the
+   * same objects, so nothing that shows one reloads. An order that could not be
+   * kept still holds until the app quits.
+   */
+  async function reorderTabs(ids: readonly string[]): Promise<void> {
+    const place = new Map(ids.map((id, index) => [id, index]));
+    const placeOf = (doc: BufferDocument) => place.get(doc.id) ?? ids.length;
+    setBuffers((prev) => [
+      ...prev.filter((b) => b.status === "active").sort((a, b) => placeOf(a) - placeOf(b)),
+      ...prev.filter((b) => b.status !== "active"),
+    ]);
+    try {
+      await api.reorderTabs(activeTabs().map((b) => b.id));
+    } catch {
+      logFailure("the order of the tabs could not be kept");
+    }
+  }
+
   return {
     buffers,
     activeTabs,
+    reorderTabs,
     historyList,
     load,
     loadSession,
