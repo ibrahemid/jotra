@@ -12,6 +12,7 @@
  * search dims are both answerable in a test.
  */
 
+import { foldName } from "../fold-name";
 import type { LayoutEdge } from "./layout";
 import { neighbourhoodOf } from "./neighbourhood";
 
@@ -182,9 +183,9 @@ export function folderGraphOf(
  * matches every note rather than none: nothing typed is not a filter.
  */
 export function matchesQuery(name: string, query: string): boolean {
-  const wanted = query.trim().toLowerCase();
+  const wanted = foldName(query).trim();
   if (wanted.length === 0) return true;
-  return name.toLowerCase().includes(wanted);
+  return foldName(name).includes(wanted);
 }
 
 /** How many of the drawn notes a search names. */

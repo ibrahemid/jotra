@@ -143,6 +143,11 @@ describe("searching the drawing", () => {
     expect(matchesQuery("Beta", "alp")).toBe(false);
   });
 
+  it("names a note whose name is stored decomposed by its composed name", () => {
+    expect(matchesQuery("\u00c5ngstr\u00f6m".normalize("NFD"), "\u00e5ngstr\u00f6m")).toBe(true);
+    expect(matchesQuery("\u00c5ngstr\u00f6m", "\u00e5ngstr\u00f6m".normalize("NFD"))).toBe(true);
+  });
+
   it("names every note when nothing is typed", () => {
     expect(matchesQuery("Beta", "")).toBe(true);
     expect(matchesQuery("Beta", "   ")).toBe(true);
