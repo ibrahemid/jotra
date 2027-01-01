@@ -1,5 +1,6 @@
 import { For, Show } from "solid-js";
 import Button from "../Button/Button";
+import StatusIcon from "../Icon/StatusIcon";
 import {
   dismissToast,
   pauseToast,
@@ -36,6 +37,7 @@ export default function ToastContainer() {
               resumeToast(toast.id);
             }}
           >
+            <StatusIcon tone={toast.type} />
             <span class="toast-text">{toast.text}</span>
             <Show when={toast.repeats() > 1}>
               <span class="toast-count">{toast.repeats()} times</span>

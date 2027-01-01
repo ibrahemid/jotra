@@ -3,6 +3,7 @@ import { saveStatusStore } from "../../stores/global/save-status";
 import { saveCopyOfNote, saveNoteAsUtf8 } from "../../lib/note-actions";
 import { useWindow } from "../WindowProvider/WindowProvider";
 import Button from "../Button/Button";
+import StatusIcon from "../Icon/StatusIcon";
 import "./EditorBar.css";
 
 // The code for a file whose bytes are not on this machine. Asking the file
@@ -80,6 +81,7 @@ export default function SaveFailureBar(props: { noteId: string | null }) {
     <Show when={failed()}>
       {(current) => (
         <div class="editor-bar save-failure-bar" role="alert">
+          <StatusIcon tone="error" />
           <p class="editor-bar-text">
             Could not save {current().fileName}: {current().reason?.message}
             <Show when={stillWaiting()}>

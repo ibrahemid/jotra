@@ -2,6 +2,7 @@ import { Show } from "solid-js";
 import { noteName, saveCopyOfNote, saveNoteAs } from "../../lib/note-actions";
 import { useWindow } from "../WindowProvider/WindowProvider";
 import Button from "../Button/Button";
+import StatusIcon from "../Icon/StatusIcon";
 import "./EditorBar.css";
 
 /**
@@ -42,6 +43,7 @@ export default function RemovedOnDiskBar(props: { noteId: string | null }) {
           when={unmade()}
           fallback={
             <div class="editor-bar removed-on-disk-bar" role="alert">
+              <StatusIcon tone="warning" />
               <p class="editor-bar-text">{name()} was deleted. Your text is still here.</p>
               <div class="editor-bar-actions">
                 <Button onClick={() => void win.editor.restoreRemovedFile(id())}>
@@ -55,6 +57,7 @@ export default function RemovedOnDiskBar(props: { noteId: string | null }) {
         >
           {(file) => (
             <div class="editor-bar removed-on-disk-bar" role="alert">
+              <StatusIcon tone="warning" />
               <p class="editor-bar-text">
                 Could not create {file().name} in {file().folder}.
               </p>

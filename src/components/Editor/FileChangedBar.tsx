@@ -3,6 +3,7 @@ import { resolveNoteChange } from "../../lib/note-actions";
 import { useWindow } from "../WindowProvider/WindowProvider";
 import type { ChangeChoice } from "../../types/buffer";
 import Button from "../Button/Button";
+import StatusIcon from "../Icon/StatusIcon";
 import "./EditorBar.css";
 
 /**
@@ -52,6 +53,7 @@ export default function FileChangedBar(props: { noteId: string | null }) {
           aria-labelledby="file-changed-bar-text"
           aria-describedby="file-changed-bar-detail"
         >
+          <StatusIcon tone="question" />
           <div class="editor-bar-text">
             <p class="editor-bar-heading" id="file-changed-bar-text">
               This file changed on disk.
