@@ -29,7 +29,7 @@ Each block is one distinct licence text and the crates it covers. Crates offerin
 
 ### Apache-2.0
 
-audio-codec-algorithms 0.8.1, constant_time_eq 0.6.1, dunce 1.0.5, rmcp 3.14.0, rmcp-macros 3.16.0, sync_wrapper 1.0.2
+audio-codec-algorithms 0.8.1, constant_time_eq 0.6.1, dunce 1.0.5, rmcp 3.16.0, rmcp-macros 3.16.0, sync_wrapper 1.0.2
 
 ```
 Apache License
@@ -1784,7 +1784,7 @@ DEALINGS IN THE SOFTWARE.
 
 ### CC0-1.0
 
-notify 9.0.0
+notify 9.0.1
 
 ```
 Creative Commons CC0 1.0 Universal
@@ -1918,7 +1918,7 @@ untrusted 0.9.0
 
 ### MIT
 
-adler2 2.0.1, anyhow 1.0.104, async-channel 2.5.0, async-executor 1.14.1, async-io 2.6.0, async-lock 3.4.2, async-process 2.5.0, async-recursion 1.2.0, async-signal 0.2.14, async-task 4.7.1, async-trait 0.1.92, atomic-waker 1.1.2, blocking 1.7.0, camino 1.2.6, cargo-platform 0.1.9, cargo_metadata 0.19.2, concurrent-queue 2.5.0, displaydoc 0.2.7, dtoa 1.0.11, dyn-clone 1.0.20, endi 1.1.1, erased-serde 0.4.10, event-listener 5.4.2, event-listener-strategy 0.5.4, fastrand 2.5.0, futures-lite 2.6.1, itoa 1.0.18, lazy_static 1.5.1, linux-raw-sys 0.12.1, once_cell 1.21.4, ordered-stream 0.2.0, parking 2.2.1, pastey 0.2.3, pin-project-lite 0.2.19, piper 0.2.5, polling 3.11.0, proc-macro-crate 1.3.1, proc-macro-crate 2.0.2, proc-macro-crate 3.5.0, proc-macro2 1.0.107, quote 1.0.47, ref-cast 1.0.27, ref-cast-impl 1.0.27, rustc-hash 2.1.3, rustix 1.1.6, rustversion 1.0.23, semver 1.0.28, serde 1.0.230, serde-untagged 0.1.9, serde_core 1.0.230, serde_derive 1.0.230, serde_derive_internals 0.29.1, serde_derive_internals 0.30.0, serde_json 1.0.157, serde_repr 0.1.21, servo_arc 0.4.3, syn 1.0.109, syn 2.0.119, syn 3.0.10, system-deps 6.2.2, thiserror 1.0.69, thiserror 2.0.21, thiserror-impl 1.0.69, thiserror-impl 2.0.21, typed-path 0.13.0, typeid 1.0.3, unicode-ident 1.0.27, x11 2.21.0, x11-dl 2.21.0, zmij 1.0.23, zvariant_utils 4.2.0
+adler2 2.0.1, anyhow 1.0.104, async-channel 2.5.0, async-executor 1.14.1, async-io 2.6.0, async-lock 3.4.2, async-process 2.5.0, async-recursion 1.2.0, async-signal 0.2.14, async-task 4.7.1, async-trait 0.1.92, atomic-waker 1.1.2, blocking 1.7.0, camino 1.2.6, cargo-platform 0.1.9, cargo_metadata 0.19.2, concurrent-queue 2.5.0, displaydoc 0.2.7, dtoa 1.0.11, dyn-clone 1.0.20, endi 1.1.1, erased-serde 0.4.10, event-listener 5.4.2, event-listener-strategy 0.5.4, fastrand 2.5.0, futures-lite 2.6.1, itoa 1.0.18, lazy_static 1.5.1, linux-raw-sys 0.12.1, once_cell 1.21.4, ordered-stream 0.2.0, parking 2.2.1, pastey 0.2.3, pin-project-lite 0.2.19, piper 0.2.5, polling 3.11.0, proc-macro-crate 1.3.1, proc-macro-crate 2.0.2, proc-macro-crate 3.5.0, proc-macro2 1.0.107, quote 1.0.47, ref-cast 1.0.27, ref-cast-impl 1.0.27, rustc-hash 2.1.3, rustix 1.1.6, rustversion 1.0.23, semver 1.0.28, serde 1.0.230, serde-untagged 0.1.9, serde_core 1.0.230, serde_derive 1.0.230, serde_derive_internals 0.29.1, serde_derive_internals 0.30.0, serde_json 1.0.157, serde_repr 0.1.21, servo_arc 0.4.3, syn 1.0.109, syn 2.0.119, syn 3.0.10, system-deps 6.2.2, thiserror 1.0.69, thiserror 2.0.21, thiserror-impl 1.0.69, thiserror-impl 2.0.21, typed-path 0.13.0, typeid 1.0.3, unicode-ident 1.0.27, x11 2.21.0, x11-dl 2.21.0, zmij 1.0.23, zvariant_utils 4.2.2
 
 ```
 Permission is hereby granted, free of charge, to any
@@ -1980,7 +1980,7 @@ DEALINGS IN THE SOFTWARE.
 
 ### MIT
 
-aho-corasick 1.1.5, byteorder 1.5.0, byteorder-lite 0.1.0, encoding_rs_io 0.1.8, globset 0.4.22, grep-matcher 0.1.10, grep-regex 0.1.14, grep-searcher 0.1.17, ignore 0.4.35, jiff 1.0.3, jiff-core 1.0.2, memchr 2.8.3, walkdir 2.5.0
+aho-corasick 1.1.5, byteorder 1.5.0, byteorder-lite 0.1.0, encoding_rs_io 0.1.8, globset 0.4.22, grep-matcher 0.1.10, grep-regex 0.1.15, grep-searcher 0.1.18, ignore 0.4.35, jiff 1.0.3, jiff-core 1.0.2, memchr 2.8.3, walkdir 2.5.0
 
 ```
 The MIT License (MIT)
@@ -4429,7 +4429,7 @@ DEALINGS IN THE SOFTWARE.
 
 ### MIT
 
-field-offset 0.3.6
+field-offset 0.3.8
 
 ```
 MIT License
@@ -5618,7 +5618,7 @@ THE SOFTWARE.
 
 ### MIT
 
-libc 0.2.191
+libc 0.2.192
 
 ```
 Copyright (c) The Rust Project Developers
@@ -5976,7 +5976,7 @@ SOFTWARE.
 
 ### MIT
 
-mio 1.2.4
+mio 1.2.6
 
 ```
 Copyright (c) 2014 Carl Lerche and other MIO contributors
@@ -6321,7 +6321,7 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 ### MIT
 
-plist 1.10.5
+plist 1.11.0
 
 ```
 Copyright (c) 2015 Edward Barnard
@@ -7664,7 +7664,7 @@ SOFTWARE.
 
 ### MIT
 
-tokio 1.54.2, tokio-util 0.7.20
+tokio 1.55.0, tokio-util 0.7.20
 
 ```
 MIT License
@@ -7817,7 +7817,7 @@ DEALINGS IN THE SOFTWARE.
 
 ### MIT
 
-tracing 0.1.45, tracing-appender 0.2.5, tracing-attributes 0.1.32, tracing-core 0.1.36, tracing-log 0.2.0, tracing-subscriber 0.3.24
+tracing 0.1.45, tracing-appender 0.2.6, tracing-attributes 0.1.32, tracing-core 0.1.36, tracing-log 0.2.0, tracing-subscriber 0.3.24
 
 ```
 Copyright (c) 2019 Tokio Contributors
@@ -8740,7 +8740,7 @@ SOFTWARE.
 
 ### MIT
 
-zbus 5.19.0, zbus_macros 5.19.0, zbus_names 4.3.4, zvariant 5.15.0, zvariant_derive 5.15.0
+zbus 5.19.3, zbus_macros 5.19.3, zbus_names 4.3.4, zvariant 5.15.3, zvariant_derive 5.15.0
 
 ```
 Copyright (c) 2024 Zeeshan Ali Khan & zbus contributors
@@ -8900,7 +8900,7 @@ DEALINGS IN THE SOFTWARE.
 
 ### MIT
 
-zip 9.9.0
+zip 9.10.0
 
 ```
 The MIT License (MIT)
