@@ -27,8 +27,8 @@
   "status": {
     "success": "#859900",
     "warning": "#b58900",
-    "error": "#dc322f",
-    "foreground": "#ffffff"
+    "error": "#f07a76",
+    "foreground": "#002b36"
   },
   "syntax": {
     "keyword": "#859900",

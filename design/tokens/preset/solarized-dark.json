@@ -69,10 +69,10 @@
           "$value": "#b58900"
         },
         "error": {
-          "$value": "#dc322f"
+          "$value": "#f07a76"
         },
         "foreground": {
-          "$value": "#ffffff"
+          "$value": "#002b36"
         }
       },
       "syntax": {

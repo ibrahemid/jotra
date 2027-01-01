@@ -63,6 +63,20 @@ describe("app theme tokens contrast (WCAG AA, all presets)", () => {
         expect(contrast(preset.accent.default, preset.bg.canvas)).toBeGreaterThanOrEqual(AA_LARGE);
       });
 
+      // StatusIcon draws these on a toast (raised) and a file bar (selected).
+      // The accent marks a toast only.
+      const marks = { success: preset.status.success, warning: preset.status.warning, error: preset.status.error };
+      for (const [tone, mark] of Object.entries(marks)) {
+        it(`the ${tone} mark reads as a UI element on a toast and on a file bar (3.0:1)`, () => {
+          expect(contrast(mark, preset.bg.raised)).toBeGreaterThanOrEqual(AA_LARGE);
+          expect(contrast(mark, preset.bg.selected)).toBeGreaterThanOrEqual(AA_LARGE);
+        });
+      }
+
+      it("the info mark reads as a UI element on a toast (3.0:1)", () => {
+        expect(contrast(preset.accent.default, preset.bg.raised)).toBeGreaterThanOrEqual(AA_LARGE);
+      });
+
       it("accent-fg text meets 4.5:1 on the accent fill", () => {
         expect(contrast(preset.accent.fg, preset.accent.default)).toBeGreaterThanOrEqual(AA_TEXT);
       });
@@ -73,7 +87,7 @@ describe("app theme tokens contrast (WCAG AA, all presets)", () => {
 
       // status-foreground is the label color for the filled danger control
       // (the only on-status text in the app: ConfirmDialog .is-danger on the
-      // error fill). success/warning are decorative-only and carry no text, so
+      // error fill). success/warning are marks and carry no text, so
       // a single on-color is asserted against the error fill it actually paints.
       it("status-foreground text meets 4.5:1 on the error fill", () => {
         expect(contrast(preset.status.foreground, preset.status.error)).toBeGreaterThanOrEqual(AA_TEXT);
