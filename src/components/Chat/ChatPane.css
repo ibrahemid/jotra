@@ -777,6 +777,10 @@
 .chat-chip-remove {
   display: inline-flex;
   align-items: center;
+  justify-content: center;
+  min-width: 24px;
+  min-height: 24px;
+  margin-block: -4px;
   padding: 0;
   border: none;
   background: transparent;
