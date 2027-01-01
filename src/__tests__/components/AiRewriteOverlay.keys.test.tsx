@@ -22,6 +22,7 @@ vi.mock("../../stores/global/ai-rewrite", () => ({
   aiRewriteStore: {
     isOpen: () => true,
     status: () => status(),
+    isCutOff: () => false,
     changes: () => changes(),
     actionLabel: () => "Proofread",
     original: () => "The launch slips to March.",

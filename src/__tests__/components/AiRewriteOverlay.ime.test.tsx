@@ -10,6 +10,7 @@ vi.mock("../../stores/global/ai-rewrite", () => ({
   aiRewriteStore: {
     isOpen: () => true,
     status: () => "awaiting-instruction",
+    isCutOff: () => false,
     actionLabel: () => "Rewrite",
     original: () => "before",
     result: () => "",

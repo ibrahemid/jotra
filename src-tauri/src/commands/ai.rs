@@ -267,24 +267,24 @@ pub fn set_provider_inner(
     )
 }
 
-/// Emits one event of a rewrite's stream, whichever way it was reached.
-fn emit_stream_event(app: &AppHandle, request_id: &str, event: StreamEvent) {
-    match event {
-        StreamEvent::Chunk(content) => emit_ai(app, request_id, "chunk", Some(content)),
-        StreamEvent::Done => emit_ai(app, request_id, "done", None),
-        StreamEvent::Error(message) => emit_ai(app, request_id, "error", Some(message)),
+/// One event of a rewrite's stream as the window receives it.
+fn rewrite_frame(request_id: &str, event: StreamEvent) -> JotraFrontendEvent {
+    let (kind, text, truncated) = match event {
+        StreamEvent::Chunk(content) => ("chunk", Some(content), false),
+        StreamEvent::Done { truncated } => ("done", None, truncated),
+        StreamEvent::Error(message) => ("error", Some(message), false),
+    };
+    JotraFrontendEvent::AiRewrite {
+        request_id: request_id.to_string(),
+        kind: kind.to_string(),
+        text,
+        truncated,
     }
 }
 
-fn emit_ai(app: &AppHandle, request_id: &str, kind: &str, text: Option<String>) {
-    if let Err(e) = emit_event(
-        app,
-        JotraFrontendEvent::AiRewrite {
-            request_id: request_id.to_string(),
-            kind: kind.to_string(),
-            text,
-        },
-    ) {
+/// Emits one event of a rewrite's stream, whichever way it was reached.
+fn emit_stream_event(app: &AppHandle, request_id: &str, event: StreamEvent) {
+    if let Err(e) = emit_event(app, rewrite_frame(request_id, event)) {
         tracing::warn!(error = %e, "failed to emit ai-rewrite event");
     }
 }
@@ -525,6 +525,23 @@ mod tests {
         ] {
             assert!(LIB_RS.contains(command), "{command} is not registered");
         }
+    }
+
+    #[test]
+    fn the_end_of_a_rewrite_says_when_the_model_did_not_finish() {
+        let frame = |truncated| {
+            serde_json::to_value(rewrite_frame("r-1", StreamEvent::Done { truncated }))
+                .expect("the frame serializes")["payload"]
+                .clone()
+        };
+        assert_eq!(
+            frame(true),
+            serde_json::json!({ "request_id": "r-1", "kind": "done", "truncated": true })
+        );
+        assert_eq!(
+            frame(false),
+            serde_json::json!({ "request_id": "r-1", "kind": "done" })
+        );
     }
 
     #[test]

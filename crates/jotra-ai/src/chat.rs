@@ -2129,6 +2129,7 @@ async fn run_chat_stream(
 
     let mut stream = response.bytes_stream();
     let mut lines = SseLines::default();
+    let mut is_whole = false;
     loop {
         let item = tokio::select! {
             biased;
@@ -2191,6 +2192,7 @@ async fn run_chat_stream(
                     )));
                     return;
                 }
+                Delta::Stopped => is_whole = true,
                 Delta::Ignore => {}
             }
         }
@@ -2199,7 +2201,11 @@ async fn run_chat_stream(
     if cancel.is_cancelled() {
         return;
     }
-    on_event(ChatEvent::Done { truncated: false });
+    // The server closed without marking the end. Its last word on whether the
+    // model was finished is all there is to go by.
+    on_event(ChatEvent::Done {
+        truncated: !is_whole,
+    });
 }
 
 /// What a reply has produced so far: everything the model wrote, and the part
@@ -4656,6 +4662,31 @@ data: [DONE]\n\n";
             events.last().map(String::as_str),
             Some("done:true"),
             "a reply that stopped at the ceiling read as a whole one"
+        );
+    }
+
+    #[test]
+    fn a_reply_whose_server_closed_mid_sentence_says_it_was_cut() {
+        let ended = |body: &'static str| {
+            let (base, _seen) = spawn_mock(
+                "HTTP/1.1 200 OK",
+                "Content-Type: text/event-stream\r\nConnection: close\r\n",
+                body,
+            );
+            let prepared = prepared_for(&base, Provider::OpenAiCompatible, None);
+            run_against(&prepared, token(false)).pop()
+        };
+        assert_eq!(
+            ended("data: {\"choices\":[{\"delta\":{\"content\":\"half an ans\"}}]}\n\n"),
+            Some("done:true".to_string())
+        );
+        assert_eq!(
+            ended(
+                "data: {\"choices\":[{\"delta\":{\"content\":\"an answer\"}}]}\n\n\
+                 data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n"
+            ),
+            Some("done:false".to_string()),
+            "a server that leaves out the end mark still said the reply was whole"
         );
     }
 

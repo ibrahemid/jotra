@@ -632,7 +632,7 @@ impl OnDeviceReply {
                 self.sent = snapshot;
                 Some(StreamEvent::Chunk(added))
             }
-            OnDeviceEvent::Done => Some(StreamEvent::Done),
+            OnDeviceEvent::Done => Some(StreamEvent::Done { truncated: false }),
             OnDeviceEvent::Failed(code) => {
                 let failure = OnDeviceFailure::from_code(code);
                 tracing::warn!(reason = failure.as_str(), "on-device rewrite failed");
@@ -731,14 +731,22 @@ pub fn is_consented(cfg: &AiConfig, host: &str) -> bool {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StreamEvent {
     Chunk(String),
-    Done,
+    /// The reply ended. `truncated` says the model did not finish it, so what
+    /// arrived is the start of a text and never stands in for the whole.
+    Done {
+        truncated: bool,
+    },
     Error(String),
 }
 
 /// One parsed SSE `data:` line.
 enum SseLine {
     Chunk(String),
-    Done,
+    Done {
+        truncated: bool,
+    },
+    /// The model said the reply is whole; the end of the stream follows.
+    Stopped,
     /// The server reported a failure mid-stream. Carries nothing it wrote: an
     /// error frame's fields are response text, which can quote the request.
     Failed,
@@ -756,9 +764,9 @@ const STREAM_FAILED: &str = "The model server ended the reply.";
 fn parse_sse_line(provider: Provider, line: &str) -> SseLine {
     match chat::parse_delta(provider, line) {
         jotra_core::chat::Delta::Text(content) => SseLine::Chunk(content),
-        // A reply cut off at the token ceiling still ends the stream. The
-        // rewrite surface has nowhere to say so, so it takes what arrived.
-        jotra_core::chat::Delta::Done | jotra_core::chat::Delta::Truncated => SseLine::Done,
+        jotra_core::chat::Delta::Done => SseLine::Done { truncated: false },
+        jotra_core::chat::Delta::Truncated => SseLine::Done { truncated: true },
+        jotra_core::chat::Delta::Stopped => SseLine::Stopped,
         jotra_core::chat::Delta::Failed => SseLine::Failed,
         jotra_core::chat::Delta::Ignore => SseLine::Ignore,
     }
@@ -882,6 +890,7 @@ pub async fn run_rewrite_stream(
 
     let mut stream = response.bytes_stream();
     let mut lines = SseLines::default();
+    let mut is_whole = false;
     loop {
         let item = tokio::select! {
             biased;
@@ -910,10 +919,11 @@ pub async fn run_rewrite_stream(
         for line in complete {
             match parse_sse_line(prepared.provider, &line) {
                 SseLine::Chunk(content) => on_event(StreamEvent::Chunk(content)),
-                SseLine::Done => {
-                    on_event(StreamEvent::Done);
+                SseLine::Done { truncated } => {
+                    on_event(StreamEvent::Done { truncated });
                     return;
                 }
+                SseLine::Stopped => is_whole = true,
                 // Ending as Done would hand back an empty rewrite that reads
                 // as a model with nothing to say.
                 SseLine::Failed => {
@@ -929,7 +939,11 @@ pub async fn run_rewrite_stream(
     if cancel.is_cancelled() {
         return;
     }
-    on_event(StreamEvent::Done);
+    // The server closed without marking the end. Its last word on whether the
+    // model was finished is all there is to go by.
+    on_event(StreamEvent::Done {
+        truncated: !is_whole,
+    });
 }
 
 /// How much of a refusal body is read before the rest is dropped.
@@ -1898,7 +1912,7 @@ mod tests {
     fn parse_sse_recognizes_done_and_ignores_noise() {
         assert!(matches!(
             parse_sse_line(Provider::OpenAiCompatible, "data: [DONE]"),
-            SseLine::Done
+            SseLine::Done { truncated: false }
         ));
         assert!(matches!(
             parse_sse_line(Provider::OpenAiCompatible, ": keep-alive"),
@@ -1966,7 +1980,7 @@ mod tests {
         );
         assert!(matches!(
             parse_sse_line(Provider::OpenAiCompatible, &lines[1]),
-            SseLine::Done
+            SseLine::Done { truncated: false }
         ));
     }
 
@@ -2075,7 +2089,10 @@ mod tests {
             reply.event(OnDeviceEvent::Snapshot("Hello, wörld".to_string())),
             Some(StreamEvent::Chunk("lo, wörld".to_string()))
         );
-        assert_eq!(reply.event(OnDeviceEvent::Done), Some(StreamEvent::Done));
+        assert_eq!(
+            reply.event(OnDeviceEvent::Done),
+            Some(StreamEvent::Done { truncated: false })
+        );
 
         let mut changed = OnDeviceReply::default();
         changed.event(OnDeviceEvent::Snapshot("Hello".to_string()));
@@ -2180,7 +2197,7 @@ mod tests {
             vec![
                 StreamEvent::Chunk("Hel".to_string()),
                 StreamEvent::Chunk("lo".to_string()),
-                StreamEvent::Done,
+                StreamEvent::Done { truncated: false },
             ]
         );
         assert!(!bridge.stopped.load(Ordering::SeqCst));
@@ -2998,7 +3015,8 @@ mod tests {
                 let mut collected = sink.lock().expect("events");
                 match event {
                     StreamEvent::Chunk(text) => collected.push(format!("chunk:{text}")),
-                    StreamEvent::Done => collected.push("done".to_string()),
+                    StreamEvent::Done { truncated: false } => collected.push("done".to_string()),
+                    StreamEvent::Done { truncated: true } => collected.push("cut".to_string()),
                     StreamEvent::Error(message) => collected.push(format!("error:{message}")),
                 }
             })
@@ -3021,7 +3039,8 @@ mod tests {
                 let mut ev = events_task.lock().unwrap();
                 match event {
                     StreamEvent::Chunk(c) => ev.push(format!("chunk:{c}")),
-                    StreamEvent::Done => ev.push("done".to_string()),
+                    StreamEvent::Done { truncated: false } => ev.push("done".to_string()),
+                    StreamEvent::Done { truncated: true } => ev.push("cut".to_string()),
                     StreamEvent::Error(m) => ev.push(format!("error:{m}")),
                 }
             })
@@ -3042,6 +3061,27 @@ mod tests {
         );
         let events = run_against(base, CancellationToken::new());
         assert_eq!(events, vec!["chunk:Hel", "chunk:lo", "done"]);
+    }
+
+    #[test]
+    fn a_reply_the_model_did_not_finish_ends_cut() {
+        let served = |body: &'static str| {
+            let base = spawn_mock(
+                "HTTP/1.1 200 OK",
+                "Content-Type: text/event-stream\r\nConnection: close\r\n",
+                body,
+            );
+            run_against(base, CancellationToken::new())
+        };
+        let at_the_ceiling = "data: {\"choices\":[{\"delta\":{\"content\":\"half\"}}]}\n\n\
+                    data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"length\"}]}\n\n\
+                    data: [DONE]\n\n";
+        assert_eq!(served(at_the_ceiling), vec!["chunk:half", "cut"]);
+        let closed_mid_reply = "data: {\"choices\":[{\"delta\":{\"content\":\"half\"}}]}\n\n";
+        assert_eq!(served(closed_mid_reply), vec!["chunk:half", "cut"]);
+        let closed_once_whole = "data: {\"choices\":[{\"delta\":{\"content\":\"all\"}}]}\n\n\
+                    data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n";
+        assert_eq!(served(closed_once_whole), vec!["chunk:all", "done"]);
     }
 
     #[test]

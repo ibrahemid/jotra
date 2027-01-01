@@ -120,12 +120,16 @@ pub enum JotraFrontendEvent {
     #[serde(rename = "update:status")]
     UpdateStatus(UpdatePhase),
 
+    /// One frame of a rewrite: `chunk`, `done` or `error`. `truncated` is
+    /// carried by `done` and says the model did not finish the text.
     #[serde(rename = "ai:rewrite")]
     AiRewrite {
         request_id: String,
         kind: String,
         #[serde(skip_serializing_if = "Option::is_none")]
         text: Option<String>,
+        #[serde(skip_serializing_if = "std::ops::Not::not")]
+        truncated: bool,
     },
 
     /// One frame of a chat reply, or its terminal state: `chunk`, `done`,

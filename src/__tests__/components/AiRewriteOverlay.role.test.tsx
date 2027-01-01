@@ -8,7 +8,8 @@ import { render, cleanup } from "@solidjs/testing-library";
 const h = await vi.hoisted(async () => {
   const { createSignal } = await import("solid-js");
   const [status, setStatus] = createSignal("done");
-  return { status, setStatus };
+  const [isCutOff, setIsCutOff] = createSignal(false);
+  return { status, setStatus, isCutOff, setIsCutOff };
 });
 
 vi.mock("../../stores/global/ai-rewrite", () => ({
@@ -16,6 +17,7 @@ vi.mock("../../stores/global/ai-rewrite", () => ({
     isOpen: () => true,
     status: h.status,
     changes: () => null,
+    isCutOff: h.isCutOff,
     actionLabel: () => "Rewrite",
     original: () => "before",
     result: () => "after",
@@ -33,6 +35,7 @@ import AiRewriteOverlay from "../../components/AiRewrite/AiRewriteOverlay";
 
 afterEach(() => {
   h.setStatus("done");
+  h.setIsCutOff(false);
   cleanup();
 });
 
@@ -54,5 +57,13 @@ describe("the rewrite overlay", () => {
     h.setStatus("error");
     const { container } = render(() => <AiRewriteOverlay />);
     expect(container.querySelector(".ai-overlay-status")!.textContent).toBe("Could not rewrite");
+  });
+
+  it("says a result the model did not finish was cut off", () => {
+    const { container } = render(() => <AiRewriteOverlay />);
+    const status = container.querySelector(".ai-overlay-status")!;
+    expect(status.textContent).toBe("Ready to apply");
+    h.setIsCutOff(true);
+    expect(status.textContent).toBe("Reply was cut off");
   });
 });

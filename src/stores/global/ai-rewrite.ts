@@ -55,6 +55,8 @@ function createAiRewriteStore() {
   // The words the finished result changed, marked in place, or null while it
   // streams and when the comparison was refused (CH-09).
   const [changes, setChanges] = createSignal<WordSpan[] | null>(null);
+  // The model stopped before the end of the text, so the result is a start of it.
+  const [isCutOff, setIsCutOff] = createSignal(false);
 
   // Switching or closing the anchored tab discards the preview: the offsets no
   // longer refer to the buffer the user is looking at.
@@ -70,6 +72,7 @@ function createAiRewriteStore() {
   function reset() {
     setSession(null);
     setChanges(null);
+    setIsCutOff(false);
     setResult("");
     setStatus("idle");
     setErrorMessage("");
@@ -81,6 +84,7 @@ function createAiRewriteStore() {
     if (!s) return;
     setResult("");
     setChanges(null);
+    setIsCutOff(false);
     setErrorMessage("");
     setStatus("streaming");
     // The request id is already on the session (set synchronously in start), so
@@ -152,6 +156,7 @@ function createAiRewriteStore() {
       if (status() === "streaming") setResult((r) => r + (payload.text ?? ""));
     } else if (payload.kind === "done") {
       if (status() === "streaming") {
+        setIsCutOff(payload.truncated === true);
         setStatus("done");
         compare(s);
       }
@@ -221,6 +226,7 @@ function createAiRewriteStore() {
     status,
     result,
     changes,
+    isCutOff,
     errorMessage,
     instruction,
     setInstruction,

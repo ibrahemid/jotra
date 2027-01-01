@@ -69,8 +69,12 @@ export default function AiRewriteOverlay() {
       <div class="ai-overlay" role="region" aria-label="Rewrite preview">
         <div class="ai-overlay-header">
           <span class="ai-overlay-action">{store.actionLabel()}</span>
-          <span class="ai-overlay-status" data-status={store.status()} aria-live="polite">
-            {STATUS_LABELS[store.status()] ?? ""}
+          <span
+            class="ai-overlay-status"
+            data-status={store.isCutOff() ? "cut" : store.status()}
+            aria-live="polite"
+          >
+            {store.isCutOff() ? "Reply was cut off" : (STATUS_LABELS[store.status()] ?? "")}
           </span>
           <Tooltip label="Discard rewrite" chord="Escape">
             <Button

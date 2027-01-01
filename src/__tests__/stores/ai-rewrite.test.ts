@@ -105,6 +105,21 @@ describe("aiRewriteStore streaming state machine", () => {
     expect(aiRewriteStore.changes()).toBeNull();
   });
 
+  it("knows a result the model did not finish, and forgets it on the next run", () => {
+    aiRewriteStore.start("proofread", range);
+    const id = lastRequestId();
+    aiRewriteStore.handleStreamEvent({ request_id: id, kind: "chunk", text: "Hel" });
+    expect(aiRewriteStore.isCutOff()).toBe(false);
+    aiRewriteStore.handleStreamEvent({ request_id: id, kind: "done", truncated: true });
+    expect(aiRewriteStore.status()).toBe("done");
+    expect(aiRewriteStore.isCutOff()).toBe(true);
+
+    aiRewriteStore.start("proofread", range);
+    expect(aiRewriteStore.isCutOff()).toBe(false);
+    aiRewriteStore.handleStreamEvent({ request_id: lastRequestId(), kind: "done" });
+    expect(aiRewriteStore.isCutOff()).toBe(false);
+  });
+
   it("keeps the two texts when the comparison is refused", async () => {
     aiWordDiff.mockRejectedValue("this text is too large to compare");
     aiRewriteStore.start("proofread", range);

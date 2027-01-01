@@ -505,10 +505,14 @@ pub fn prepare_clean_up(
     prepare_action(ai, &action, text, lookup_key).map(CleanUpRequest::Hosted)
 }
 
+/// Why a clean-up whose reply ended early is not used.
+pub const CLEAN_UP_CUT: &str = "The model stopped before the end of the text.";
+
 /// Runs a hosted clean-up to the end and returns the cleaned text.
 ///
-/// `Err` carries a plain message when the request failed, was stopped, or
-/// came back without words; the caller then inserts the transcript as heard.
+/// `Err` carries a plain message when the request failed, was stopped, was cut
+/// short by the model, or came back without words; the caller then inserts the
+/// transcript as heard.
 pub async fn run_clean_up(
     client: &reqwest::Client,
     request: &PreparedRequest,
@@ -518,7 +522,8 @@ pub async fn run_clean_up(
     let mut ended: Option<Result<(), String>> = None;
     run_rewrite_stream(client, request, cancel, |event| match event {
         StreamEvent::Chunk(chunk) => text.push_str(&chunk),
-        StreamEvent::Done => ended = Some(Ok(())),
+        StreamEvent::Done { truncated: false } => ended = Some(Ok(())),
+        StreamEvent::Done { truncated: true } => ended = Some(Err(CLEAN_UP_CUT.to_string())),
         StreamEvent::Error(message) => ended = Some(Err(message)),
     })
     .await;
@@ -596,6 +601,56 @@ mod tests {
                 let client = crate::connection::build_client().expect("client");
                 transcribe(&client, p, vec![1, 2, 3], None, &CancellationToken::new()).await
             })
+    }
+
+    /// What a clean-up makes of a model server that answers `body`.
+    fn clean_up_of(body: &'static str) -> Result<String, String> {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let base = format!(
+            "http://127.0.0.1:{}/v1",
+            listener.local_addr().expect("addr").port()
+        );
+        std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let _ = stream.read(&mut [0u8; 8192]);
+                let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
+                let _ = stream.write_all(format!("{head}{body}").as_bytes());
+            }
+        });
+        let ai = AiConfig {
+            provider: "custom".to_string(),
+            base_url: base,
+            model: "stub".to_string(),
+            ..AiConfig::default()
+        };
+        let Ok(CleanUpRequest::Hosted(request)) = prepare_clean_up(&ai, "one two", |_| None) else {
+            panic!("a local endpoint prepares a hosted clean-up");
+        };
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime")
+            .block_on(async {
+                let client = crate::connection::build_client().expect("client");
+                run_clean_up(&client, &request, &CancellationToken::new()).await
+            })
+    }
+
+    #[test]
+    fn a_clean_up_the_model_did_not_finish_is_not_used() {
+        assert_eq!(
+            clean_up_of(
+                "data: {\"choices\":[{\"delta\":{\"content\":\"One two.\"}}]}\n\ndata: [DONE]\n\n"
+            ),
+            Ok("One two.".to_string())
+        );
+        assert_eq!(
+            clean_up_of(
+                "data: {\"choices\":[{\"delta\":{\"content\":\"One\"}}]}\n\n\
+                 data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"length\"}]}\n\n"
+            ),
+            Err(CLEAN_UP_CUT.to_string())
+        );
     }
 
     #[test]

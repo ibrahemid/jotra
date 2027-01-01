@@ -161,14 +161,14 @@ mod tests {
     fn the_recorded_anthropic_stream_reads_as_its_reply() {
         let (text, terminals) = replay(Provider::Anthropic, ANTHROPIC_STREAM);
         assert_eq!(text, RECORDED_REPLY);
-        assert_eq!(terminals, vec![Delta::Done]);
+        assert_eq!(terminals, vec![Delta::Stopped, Delta::Done]);
     }
 
     #[test]
     fn the_recorded_openai_stream_reads_as_the_same_reply() {
         let (text, terminals) = replay(Provider::OpenAiCompatible, OPENAI_STREAM);
         assert_eq!(text, RECORDED_REPLY);
-        assert_eq!(terminals, vec![Delta::Done]);
+        assert_eq!(terminals, vec![Delta::Stopped, Delta::Done]);
     }
 
     fn note(path: &str, text: &str) -> AttachedNote {
@@ -307,19 +307,41 @@ mod tests {
             parse_delta(Provider::OpenAiCompatible, frame),
             Delta::Truncated
         );
+        let filtered = "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"content_filter\"}]}";
+        assert_eq!(
+            parse_delta(Provider::OpenAiCompatible, filtered),
+            Delta::Truncated
+        );
+    }
+
+    #[test]
+    fn a_stop_reason_says_the_reply_is_whole() {
         let stopped = "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}";
         assert_eq!(
             parse_delta(Provider::OpenAiCompatible, stopped),
+            Delta::Stopped
+        );
+        let ended = "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}";
+        assert_eq!(parse_delta(Provider::Anthropic, ended), Delta::Stopped);
+        let unsaid = "data: {\"choices\":[{\"delta\":{},\"finish_reason\":null}]}";
+        assert_eq!(
+            parse_delta(Provider::OpenAiCompatible, unsaid),
             Delta::Ignore
         );
     }
 
     #[test]
-    fn an_anthropic_max_tokens_stop_ends_the_reply_as_truncated() {
-        let frame = "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"max_tokens\"}}";
-        assert_eq!(parse_delta(Provider::Anthropic, frame), Delta::Truncated);
-        let ended = "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}";
-        assert_eq!(parse_delta(Provider::Anthropic, ended), Delta::Ignore);
+    fn an_anthropic_stop_before_the_end_is_truncated() {
+        for reason in ["max_tokens", "model_context_window_exceeded", "refusal"] {
+            let frame = format!(
+                "data: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"{reason}\"}}}}"
+            );
+            assert_eq!(
+                parse_delta(Provider::Anthropic, &frame),
+                Delta::Truncated,
+                "{reason}"
+            );
+        }
     }
 
     #[test]
