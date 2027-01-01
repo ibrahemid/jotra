@@ -32,7 +32,7 @@ impl WholeReply {
     /// The answer: the text only when the stream said it was done. A reply cut
     /// short is a refusal, so half a text never stands in for the whole.
     pub fn into_answer(self) -> RewriteAnswer {
-        let refused = |reason: &str| RewriteAnswer::Refused {
+        let refused = |reason: &str| RewriteAnswer::NotRewritten {
             reason: reason.to_string(),
         };
         match self {
@@ -64,7 +64,7 @@ mod tests {
     }
 
     fn refused(reason: &str) -> RewriteAnswer {
-        RewriteAnswer::Refused {
+        RewriteAnswer::NotRewritten {
             reason: reason.to_string(),
         }
     }

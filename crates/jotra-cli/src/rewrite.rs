@@ -52,7 +52,7 @@ pub fn rewrite(arg: Option<&str>, instruction: &str, json: bool, ctx: &Context) 
             }
             Outcome::ok(text)
         }
-        Ok(RewriteAnswer::Refused { reason }) => Outcome::failed(reason),
+        Ok(RewriteAnswer::NotRewritten { reason }) => Outcome::failed(reason),
         Err(why) => Outcome::failed(why.to_string()),
     }
 }

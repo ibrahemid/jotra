@@ -94,7 +94,7 @@ pub fn write_answer(jotra_dir: &Path, token: &str, answer: &RewriteAnswer) -> St
 /// An answer that does not parse is a refusal: no text is made up for it.
 pub fn take_answer(jotra_dir: &Path, token: &str) -> Option<RewriteAnswer> {
     take(&answers_dir(jotra_dir), token).map(|answer| {
-        answer.unwrap_or_else(|| RewriteAnswer::Refused {
+        answer.unwrap_or_else(|| RewriteAnswer::NotRewritten {
             reason: "Jotra's answer could not be read".to_string(),
         })
     })
@@ -175,7 +175,7 @@ mod tests {
         std::fs::write(answers_dir(dir.path()).join("t-1.json"), "{").expect("file");
         assert!(matches!(
             take_answer(dir.path(), "t-1"),
-            Some(RewriteAnswer::Refused { .. })
+            Some(RewriteAnswer::NotRewritten { .. })
         ));
     }
 

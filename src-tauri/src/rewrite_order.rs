@@ -53,7 +53,7 @@ pub fn start_order(app: &AppHandle, ask: &RewriteAsk) {
 }
 
 fn refused(reason: impl ToString) -> RewriteAnswer {
-    RewriteAnswer::Refused {
+    RewriteAnswer::NotRewritten {
         reason: reason.to_string(),
     }
 }

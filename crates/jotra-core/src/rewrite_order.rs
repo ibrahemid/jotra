@@ -41,7 +41,7 @@ pub enum RewriteAnswer {
         text: String,
     },
     /// Nothing was rewritten.
-    Refused {
+    NotRewritten {
         /// Why, as the app words it, holding no text of the order's.
         reason: String,
     },
@@ -54,7 +54,10 @@ impl std::fmt::Debug for RewriteAnswer {
                 .debug_struct("Rewritten")
                 .field("text_len", &text.len())
                 .finish(),
-            Self::Refused { reason } => f.debug_struct("Refused").field("reason", reason).finish(),
+            Self::NotRewritten { reason } => f
+                .debug_struct("NotRewritten")
+                .field("reason", reason)
+                .finish(),
         }
     }
 }
