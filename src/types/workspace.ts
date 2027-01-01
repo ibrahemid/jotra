@@ -20,3 +20,10 @@ export interface DirListing {
   /** The names of those entries, as far as the folder gave them. */
   unreadable_names?: string[];
 }
+
+/** What New file… on a folder opened by hand came to. */
+export interface PickedNewFile {
+  path: string;
+  /** The file was there already, and holds what it held. */
+  existed: boolean;
+}

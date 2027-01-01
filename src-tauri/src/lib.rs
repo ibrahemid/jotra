@@ -691,6 +691,7 @@ pub fn run() {
             commands::workspace::clear_workspace_root,
             commands::workspace::list_workspace_dir,
             commands::workspace::show_workspace_entry_in_file_manager,
+            commands::workspace::pick_new_file,
             commands::workspace::get_workspace_root,
             commands::workspace::search_workspace_files,
             commands::workspace::workspace_index_status,

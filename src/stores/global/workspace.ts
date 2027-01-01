@@ -3,6 +3,7 @@ import { createSignal } from "solid-js";
 import * as tauri from "../../services/tauri";
 import { dirname, isSameOrInside } from "../../lib/path";
 import { createFolderListing } from "./folder-listing";
+import type { PickedNewFile } from "../../types/workspace";
 
 const [root, setRoot] = createSignal<string | null>(null);
 const listing = createFolderListing((path) => tauri.listWorkspaceDir(path), root);
@@ -80,6 +81,13 @@ function handleIndexed(paths: readonly string[]): void {
   for (const folder of folders) void listing.loadDir(folder);
 }
 
+/** Asks where a new file goes, starting at `folder`, and makes it there. `null` when they cancelled. */
+async function newFile(folder: string): Promise<PickedNewFile | null> {
+  const made = await tauri.pickNewFile(folder);
+  if (made && !made.existed) handleChanged(made.path, false);
+  return made;
+}
+
 async function revealEntry(path: string): Promise<void> {
   await tauri.showWorkspaceEntryInFileManager(path);
 }
@@ -95,6 +103,7 @@ export const workspaceStore = {
   unreadableFor: listing.unreadableFor,
   unreadableNamesFor: listing.unreadableNamesFor,
   isLoading: listing.isLoading,
+  newFile,
   revealEntry,
   handleChanged,
   handleSwept,

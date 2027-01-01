@@ -12,6 +12,7 @@ import { showContextMenu, type MenuItem } from "../ContextMenu/ContextMenu";
 import { ConflictCopyBadge } from "./ConflictCopyBadge";
 import {
   confirmAndDeleteNote,
+  createFileInOpenedFolder,
   renameNoteAndLinks,
   showInFileManagerLabel,
 } from "../../lib/note-actions";
@@ -370,6 +371,11 @@ export default function FileTree(props: FileTreeProps) {
       items.push({ label: "Open", action: () => activate(row) });
     } else if (inNotes) {
       items.push({ label: "New file", action: () => void newFileIn(path) });
+    } else {
+      items.push({
+        label: "New file…",
+        action: () => void createFileInOpenedFolder(path, win.tabs.openFile),
+      });
     }
     if (isFile) {
       items.push({ label: "Rename", action: () => startRename(row) });

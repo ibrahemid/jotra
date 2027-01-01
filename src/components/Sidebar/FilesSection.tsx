@@ -5,6 +5,7 @@ import { sidebarFolderStore, type FolderTree } from "../../stores/global/sidebar
 import { showToast } from "../../stores/global/notifications";
 import { basename } from "../../lib/path";
 import { logFailure } from "../../lib/log";
+import { createFileInOpenedFolder } from "../../lib/note-actions";
 import { configStore } from "../../stores/global/config";
 import { executeCommand } from "../../commands/registry";
 import Button from "../Button/Button";
@@ -96,6 +97,16 @@ export default function FilesSection() {
                     )}
                   </Show>
                   <Show when={!isNotes}>
+                    <Tooltip label="New file…">
+                      <button
+                        type="button"
+                        class="sidebar-section-action files-section-action"
+                        aria-label="New file…"
+                        onClick={() => void createFileInOpenedFolder(root(), win.tabs.openFile)}
+                      >
+                        <Icon name="note-pencil" size={16} />
+                      </button>
+                    </Tooltip>
                     <Tooltip label="Close folder">
                       <button
                         type="button"

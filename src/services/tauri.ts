@@ -1491,11 +1491,20 @@ export async function importDroppedImages(
 }
 
 
-import type { DirListing, WorkspaceEntry } from "../types/workspace";
+import type { DirListing, PickedNewFile, WorkspaceEntry } from "../types/workspace";
 export type { DirListing, WorkspaceEntry };
 
 export async function pickWorkspaceFolder(): Promise<string | null> {
   return invoke("pick_workspace_folder");
+}
+
+/**
+ * Asks where a new file goes, the system's panel opened at `folder`, and makes
+ * it there. A file already at the place picked is left as it is. `null` when
+ * they cancelled.
+ */
+export async function pickNewFile(folder: string): Promise<PickedNewFile | null> {
+  return invoke("pick_new_file", { folder });
 }
 
 export async function clearWorkspaceRoot(): Promise<void> {

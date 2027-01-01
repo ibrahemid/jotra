@@ -2,19 +2,26 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
+use chrono::Utc;
 use jotra_core::workspace::file_search::FileHit;
 use jotra_core::workspace::{DirListing, WorkspaceKind};
+use jotra_storage::atomic::write_new;
+use jotra_storage::errors::StorageError;
 use jotra_storage::workspace_grep::{
     self, ContentHit, GrepLimits, GrepOutcome, GrepRequest, ScanObserver,
 };
 use jotra_storage::workspace_store;
 use serde::Serialize;
 use tauri::ipc::Channel;
-use tauri::{AppHandle, Runtime, State};
+use tauri::{AppHandle, Manager, Runtime, State};
 use tauri_plugin_dialog::DialogExt;
 use tracing::warn;
 
+use crate::commands::buffer::{
+    ignore_stamper, ignore_unstamper, save_failure_message, ERR_WRITE_FAILED,
+};
 use crate::commands::config::mutate_config;
+use crate::commands::note_index::{announce_indexed, index_copy};
 use crate::commands::offload::{run_blocking, ERR_COMMAND_STOPPED};
 use crate::state::{AppState, SearchLane};
 use crate::watcher::handler::start_workspace_watcher;
@@ -208,6 +215,103 @@ pub async fn show_workspace_entry_in_file_manager<R: Runtime>(
         } else {
             crate::commands::storage::show_in_file_manager(&target)
         }
+    })
+    .await
+}
+
+/// What New file… on the folder opened by hand came to.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PickedNewFile {
+    /// The file, ready to be opened.
+    pub path: String,
+    /// The file was there already, and holds what it held.
+    pub existed: bool,
+}
+
+/// Where the New file… panel opens and the name it offers: `folder`, which the
+/// folder opened by hand has to hold, and a minted name in the configured
+/// format that nothing in `folder` has yet.
+pub fn suggest_new_file(state: &AppState, folder: &str) -> Result<(PathBuf, String), String> {
+    let (target, is_dir) = workspace_reveal_target(state, folder)?;
+    if !is_dir {
+        return Err(ERR_NOT_IN_FOLDER.to_string());
+    }
+    let now = Utc::now();
+    let offered = crate::notes::mint_note_path(
+        &target,
+        &jotra_core::notes::minted_stem(now),
+        now,
+        state.default_extension(),
+    );
+    let name = offered
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    Ok((target, name))
+}
+
+/// Makes the file the person named in the panel, empty, and lets it be opened.
+///
+/// A file already there is opened as it is, even when the panel asked whether
+/// to replace it: emptying it would lose text that nothing could bring back.
+pub fn make_picked_file(state: &AppState, picked: &Path) -> Result<PickedNewFile, String> {
+    let path = crate::security::resolve_for_containment(picked)
+        .ok_or_else(|| format!("{ERR_WRITE_FAILED}: the place picked cannot be written to"))?;
+    let target = Path::new(&path);
+    if target.is_dir() {
+        return Err(format!("{ERR_WRITE_FAILED}: a folder has that name"));
+    }
+    let existed = target.exists() || {
+        ignore_stamper(state)(target, b"");
+        match write_new(target, b"") {
+            Ok(()) => false,
+            Err(error) => {
+                ignore_unstamper(state)(target);
+                if !target.is_file() {
+                    return Err(save_failure_message(&StorageError::from(error)));
+                }
+                true
+            }
+        }
+    };
+    if !existed {
+        if let Some(key) = index_copy(state, target) {
+            announce_indexed(&state.event_bus, [key]);
+        }
+    }
+    state.authorized_paths.record_for_open(path.clone());
+    Ok(PickedNewFile { path, existed })
+}
+
+/// IPC: asks the person where a new file goes, makes it there and answers it,
+/// or `None` when they cancelled.
+///
+/// `folder` only says where the panel opens ([`suggest_new_file`]). The path
+/// written is the one the system's panel answered, so nothing the webview
+/// sends decides where a file is made.
+#[tauri::command]
+pub async fn pick_new_file(
+    app: tauri::AppHandle,
+    folder: String,
+) -> Result<Option<PickedNewFile>, String> {
+    let (folder, name) = suggest_new_file(&app.state::<AppState>(), &folder)?;
+
+    let (tx, rx) = tokio::sync::oneshot::channel::<Option<tauri_plugin_dialog::FilePath>>();
+    app.dialog()
+        .file()
+        .set_title("New File")
+        .set_directory(&folder)
+        .set_file_name(name)
+        .save_file(move |path| {
+            let _ = tx.send(path);
+        });
+
+    let Some(picked) = rx.await.map_err(|e| e.to_string())? else {
+        return Ok(None);
+    };
+    let picked = picked.into_path().map_err(|e| e.to_string())?;
+    run_blocking(app, ERR_WRITE_FAILED, move |state| {
+        make_picked_file(state, &picked).map(Some)
     })
     .await
 }

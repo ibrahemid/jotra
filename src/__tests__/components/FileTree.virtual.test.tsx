@@ -21,6 +21,7 @@ const h = await vi.hoisted(async () => {
     copyText: vi.fn(async () => {}),
     renameNoteAndLinks: vi.fn(async () => {}),
     confirmAndDeleteNote: vi.fn(async () => {}),
+    createFileInOpenedFolder: vi.fn(async () => {}),
     showToast: vi.fn(),
   };
 });
@@ -46,6 +47,7 @@ vi.mock("../../stores/global/notifications", () => ({ showToast: h.showToast }))
 vi.mock("../../lib/note-actions", () => ({
   renameNoteAndLinks: h.renameNoteAndLinks,
   confirmAndDeleteNote: h.confirmAndDeleteNote,
+  createFileInOpenedFolder: h.createFileInOpenedFolder,
   showInFileManagerLabel: () => "Show in Finder",
 }));
 vi.mock("../../stores/global/notes", () => ({
@@ -253,7 +255,7 @@ describe("a menu on every row (NV-18)", () => {
 
   it("offers the file manager and the path on a folder", () => {
     const { container } = render(() => <FileTree folder={folder} />);
-    expect(menuOf(named(container, "src"))).toEqual(["Show in Finder", "Copy path"]);
+    expect(menuOf(named(container, "src"))).toEqual(["New file…", "Show in Finder", "Copy path"]);
     h.menu.find((item) => item.label === "Show in Finder")!.action();
     expect(revealEntry).toHaveBeenCalledWith("/w/src");
   });
@@ -263,6 +265,14 @@ describe("a menu on every row (NV-18)", () => {
     expect(menuOf(named(container, "main.rs"))).toEqual(["Open", "Rename", "Show in Finder", "Copy path", "Move to Trash"]);
     h.menu.find((item) => item.label === "Copy path")!.action();
     await vi.waitFor(() => expect(h.copyText).toHaveBeenCalledWith("/w/main.rs"));
+  });
+
+  it("asks where a new file goes in a folder outside the notes folder", () => {
+    const { container } = render(() => <FileTree folder={folder} />);
+    menuOf(named(container, "src"));
+    h.menu.find((item) => item.label === "New file…")!.action();
+    expect(h.createFileInOpenedFolder).toHaveBeenCalledWith("/w/src", h.openFile);
+    expect(h.newNoteInFolder).not.toHaveBeenCalled();
   });
 
   it("adds New file on a folder the notes folder holds", () => {

@@ -5,6 +5,7 @@ vi.mock("../../services/tauri", () => ({
   clearWorkspaceRoot: vi.fn().mockResolvedValue(undefined),
   listWorkspaceDir: vi.fn(),
   getWorkspaceRoot: vi.fn(),
+  pickNewFile: vi.fn(),
 }));
 
 import { workspaceStore } from "../../stores/global/workspace";
@@ -13,6 +14,7 @@ import {
   clearWorkspaceRoot,
   listWorkspaceDir,
   getWorkspaceRoot,
+  pickNewFile,
 } from "../../services/tauri";
 import type { WorkspaceEntry } from "../../types/workspace";
 
@@ -49,6 +51,24 @@ describe("workspaceStore", () => {
     const root = await workspaceStore.openFolder();
     expect(root).toBe("/picked");
     expect(workspaceStore.root()).toBe("/picked");
+  });
+
+  it("newFile lists the folder that holds the file again, and only when one was made", async () => {
+    mockedPick.mockResolvedValue("/w");
+    mockedList.mockResolvedValue({ entries: [], unreadable: 0 });
+    await workspaceStore.openFolder();
+    await workspaceStore.loadDir("/w/src");
+    mockedList.mockClear();
+
+    vi.mocked(pickNewFile).mockResolvedValueOnce({ path: "/w/src/old.md", existed: true });
+    await workspaceStore.newFile("/w/src");
+    vi.mocked(pickNewFile).mockResolvedValueOnce(null);
+    expect(await workspaceStore.newFile("/w/src")).toBeNull();
+    expect(mockedList).not.toHaveBeenCalled();
+
+    vi.mocked(pickNewFile).mockResolvedValueOnce({ path: "/w/src/new.md", existed: false });
+    await workspaceStore.newFile("/w/src");
+    expect(mockedList.mock.calls).toEqual([["/w/src"]]);
   });
 
   it("openFolder keeps existing state when the picker is cancelled", async () => {

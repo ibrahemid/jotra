@@ -15,6 +15,7 @@ import { formatSaveError } from "./save-error";
 import { detectPlatform } from "./platform";
 import { noteFiles } from "../stores/global/note-files";
 import type { ChangeChoice, ResolveOutcome } from "../types/buffer";
+import type { PickedNewFile } from "../types/workspace";
 import { userErrorText } from "./error-text";
 
 export { noteName };
@@ -92,6 +93,28 @@ export function noteIsDeletable(id: string): boolean {
   if (!doc.source_path) return true;
   const opened = workspaceStore.root();
   return notesStore.contains(doc.source_path) || (opened !== null && isSameOrInside(doc.source_path, opened));
+}
+
+/**
+ * New file… in the folder opened by hand: asks where the file goes, makes it
+ * and opens it. A file already at that place is opened as it is, and the toast
+ * says so, since the system's panel offered to replace it.
+ */
+export async function createFileInOpenedFolder(
+  folder: string,
+  open: (path: string) => Promise<unknown>,
+): Promise<void> {
+  let made: PickedNewFile | null;
+  try {
+    made = await workspaceStore.newFile(folder);
+  } catch (error) {
+    logFailure("a file could not be created in the opened folder");
+    showToast(`Could not create the file: ${formatSaveError(error)}`, "error");
+    return;
+  }
+  if (made === null) return;
+  await open(made.path);
+  if (made.existed) showToast(`"${basename(made.path)}" was already there. It was opened, not replaced.`);
 }
 
 /** What the platform calls its file manager. */
