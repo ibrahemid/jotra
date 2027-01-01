@@ -544,7 +544,8 @@ pub fn endpoint_state_from(cfg: &AiConfig, key_state: AiKeyState) -> ChatEndpoin
     match polish::resolve_endpoint(&cfg.effective_base_url()) {
         Ok(target) => ChatEndpointState {
             is_consented: !target.is_hosted || is_consented(cfg, &target.host),
-            sends_key: base.key_state.is_set && target.takes_key(),
+            sends_key: base.key_state.is_set
+                && crate::connection::takes_key(&target, &cfg.provider),
             host: Some(target.host),
             host_port: Some(target.host_port),
             is_hosted: target.is_hosted,
@@ -553,17 +554,6 @@ pub fn endpoint_state_from(cfg: &AiConfig, key_state: AiKeyState) -> ChatEndpoin
             ..base
         },
         Err(_) => base,
-    }
-}
-
-/// Whether answering "is a key set?" would reach the keychain for nothing.
-///
-/// A local endpoint needs no key, and every keychain read on macOS can raise a
-/// system password prompt, so the question is not asked for a local one.
-pub fn needs_key_lookup(cfg: &AiConfig) -> bool {
-    match polish::resolve_endpoint(&cfg.effective_base_url()) {
-        Ok(target) => target.takes_key(),
-        Err(_) => false,
     }
 }
 
@@ -891,7 +881,7 @@ pub fn prepare_chat(
             None => None,
         }
     } else {
-        None
+        crate::connection::stored_key_for(&target, &cfg.provider, lookup_key)
     };
 
     // The turns are fitted to what the endpoint's context leaves after the
@@ -3469,7 +3459,7 @@ mod tests {
         })
         .expect("prepared");
         assert!(prepared.api_key.is_none());
-        assert!(!needs_key_lookup(&cfg));
+        assert!(!crate::connection::needs_key_lookup(&cfg));
     }
 
     #[test]
@@ -3676,7 +3666,7 @@ mod tests {
     #[test]
     fn a_local_endpoint_reads_as_consented_and_raises_no_keychain_prompt() {
         let cfg = config(true, "http://localhost:11434/v1", "llama3");
-        assert!(!needs_key_lookup(&cfg));
+        assert!(!crate::connection::needs_key_lookup(&cfg));
         let state = endpoint_state_from(
             &cfg,
             AiKeyState {

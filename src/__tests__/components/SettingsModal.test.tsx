@@ -2247,9 +2247,11 @@ describe("AI section", () => {
     expect(custom.container.querySelector('[data-setting-id="ai.base_url"]')).not.toBeNull();
   });
 
-  it("hides the key row for a provider on this machine", async () => {
+  it("offers an optional key for a provider on this machine", async () => {
     const { container } = await openAiSection({ provider: "ollama", model: "" });
-    expect(container.querySelector('[data-setting-id="ai.api_key"]')).toBeNull();
+    await waitFor(() =>
+      expect(container.querySelector<HTMLInputElement>('[data-setting="ai_api_key"]')?.placeholder).toBe("Optional"),
+    );
   });
 
   it("offers the provider's own key page", async () => {

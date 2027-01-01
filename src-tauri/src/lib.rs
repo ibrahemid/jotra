@@ -812,6 +812,8 @@ pub fn run() {
                 let cfg_window = {
                     let state = app.state::<AppState>();
                     let cfg = recover_poison(state.config.lock(), "lib::setup:window_geometry");
+                    app.state::<commands::ai::AiState>()
+                        .restore_local_keys(&cfg.ai.local_keys);
                     cfg.window.clone()
                 };
                 if let Some(window) = app.get_webview_window("main") {

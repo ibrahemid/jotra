@@ -701,6 +701,18 @@ that host is allowed, once per host. A key is optional there, the turn budget is
 and its requests skip the system proxy. llama.cpp (port 8080) and Jan (port 1337) join the local
 rows of section 2, and the probe of section 4 knocks on all four ports.
 
+### 16. A local provider can have a key, amended 2027-01-02
+
+Jan, LM Studio, llama.cpp and Ollama can each be set to require a key. The key row shows for them,
+marked optional, and the key goes where every other one goes: the credential store, under the
+provider's id. It is sent only to that provider's own row, which the table pins to this machine, so
+no consent is asked for. A typed address on this machine still gets none, because the `custom` key
+may have been saved for another host.
+
+`ai.local_keys` in `config.toml` lists the local providers a key was saved for, never the key. The
+store is asked about a local provider only when it is listed, so a person who saved none sees no
+password prompt. The localhost probe stays keyless (section 4).
+
 ## Consequences
 
 **Callers.** `AiConfig` changes shape; every reader of `ai.preset`, `ai.enabled`, `ai.chat.provider`

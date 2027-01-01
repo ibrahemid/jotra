@@ -353,6 +353,14 @@ pub const PROVIDERS: &[ProviderInfo] = &[
     },
 ];
 
+/// Whether an id is a runtime on this machine ([`ProviderGroup::Local`]).
+pub fn is_local(id: &str) -> bool {
+    matches!(
+        provider(id).map(|row| row.group),
+        Some(ProviderGroup::Local)
+    )
+}
+
 /// The row for an id, or `None` when the id is not one of ours.
 pub fn provider(id: &str) -> Option<&'static ProviderInfo> {
     PROVIDERS.iter().find(|p| p.id == id)
