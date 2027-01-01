@@ -57,7 +57,8 @@ const ERR_ENCODING_LOSSY = "ERR_ENCODING_LOSSY";
 export const ERR_NOT_A_NOTE = "ERR_NOT_A_NOTE";
 
 /** commands::notes::NOT_YOURS_TO_DELETE. */
-export const NOT_YOURS_TO_DELETE = "Only files in your folder can be moved to the Trash from here.";
+export const NOT_YOURS_TO_DELETE =
+  "Only files in your folder or the folder you opened can be moved to the Trash from here.";
 
 /** commands::notes::NOTHING_TO_PUT_BACK. */
 export const NOTHING_TO_PUT_BACK = "There is nothing to put back.";
