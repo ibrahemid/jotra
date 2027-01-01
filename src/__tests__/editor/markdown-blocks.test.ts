@@ -383,8 +383,7 @@ describe("drawing the blocks", () => {
     views.push(view);
     ensureSyntaxTree(view.state, doc.length, 5000);
     view.dispatch({ effects: setBlockWindow.of({ from: 0, to: doc.length }) });
-    await settle();
-    expect(measuredHeight(diagramKey(source, "light"))).toBe(DRAWN);
+    await vi.waitFor(() => expect(measuredHeight(diagramKey(source, "light"))).toBe(DRAWN), { timeout: 3000 });
     expect(measuredHeight(diagramKey(source, "dark"))).toBeUndefined();
     view.dispatch({ effects: theme.reconfigure(EditorView.darkTheme.of(true)) });
     const pending = view.dom.querySelector<HTMLElement>(".cm-md-diagram[data-status='pending']");
