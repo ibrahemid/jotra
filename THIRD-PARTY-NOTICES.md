@@ -12289,7 +12289,7 @@ SOFTWARE.
 
 ### MIT
 
-es-toolkit 1.53.0
+es-toolkit 1.54.0
 
 ```
 MIT License
