@@ -41,6 +41,7 @@ fn make_doc(idx: usize) -> BufferDocument {
         read_only: false,
         line_ending: jotra_core::notes::line_ending::LineEnding::Lf,
         encoding: None,
+        view_choices: Default::default(),
     }
 }
 

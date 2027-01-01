@@ -72,6 +72,7 @@ fn open_note(
         size_bytes: bytes.len() as u64,
         line_ending,
         encoding,
+        view_choices: Default::default(),
     };
     store.open_from_path(&doc, "").expect("open");
     path

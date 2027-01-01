@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use chrono::Utc;
-use jotra_core::buffer::document::{BufferDocument, BufferStatus};
+use jotra_core::buffer::document::{BufferDocument, BufferStatus, ViewChoices, ViewFeature};
 use jotra_core::hash::sha256_bytes;
 use jotra_storage::buffer_store::BufferStore;
 use jotra_storage::database::connection::open_database;
@@ -102,6 +102,7 @@ fn make_unwritten(id: &str, title: &str) -> BufferDocument {
         size_bytes: 0,
         line_ending: jotra_core::notes::line_ending::LineEnding::Lf,
         encoding: None,
+        view_choices: Default::default(),
     }
 }
 
@@ -1467,4 +1468,38 @@ fn a_save_waits_for_the_write_lock_another_writer_holds_and_lands_after() {
         "saved after the lock\n"
     );
     assert!(dir.path().join("write.lock").is_file());
+}
+
+#[test]
+fn a_choice_made_for_a_file_is_kept_on_its_row_through_close_and_reopen() {
+    let (_dir, store) = setup();
+    store.insert(&make_doc("big", "big.json")).expect("insert");
+    store.insert(&make_doc("other", "o.json")).expect("insert");
+    assert_eq!(
+        store.get("big").expect("get").view_choices,
+        ViewChoices::default()
+    );
+    let edited = store.get("big").expect("get").updated_at;
+
+    store
+        .set_view_choice("big", ViewFeature::Wrap, true)
+        .expect("wrap");
+    store
+        .set_view_choice("big", ViewFeature::Highlight, false)
+        .expect("highlight");
+    assert_eq!(store.get("big").expect("get").updated_at, edited);
+
+    store.close("big").expect("close");
+    store.restore("big").expect("restore");
+    assert_eq!(
+        store.get("big").expect("get").view_choices,
+        ViewChoices {
+            wrap: Some(true),
+            highlight: Some(false),
+        }
+    );
+    assert_eq!(
+        store.get("other").expect("get").view_choices,
+        ViewChoices::default()
+    );
 }

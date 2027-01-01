@@ -98,6 +98,7 @@ fn make_doc(notes: &Path, idx: usize) -> BufferDocument {
         size_bytes: 0,
         line_ending: jotra_core::notes::line_ending::LineEnding::Lf,
         encoding: None,
+        view_choices: Default::default(),
     }
 }
 
@@ -391,6 +392,7 @@ fn make_large_doc(notes: &Path, id: &str, size_bytes: u64) -> BufferDocument {
         size_bytes,
         line_ending: jotra_core::notes::line_ending::LineEnding::Lf,
         encoding: None,
+        view_choices: Default::default(),
     }
 }
 
@@ -1021,7 +1023,7 @@ fn vault_of_10000_notes_and_200000_links_stays_under_budget() {
 
     // Migration 045 over the same rows: the shape a database written before it
     // has, migrated forward. The runner applies every version not recorded,
-    // so 046 to 051 go too.
+    // so 046 to 052 go too.
     conn.execute_batch(
         "DROP INDEX idx_links_name_key;
          ALTER TABLE links DROP COLUMN name_key;
@@ -1031,6 +1033,8 @@ fn vault_of_10000_notes_and_200000_links_stays_under_budget() {
          DROP TABLE command_usage;
          ALTER TABLE buffers DROP COLUMN encoding;
          DROP TABLE files_folded;
+         ALTER TABLE buffers DROP COLUMN wrap_choice;
+         ALTER TABLE buffers DROP COLUMN highlight_choice;
          DELETE FROM schema_version WHERE version >= 45;",
     )
     .expect("roll back to before 045");

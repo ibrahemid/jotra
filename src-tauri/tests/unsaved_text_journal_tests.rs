@@ -186,6 +186,7 @@ fn a_read_only_note_journals_nothing() {
         size_bytes: 20,
         line_ending: jotra_core::notes::line_ending::LineEnding::Lf,
         encoding: None,
+        view_choices: Default::default(),
     };
     state.store.lock().unwrap().insert(&doc).expect("insert");
 
@@ -220,6 +221,7 @@ fn a_generated_document_the_last_0_5_snapshot_held_leaves_nothing_in_the_journal
         size_bytes: 10,
         line_ending: jotra_core::notes::line_ending::LineEnding::Lf,
         encoding: None,
+        view_choices: Default::default(),
     };
     state.store.lock().unwrap().insert(&doc).expect("insert");
     let conn = open_database(&dir.path().join("jotra.db")).expect("open db");
@@ -362,6 +364,7 @@ fn insert_new_note(state: &AppState, id: &str, title: &str) {
         size_bytes: 0,
         line_ending: jotra_core::notes::line_ending::LineEnding::Lf,
         encoding: None,
+        view_choices: Default::default(),
     };
     state.store.lock().unwrap().insert(&doc).expect("insert");
 }

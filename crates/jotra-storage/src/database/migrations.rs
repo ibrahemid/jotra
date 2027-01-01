@@ -48,6 +48,10 @@ const MIGRATIONS: &[(i32, &str)] = &[
     (49, include_str!("../../migrations/049_command_usage.sql")),
     (50, include_str!("../../migrations/050_buffer_encoding.sql")),
     (51, include_str!("../../migrations/051_files_folded.sql")),
+    (
+        52,
+        include_str!("../../migrations/052_buffer_view_choices.sql"),
+    ),
 ];
 
 /// Work a migration needs that its SQL cannot do, run inside the same

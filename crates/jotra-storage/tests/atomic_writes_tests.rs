@@ -48,6 +48,7 @@ fn make_doc(id: &str, title: &str, source_path: &Path) -> BufferDocument {
         size_bytes: 0,
         line_ending: jotra_core::notes::line_ending::LineEnding::Lf,
         encoding: None,
+        view_choices: Default::default(),
     }
 }
 
@@ -199,6 +200,7 @@ fn save_to_source_is_atomic_for_external_file() {
         size_bytes: 0,
         line_ending: jotra_core::notes::line_ending::LineEnding::Lf,
         encoding: None,
+        view_choices: Default::default(),
     };
     store.insert(&doc).expect("insert failed");
 

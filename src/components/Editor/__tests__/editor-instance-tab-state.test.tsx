@@ -1,6 +1,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { render, cleanup } from "@solidjs/testing-library";
 import { createSignal } from "solid-js";
+import { setBufferViewChoice } from "../../../services/tauri";
 import { EditorView } from "@codemirror/view";
 import { EditorSelection } from "@codemirror/state";
 import { undo, undoDepth } from "@codemirror/commands";
@@ -28,9 +29,9 @@ vi.mock("../../../services/tauri", () => ({
     return null;
   }),
   noteDiskState: vi.fn(async () => ({ state: "no_file" })),
-  setBufferViewPosition: vi.fn(async (id: string, cursor: number, top: number) => {
-    positions.push([id, cursor, top]);
+  setBufferViewPosition: vi.fn(async (id: string, cursor: number, top: number) => {     positions.push([id, cursor, top]);
   }),
+  setBufferViewChoice: vi.fn(async () => undefined),
 }));
 
 vi.mock("../../../stores/global/buffer-registry", () => ({
@@ -330,6 +331,19 @@ describe("EditorInstance: the tier follows the document", () => {
     win().editor.setOverride("A", "wrap", true);
     await flushMicrotasks();
     expect(view.contentDOM.classList.contains("cm-lineWrapping")).toBe(true);
+    expect(setBufferViewChoice).toHaveBeenCalledWith("A", "wrap", true);
+  });
+
+  it("opens a file with the wrapping its row keeps", async () => {
+    bufferContent.set("A", "x".repeat(100_000));
+    bufferContent.set("B", "x".repeat(100_000));
+    const { container, win, setBuf } = await mount({ ...mockBuffer("A"), view_choices: { wrap: false } });
+    expect(win().editor.largeFileMode()).toEqual({ kind: "LongLines" });
+    expect(viewIn(container).contentDOM.classList.contains("cm-lineWrapping")).toBe(false);
+    expect(setBufferViewChoice).not.toHaveBeenCalled();
+
+    await switchTo(setBuf, mockBuffer("B"));
+    expect(viewIn(container).contentDOM.classList.contains("cm-lineWrapping")).toBe(true);
   });
 
   it("withdraws the offer when the paste is undone", async () => {

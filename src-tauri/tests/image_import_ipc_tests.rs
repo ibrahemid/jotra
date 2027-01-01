@@ -78,6 +78,7 @@ fn state_with(dir: &TempDir, id: &str, source_path: Option<&Path>) -> AppState {
             size_bytes: 0,
             line_ending: jotra_core::notes::line_ending::LineEnding::Lf,
             encoding: None,
+            view_choices: Default::default(),
         })
         .expect("insert");
     state

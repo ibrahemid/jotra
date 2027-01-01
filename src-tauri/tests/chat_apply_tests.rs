@@ -408,6 +408,7 @@ fn open_row(state: &AppState, id: &str, file: &std::path::Path, content: &str) {
         size_bytes: content.len() as u64,
         line_ending: jotra_core::notes::line_ending::LineEnding::Lf,
         encoding: None,
+        view_choices: Default::default(),
     };
     let store = state.store.lock().expect("store");
     store.open_from_path(&doc, content).expect("open the note");

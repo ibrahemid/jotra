@@ -7,7 +7,7 @@ use crate::commands::offload::{note_ticket, run_blocking, run_in_turn, ERR_COMMA
 use crate::fts_scheduler::{PollOutcome, FTS_REINDEX_DEBOUNCE};
 use crate::poison::recover_poison;
 use crate::state::AppState;
-use jotra_core::buffer::document::{BufferDocument, BufferStatus};
+use jotra_core::buffer::document::{BufferDocument, BufferStatus, ViewFeature};
 use jotra_core::buffer::manager::BufferManager;
 use jotra_core::notes::guard::is_not_downloaded;
 use jotra_core::notes::line_ending::LineEnding;
@@ -2379,6 +2379,34 @@ pub async fn set_buffer_view_position<R: Runtime>(
 ) -> Result<(), String> {
     run_blocking(app, ERR_COMMAND_STOPPED, move |state| {
         set_buffer_view_position_inner(state, &id, cursor_pos, scroll_pos)
+    })
+    .await
+}
+
+/// Keeps whether wrapping or highlighting is on for note `id`'s file.
+pub fn set_buffer_view_choice_inner(
+    state: &AppState,
+    id: &str,
+    feature: ViewFeature,
+    on: bool,
+) -> Result<(), String> {
+    state
+        .lock_store()
+        .set_view_choice(id, feature, on)
+        .map_err(|e| e.to_string())
+}
+
+/// IPC: [`set_buffer_view_choice_inner`], on the blocking pool so a store held
+/// by other work never holds the window.
+#[tauri::command]
+pub async fn set_buffer_view_choice<R: Runtime>(
+    app: AppHandle<R>,
+    id: String,
+    feature: ViewFeature,
+    on: bool,
+) -> Result<(), String> {
+    run_blocking(app, ERR_COMMAND_STOPPED, move |state| {
+        set_buffer_view_choice_inner(state, &id, feature, on)
     })
     .await
 }

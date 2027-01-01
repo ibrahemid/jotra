@@ -1002,6 +1002,7 @@ export default function EditorInstance(props: Props) {
 
   async function loadBuffer(buffer: BufferDocument) {
     const ticket = ++loadTicket;
+    ed.restoreOverrides(buffer.id, buffer.view_choices);
     freezeOutgoingView();
     await saveCurrentContent();
     if (ticket !== loadTicket) return;

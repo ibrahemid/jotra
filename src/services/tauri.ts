@@ -609,6 +609,15 @@ export async function setBufferViewPosition(
   return invoke("set_buffer_view_position", { id, cursorPos, scrollPos });
 }
 
+/** Keeps whether wrapping or highlighting is on for a note's file. */
+export async function setBufferViewChoice(
+  id: string,
+  feature: "wrap" | "highlight",
+  on: boolean,
+): Promise<void> {
+  return invoke("set_buffer_view_choice", { id, feature, on });
+}
+
 /** Keeps the open tabs in the order `ids` gives, across launches too. */
 export async function reorderTabs(ids: string[]): Promise<void> {
   return invoke("reorder_tabs", { ids });

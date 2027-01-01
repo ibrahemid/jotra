@@ -26,6 +26,9 @@ export interface BufferDocument {
   // decodes on read and encodes on save (ADR-049). Null for a binary file's
   // hex view and a document Jotra generated.
   encoding: string | null;
+  // Wrapping and highlighting turned on or off for this file; a choice not
+  // made is absent.
+  view_choices?: { wrap?: boolean; highlight?: boolean };
 }
 
 export type FileOpenMode =

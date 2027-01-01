@@ -13,5 +13,5 @@ pub mod language;
 /// In-memory buffer manager and lifecycle operations.
 pub mod manager;
 
-pub use document::{BufferDocument, BufferStatus};
+pub use document::{BufferDocument, BufferStatus, ViewChoices, ViewFeature};
 pub use manager::BufferManager;

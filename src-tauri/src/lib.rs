@@ -588,6 +588,7 @@ pub fn run() {
             commands::buffer::set_buffer_language,
             commands::buffer::set_buffer_view_position,
             commands::buffer::reorder_tabs,
+            commands::buffer::set_buffer_view_choice,
             commands::buffer::reopen_with_encoding,
             commands::notes::new_note,
             commands::notes::new_note_in_folder,

@@ -6,7 +6,7 @@ use std::sync::Arc;
 use jotra_core::file_ops::{FileOpenMode, THRESHOLD_NORMAL_BYTES};
 
 use chrono::{DateTime, Utc};
-use jotra_core::buffer::document::{BufferDocument, BufferStatus};
+use jotra_core::buffer::document::{BufferDocument, BufferStatus, ViewFeature};
 use jotra_core::hash::{digest_from_hex, digest_hex, Sha256Digest};
 use jotra_core::notes::guard::{is_not_downloaded, DiskState};
 use jotra_core::notes::line_ending::LineEnding;
@@ -1242,6 +1242,11 @@ impl BufferStore {
         scroll_pos: u64,
     ) -> StorageResult<()> {
         queries::update_view_position(&self.conn, id, cursor_pos, scroll_pos)
+    }
+
+    /// Keeps whether `feature` is on for a buffer's file (ADR-022).
+    pub fn set_view_choice(&self, id: &str, feature: ViewFeature, on: bool) -> StorageResult<()> {
+        queries::update_view_choice(&self.conn, id, feature, on)
     }
 
     /// Normalizes every buffer's mirror `filename` to `{id}.txt` and then

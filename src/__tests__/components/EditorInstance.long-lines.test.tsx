@@ -18,6 +18,7 @@ vi.mock("../../services/tauri", () => ({
   saveBufferContent: vi.fn(async () => null),
   noteDiskState: vi.fn(async () => ({ state: "no_file" })),
   setBufferViewPosition: vi.fn(async () => {}),
+  setBufferViewChoice: vi.fn(async () => {}),
 }));
 
 vi.mock("../../services/events", () => ({
