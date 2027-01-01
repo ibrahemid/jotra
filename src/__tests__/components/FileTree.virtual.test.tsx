@@ -258,9 +258,9 @@ describe("a menu on every row (NV-18)", () => {
     expect(revealEntry).toHaveBeenCalledWith("/w/src");
   });
 
-  it("offers open, the file manager and the path on a file outside the notes folder", async () => {
+  it("offers the same actions on a file outside the notes folder", async () => {
     const { container } = render(() => <FileTree folder={folder} />);
-    expect(menuOf(named(container, "main.rs"))).toEqual(["Open", "Show in Finder", "Copy path"]);
+    expect(menuOf(named(container, "main.rs"))).toEqual(["Open", "Rename", "Show in Finder", "Copy path", "Move to Trash"]);
     h.menu.find((item) => item.label === "Copy path")!.action();
     await vi.waitFor(() => expect(h.copyText).toHaveBeenCalledWith("/w/main.rs"));
   });

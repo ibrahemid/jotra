@@ -1046,11 +1046,13 @@ fn reindex_after_rename(state: &AppState, from_key: &str, to: &Path, updated: &[
     );
 }
 
-/// What the editor says when a delete names a file the notes folder does not
-/// hold.
-const NOT_YOURS_TO_DELETE: &str = "Only files in your folder can be moved to the Trash from here.";
+/// What the editor says when a delete names a file neither the notes folder nor
+/// the opened folder holds.
+const NOT_YOURS_TO_DELETE: &str =
+    "Only files in your folder or the folder you opened can be moved to the Trash from here.";
 const NOTHING_TO_PUT_BACK: &str = "There is nothing to put back.";
-const FOLDER_MOVED_SINCE: &str = "Your folder has moved since, so the file stays in the Trash.";
+const FOLDER_GONE_SINCE: &str =
+    "That folder is no longer open in Jotra, so the file stays in the Trash.";
 
 /// The largest file the Undo after Move to Trash keeps the bytes of. A note is
 /// text; a file past this goes to the Trash without an Undo.
@@ -1058,12 +1060,12 @@ pub const TRASH_UNDO_MAX_BYTES: u64 = 8 * 1024 * 1024;
 
 /// Moves a note to the operating system's trash and drops its row.
 ///
-/// Only a file inside the notes folder. A tab can hold a file opened from
-/// anywhere — a colleague's repository, a mounted volume, a file the user is
-/// reading and not keeping — and a Delete on the tab bar has to mean "delete
-/// my note", never "delete somebody's file". The file the tab came from is
-/// closed rather than deleted; the containment check is the same resolution
-/// the write gate runs, so a symlink cannot carry a delete out of the folder.
+/// Only a file inside the notes folder, or one inside the folder opened in the
+/// sidebar that an open tab holds ([`may_trash`]). A tab can hold a file opened
+/// from anywhere else, a mounted volume or an attachment being read, and a
+/// Delete on the tab bar never reaches those. The containment check is the same
+/// resolution the write gate runs, so a symlink cannot carry a delete out of
+/// either folder.
 ///
 /// The row goes only after the file has gone, so a platform that will not take
 /// the file leaves the note both on disk and in Jotra rather than leaving a row
@@ -1088,7 +1090,8 @@ pub fn delete_note_inner(state: &AppState, id: &str) -> Result<Option<String>, S
     let mut trashed = None;
     let mut undo = None;
     if let Some(path) = source_path.as_deref() {
-        if !path_is_inside_notes(state, path) {
+        let indexed = path_is_inside_notes(state, path);
+        if !indexed && !may_trash(state, path) {
             return Err(NOT_YOURS_TO_DELETE.to_string());
         }
         let path = Path::new(path);
@@ -1112,7 +1115,7 @@ pub fn delete_note_inner(state: &AppState, id: &str) -> Result<Option<String>, S
                 "the notes index kept a deleted note"
             );
         }
-        trashed = Some(key);
+        trashed = indexed.then_some(key);
     }
 
     let deleted = crate::commands::buffer::delete_buffer_in_turn(state, &turn);
@@ -1120,6 +1123,13 @@ pub fn delete_note_inner(state: &AppState, id: &str) -> Result<Option<String>, S
         announce_indexed(&state.event_bus, [key]);
     }
     deleted.map(|()| undo)
+}
+
+/// Whether `path`, a file outside the notes folder, may go to the Trash: the
+/// folder opened in the sidebar holds it, and an open tab may write it.
+fn may_trash(state: &AppState, path: &str) -> bool {
+    path_is_inside_workspace(state, path)
+        && crate::commands::file::authorize_source_write(state, path).is_ok()
 }
 
 /// The bytes of a file small enough for the Undo to keep, read once.
@@ -1147,22 +1157,25 @@ pub async fn delete_note<R: Runtime>(
 /// answers that path for the caller to open.
 ///
 /// `token` is what [`delete_note_inner`] answered. A token that is not the one
-/// held, a path no longer inside the notes folder, and a path something else
-/// now holds are each refused, and the file there is left alone.
+/// held, a path no longer inside the notes folder or the opened one, and a path
+/// something else now holds are each refused, and the file there is left alone.
 pub fn undo_delete_note_inner(state: &AppState, token: &str) -> Result<String, String> {
     let undo = state
         .authorized_paths
         .take_trash_undo(token)
         .ok_or_else(|| NOTHING_TO_PUT_BACK.to_string())?;
     let text = path_text(&undo.path);
-    if !path_is_inside_notes(state, &text) {
-        return Err(FOLDER_MOVED_SINCE.to_string());
+    let indexed = path_is_inside_notes(state, &text);
+    if !indexed && !path_is_inside_workspace(state, &text) {
+        return Err(FOLDER_GONE_SINCE.to_string());
     }
     let stamp = ignore_stamper(state);
     let lock = WriteLock::in_data_folder(&state.jotra_dir);
     note_ops::restore_trashed(&undo.path, &undo.bytes, Some(&stamp), Some(&lock))
         .map_err(|error| note_failure_message(&error))?;
-    announce_indexed(&state.event_bus, index_copy(state, &undo.path));
+    if indexed {
+        announce_indexed(&state.event_bus, index_copy(state, &undo.path));
+    }
     Ok(text)
 }
 
@@ -1351,6 +1364,15 @@ pub const ERR_NOT_A_NOTE: &str = "ERR_NOT_A_NOTE";
 pub fn path_is_inside_notes(state: &AppState, path: &str) -> bool {
     match crate::security::resolve_for_containment(Path::new(path)) {
         Some(resolved) => state.is_within_notes(&resolved),
+        None => false,
+    }
+}
+
+/// Whether `path` is a file the folder opened in the sidebar contains, resolved
+/// as [`path_is_inside_notes`] resolves it.
+pub fn path_is_inside_workspace(state: &AppState, path: &str) -> bool {
+    match crate::security::resolve_for_containment(Path::new(path)) {
+        Some(resolved) => state.is_within_workspace(&resolved),
         None => false,
     }
 }

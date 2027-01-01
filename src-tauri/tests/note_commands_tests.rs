@@ -26,9 +26,10 @@ use jotra_storage::notes_index::{self};
 #[cfg(unix)]
 use jotra_tauri_lib::commands::buffer::ERR_FOLDER_NOT_WRITABLE;
 use jotra_tauri_lib::commands::buffer::{
-    note_file_unchanged_inner, read_buffer_content_inner, resolve_external_change_at,
-    resolve_external_change_inner, restore_note_file_inner, save_buffer_content_inner,
-    ERR_FILE_CHANGED_ON_DISK, ERR_FILE_MISSING, ERR_FILE_NOT_DOWNLOADED, ERR_FILE_REMOVED_ON_DISK,
+    close_buffer_inner, note_file_unchanged_inner, read_buffer_content_inner,
+    resolve_external_change_at, resolve_external_change_inner, restore_note_file_inner,
+    save_buffer_content_inner, ERR_FILE_CHANGED_ON_DISK, ERR_FILE_MISSING, ERR_FILE_NOT_DOWNLOADED,
+    ERR_FILE_REMOVED_ON_DISK,
 };
 use jotra_tauri_lib::commands::file::open_file_from_path;
 use jotra_tauri_lib::commands::note_index::resolve_note_link_inner;
@@ -36,6 +37,9 @@ use jotra_tauri_lib::commands::notes::{
     delete_note_inner, move_notes_folder_to, new_note_from_link_inner, new_note_in_folder_inner,
     new_note_inner, new_note_named_inner, note_path_for_id, notes_root_text, path_is_inside_notes,
     rename_note_inner, rename_note_recording, save_note_copy_inner, undo_delete_note_inner,
+};
+use jotra_tauri_lib::commands::workspace::{
+    clear_workspace_root_inner, set_workspace_root_from_path,
 };
 use jotra_tauri_lib::security::canonicalize_for_authorization;
 use jotra_tauri_lib::state::AppState;
@@ -746,7 +750,7 @@ fn a_file_opened_from_elsewhere_is_never_moved_to_the_trash() {
 
     assert_eq!(
         error,
-        "Only files in your folder can be moved to the Trash from here."
+        "Only files in your folder or the folder you opened can be moved to the Trash from here."
     );
     assert!(elsewhere.exists(), "somebody else's file was deleted");
     assert_eq!(
@@ -3205,4 +3209,71 @@ fn every_note_command_is_registered() {
             command.trim_end_matches(',')
         );
     }
+}
+
+/// A folder opened in the sidebar beside the notes folder, and a file in it.
+fn open_folder_with(state: &AppState, dir: &TempDir, name: &str) -> std::path::PathBuf {
+    let folder = dir.path().join("project");
+    std::fs::create_dir_all(&folder).expect("folder");
+    set_workspace_root_from_path(state, &folder).expect("open the folder");
+    folder.join(name)
+}
+
+#[test]
+fn a_file_in_the_opened_folder_goes_to_the_trash_and_comes_back() {
+    let dir = TempDir::new().expect("temp dir");
+    let state = make_state(&dir);
+    let path = open_folder_with(&state, &dir, "readme.md");
+    let id = open_note_at(&state, &path, "line\r\n");
+
+    let token = delete_note_inner(&state, &id)
+        .expect("delete")
+        .expect("undo");
+    assert!(!path.exists());
+
+    undo_delete_note_inner(&state, &token).expect("undo");
+    assert_eq!(std::fs::read(&path).expect("read back"), b"line\r\n");
+    assert!(undo_delete_note_inner(&state, &token).is_err());
+}
+
+#[test]
+fn a_file_in_the_opened_folder_stays_once_its_tab_is_closed() {
+    let dir = TempDir::new().expect("temp dir");
+    let state = make_state(&dir);
+    let path = open_folder_with(&state, &dir, "readme.md");
+    let id = open_note_at(&state, &path, "kept");
+    close_buffer_inner(&state, &id).expect("close");
+
+    assert!(delete_note_inner(&state, &id).is_err());
+    assert!(path.exists());
+}
+
+#[test]
+fn a_trashed_file_stays_in_the_trash_once_its_folder_is_closed() {
+    let dir = TempDir::new().expect("temp dir");
+    let state = make_state(&dir);
+    let path = open_folder_with(&state, &dir, "readme.md");
+    let id = open_note_at(&state, &path, "gone");
+    let token = delete_note_inner(&state, &id)
+        .expect("delete")
+        .expect("undo");
+
+    clear_workspace_root_inner(&state).expect("close the folder");
+
+    assert!(undo_delete_note_inner(&state, &token).is_err());
+    assert!(!path.exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_link_out_of_the_opened_folder_is_not_trashed_through_it() {
+    let dir = TempDir::new().expect("temp dir");
+    let state = make_state(&dir);
+    let outside = dir.path().join("outside.md");
+    let link = open_folder_with(&state, &dir, "link.md");
+    let id = open_note_at(&state, &outside, "not in the folder");
+    std::os::unix::fs::symlink(&outside, &link).expect("link");
+
+    assert!(delete_note_inner(&state, &id).is_err());
+    assert!(outside.exists());
 }
