@@ -17,3 +17,4 @@ pub mod transcription;
 
 pub use connection::AiState;
 pub use keys::{AiKeyState, KeyStore, MemoryKeyStore};
+pub mod whole_reply;

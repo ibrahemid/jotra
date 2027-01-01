@@ -212,6 +212,20 @@ pub enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Print a text rewritten by the model chosen in Jotra, which must be running
+    Rewrite {
+        /// A path, or the name of a file in your folder; with none, piped
+        /// stdin is rewritten. With -, wait however long stdin takes to close;
+        /// without it, an open stdin with nothing on it for 5 seconds exits 1
+        #[arg(value_name = "FILE")]
+        file: Option<String>,
+        /// What to do to the text
+        #[arg(long, value_name = "TEXT")]
+        instruction: String,
+        /// Print a JSON document
+        #[arg(long)]
+        json: bool,
+    },
 
     /// Serve your folder to an MCP client over stdin and stdout
     #[command(long_about = mcp::LONG_ABOUT, after_help = mcp::ENV_HELP)]
@@ -313,6 +327,19 @@ where
             json,
         },
         Some(Command::Trash { file, json }) => Verb::Trash { note: file, json },
+        Some(Command::Rewrite {
+            file,
+            instruction,
+            json,
+        }) => {
+            let wait_for_stdin = file.as_deref() == Some("-");
+            Verb::Rewrite {
+                note: file.filter(|_| !wait_for_stdin),
+                instruction,
+                json,
+                wait_for_stdin,
+            }
+        }
     };
     Ok(Invocation::Verb(verb))
 }
@@ -338,7 +365,7 @@ mod tests {
         parse_invocation(std::iter::once("jotra").chain(args.iter().copied()))
     }
 
-    const VERBS: [&str; 13] = [
+    const VERBS: [&str; 14] = [
         "links",
         "backlinks",
         "properties",
@@ -352,6 +379,7 @@ mod tests {
         "new",
         "rename",
         "trash",
+        "rewrite",
     ];
 
     #[test]

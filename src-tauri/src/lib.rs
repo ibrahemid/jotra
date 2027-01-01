@@ -29,6 +29,7 @@ pub mod quit;
 #[cfg(target_os = "macos")]
 mod quit_macos;
 pub mod relaunch;
+pub mod rewrite_order;
 pub mod security;
 pub mod snap_overlay;
 pub mod startup;
@@ -457,6 +458,8 @@ pub fn run() {
             jotra_storage::open_context::clear_answers(&jotra_dir);
             // So have the held writes.
             jotra_storage::write_review::clear_reviews(&jotra_dir);
+            // And the texts `jotra rewrite` handed over.
+            jotra_storage::rewrite_order::clear_orders(&jotra_dir);
             Some(lock)
         }
         Err(error) => {

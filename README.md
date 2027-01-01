@@ -40,6 +40,7 @@ jotra .                                   # open a folder
 cargo test 2>&1 | jotra --title results   # save piped text as a file and open it
 jotra new Groceries                       # create a file in Jotra's folder and print its path
 jotra rename Groceries Shopping           # rename a file inside its folder
+jotra rewrite --instruction shorten Plan  # print a file rewritten by the running app
 ```
 
 Every verb and its exit codes are in [docs/cli-verbs.md](docs/cli-verbs.md).

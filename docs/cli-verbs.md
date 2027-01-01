@@ -64,6 +64,7 @@ exit 1, as it is for a connected program.
 | `jotra new [<name>] [-] [--json]` | creates a file, holding piped stdin when there is any, and prints its path |
 | `jotra rename <file> <new-name> [--json]` | renames a file inside its folder |
 | `jotra trash <file> [--json]` | moves a file to the trash and prints where it was |
+| `jotra rewrite --instruction <text> [<file>] [-] [--json]` | prints the file's text, or piped stdin, rewritten by the model chosen in Jotra |
 | `jotra mcp` | serves the folder to an MCP client over stdin and stdout |
 
 A `<file>` is a path, absolute or relative to the current directory, or the
@@ -106,6 +107,13 @@ ADR-017 records the channel.
 `make 2>&1 | jotra --no-open --title "build log"`. Piped text is read until
 stdin closes, and stderr says it is waiting once 5 seconds pass. Given with a file path it is
 exit 2. `today --no-open` prints the day's path without opening it.
+
+`jotra rewrite` makes no network request. It leaves the text in
+`<data dir>/rewrite-orders/` for the running Jotra, which makes the request when
+Rewrite is on in Settings, Apps and prints nothing in the window. It changes no
+file. With Jotra not running, Rewrite off, no model or key, or a host not yet
+confirmed, it exits 1 and says which. The text and the answer are removed once
+read; an answer nobody reads is removed after 30 seconds.
 
 `jotra mcp` is started by the client, opens no port, and answers no tool call
 until Connected programs is on in Settings, Apps and the client is approved
@@ -156,7 +164,8 @@ into `cut` and `awk` directly.
 | `ls` | `path`, `name`, `bytes` |
 | `new`, `rename`, `trash`, `append`, `today`, `open` | the file's path, alone on the line |
 
-`cat` prints the file's text and nothing else.
+`cat` prints the file's text and nothing else, and `rewrite` the rewritten text.
+`rewrite --json` prints `{"text": ...}`.
 
 For `links`, `path` holds the resolved file's path when `status` is `resolved`,
 the candidate paths joined by `, ` when it is `ambiguous`, and nothing when it is

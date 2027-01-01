@@ -14,6 +14,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use jotra_core::instance::OpenRequest;
+use jotra_core::rewrite_order::{RewriteAnswer, RewriteOrder};
 use jotra_storage::database::connection::open_database;
 use jotra_storage::database::migrations::run_migrations;
 use jotra_storage::instance::{acquire, release_wait, take_requests};
@@ -568,4 +569,80 @@ fn no_open_saves_piped_text_and_prints_where() {
 
     let given = fixture.run(&["--no-open", "Plan.txt"]);
     assert_eq!(code(&given), 2);
+}
+
+/// Plays the running app for one rewrite: takes the text and answers with what
+/// `answer` makes of it.
+fn answer_one_rewrite(
+    data: PathBuf,
+    answer: impl Fn(RewriteOrder) -> RewriteAnswer + Send + 'static,
+) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while Instant::now() < deadline {
+            for request in take_requests(&data) {
+                let Some(ask) = request.rewrite else { continue };
+                let order =
+                    jotra_storage::rewrite_order::take_order(&data, &ask.token).expect("order");
+                jotra_storage::rewrite_order::write_answer(&data, &ask.token, &answer(order))
+                    .expect("answer");
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        panic!("no rewrite was asked for");
+    })
+}
+
+#[test]
+fn rewrite_prints_what_the_running_app_made_of_a_file_and_leaves_the_file_alone() {
+    let fixture = Fixture::new();
+    let _app = acquire(&fixture.data).expect("the test plays the running app");
+    let app = answer_one_rewrite(fixture.data.clone(), |order| {
+        assert_eq!(order.instruction, "shout");
+        RewriteAnswer::Rewritten {
+            text: order.text.to_uppercase(),
+        }
+    });
+    let output = fixture.run(&["rewrite", "--instruction", "shout", "Plan.txt"]);
+    app.join().expect("app");
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "LAUNCH THE SITE\nTHEN THE APP\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(fixture.notes.join("Plan.txt")).expect("plan"),
+        "launch the site\nthen the app\n"
+    );
+}
+
+#[test]
+fn rewrite_takes_piped_text_and_says_why_the_app_refused() {
+    let fixture = Fixture::new();
+    let _app = acquire(&fixture.data).expect("the test plays the running app");
+    let app = answer_one_rewrite(fixture.data.clone(), |order| {
+        assert_eq!(order.text, "piped text\n");
+        RewriteAnswer::Refused {
+            reason: "Rewriting is turned off.".to_string(),
+        }
+    });
+    let output = fixture.piped(&["rewrite", "--instruction", "shorten"], "piped text\n");
+    app.join().expect("app");
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("Rewriting is turned off."));
+}
+
+#[test]
+fn rewrite_needs_jotra_running_and_an_instruction() {
+    let fixture = Fixture::new();
+    let output = fixture.run(&["rewrite", "--instruction", "shorten", "Plan.txt"]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("Jotra is not running"));
+
+    let output = fixture.run(&["rewrite", "--instruction", " ", "Plan.txt"]);
+    assert_eq!(output.status.code(), Some(2));
+    let output = fixture.run(&["rewrite", "Plan.txt"]);
+    assert_eq!(output.status.code(), Some(2));
 }

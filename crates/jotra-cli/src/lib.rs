@@ -20,6 +20,8 @@ pub mod handoff;
 pub mod host_verbs;
 /// The MCP server, reached as `jotra mcp`.
 pub mod mcp;
+/// A text rewritten by the running app.
+pub mod rewrite;
 /// The note verbs: `links`, `backlinks`, `properties`, `tags`, `new`, `rename`
 /// and `trash`.
 pub mod verbs;

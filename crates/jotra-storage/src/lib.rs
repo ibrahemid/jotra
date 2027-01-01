@@ -119,6 +119,8 @@ pub mod paths;
 pub mod pending_clients;
 /// Session snapshots and dirty-shutdown detection.
 pub mod recovery;
+/// The files a held write travels in between `jotra mcp` and the app (ADR-053).
+pub mod rewrite_order;
 /// The copy of the database taken before the notes migration (ADR-028).
 pub mod rollback;
 /// Key/value rows recording what a one-time schema pass did.
@@ -133,5 +135,4 @@ pub mod workspace_search;
 pub mod workspace_store;
 /// The lock Jotra's processes hold around the compare and rename of a write.
 pub mod write_lock;
-/// The files a held write travels in between `jotra mcp` and the app (ADR-053).
 pub mod write_review;

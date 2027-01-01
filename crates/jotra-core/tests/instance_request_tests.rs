@@ -281,3 +281,23 @@ fn a_dev_build_on_the_home_folder_another_copy_holds_stops_instead_of_handing_ov
     let message = held_folder_refusal(std::path::Path::new("data"));
     assert!(message.contains("JOTRA_DATA_DIR"), "{message}");
 }
+
+#[test]
+fn a_rewrite_ask_crosses_the_wire_opens_nothing_and_is_taken_while_the_command_waits() {
+    let ask = |token: &str| OpenRequest {
+        rewrite: Some(jotra_core::instance::RewriteAsk {
+            token: token.to_string(),
+        }),
+        ..OpenRequest::default()
+    };
+    let request = ask("rw-1");
+    let parsed: OpenRequest =
+        serde_json::from_str(&serde_json::to_string(&request).expect("write")).expect("parse");
+    assert_eq!(parsed, request);
+    assert!(!parsed.shows_the_window());
+
+    let waited = i64::try_from(jotra_core::rewrite_order::REWRITE_WAIT.as_millis()).expect("fits");
+    assert!(ask("rw-1").rewrite_ask(waited).is_some());
+    assert!(ask("rw-1").rewrite_ask(waited + 1).is_none());
+    assert!(ask("../config.toml").rewrite_ask(0).is_none());
+}

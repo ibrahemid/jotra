@@ -77,6 +77,10 @@ The verbs and `mcp` are clap subcommands of one parser, so `writ --help` lists t
 
 `search`, `cat`, `ls`, `append`, `today` and `open` run on `writ_storage::note_host::NoteHostImpl`, the surface `writ mcp` serves from, with the data folder's write lock; `append` keeps a version in the app's store and writes in the file's own encoding and line ending (ADR-049). An open that carries a line (`Plan.md:12`) or waits (`writ --wait`, for `core.editor`) cannot travel the OS open-files path, which carries a path and nothing else, so it goes as a request into `<data dir>/open-requests/`, the folder a second launch already uses (ADR-033), and the app authorizes and resolves each path exactly as it does a launch argument. A plain open still goes through the OS. The answer to a wait is the app removing an empty marker, `<data dir>/waits/<token>`, when the last tab the request opened closes; the command polls for it, and for the instance lock, only while it waits, so nothing listens at rest and no socket is opened. ADR-031 rule 1.4 forbids a channel between the MCP server and the app: `writ mcp` never writes a request or a marker, and these files carry paths a person asked to open from a terminal, never note text or a program's tool call.
 
+### Amended (2027-01-02): a rewrite by the running app
+
+`jotra rewrite --instruction <text>` links no AI client. It leaves the text in `<data dir>/rewrite-orders/` beside a request in `open-requests/`, and the running app makes the request under its own Rewrite switch, key and host consent and answers in `rewrite-answers/`. It starts no app and writes no file.
+
 ## Consequences
 
 - The origin gate is not weakened: all file-path operations arrive through `RunEvent::Opened` (macOS) or the single-instance argv path (Linux/Windows), which are the existing authorized channels. No new authorization path is introduced.

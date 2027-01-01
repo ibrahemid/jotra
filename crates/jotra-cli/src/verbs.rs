@@ -62,6 +62,13 @@ pub enum Verb {
     },
     /// Move a note to the operating system's trash.
     Trash { note: String, json: bool },
+    /// A note's text, or piped text, rewritten by the running app.
+    Rewrite {
+        note: Option<String>,
+        instruction: String,
+        json: bool,
+        wait_for_stdin: bool,
+    },
     /// Notes whose text matches a query, best first.
     Search {
         query: String,
@@ -95,11 +102,15 @@ pub enum Verb {
 }
 
 impl Verb {
-    /// Whether the verb reads piped stdin: the text to add or to create with.
+    /// Whether the verb reads piped stdin: the text to add, to create with or
+    /// to rewrite.
     pub fn reads_stdin(&self) -> bool {
         matches!(
             self,
-            Verb::Append { .. } | Verb::New { .. } | Verb::Today { append: true, .. }
+            Verb::Append { .. }
+                | Verb::New { .. }
+                | Verb::Today { append: true, .. }
+                | Verb::Rewrite { note: None, .. }
         )
     }
 
@@ -115,6 +126,9 @@ impl Verb {
                 wait_for_stdin: true,
                 ..
             } | Verb::Today {
+                wait_for_stdin: true,
+                ..
+            } | Verb::Rewrite {
                 wait_for_stdin: true,
                 ..
             }
@@ -235,6 +249,12 @@ pub fn run(verb: Verb, ctx: &Context) -> Outcome {
             json,
         } => rename_note(&note, &new_name, json, ctx),
         Verb::Trash { note, json } => trash_note(&note, json, ctx),
+        Verb::Rewrite {
+            note,
+            instruction,
+            json,
+            ..
+        } => crate::rewrite::rewrite(note.as_deref(), &instruction, json, ctx),
     }
 }
 
