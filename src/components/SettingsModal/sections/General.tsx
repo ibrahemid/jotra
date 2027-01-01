@@ -113,7 +113,7 @@ function FolderRow() {
   }
 
   return (
-    <SettingsRow id="notes.folder">
+    <SettingsRow id="notes.folder" layout="stacked">
       <span class="settings-notes">
         <span class="settings-notes-controls">
           <PathText
