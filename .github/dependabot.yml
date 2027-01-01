@@ -46,6 +46,16 @@ updates:
       # budget; mermaid 12 grows it past it.
       - dependency-name: "mermaid"
         update-types: ["version-update:semver-major"]
+      # solid-js 2 drops solid-js/web and solid-js/store, and the Vite plugin and
+      # testing library for it have no stable release.
+      - dependency-name: "solid-js"
+        update-types: ["version-update:semver-major"]
+      # These match the minor version of the `tauri` crate, which the wry pin in
+      # Cargo.toml holds at 2.12.
+      - dependency-name: "@tauri-apps/api"
+        update-types: ["version-update:semver-minor"]
+      - dependency-name: "@tauri-apps/cli"
+        update-types: ["version-update:semver-minor"]
 
   # Site (Astro)
   - package-ecosystem: "npm"
