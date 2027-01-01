@@ -18,6 +18,7 @@ vi.mock("../../stores/global/workspace", () => ({
     loadDir: vi.fn(),
     errorFor: () => null,
     unreadableFor: () => 0,
+    unreadableNamesFor: () => [],
     isLoading: () => false,
     revealEntry: vi.fn(async () => {}),
   },

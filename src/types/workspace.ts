@@ -17,4 +17,6 @@ export interface WorkspaceEntry {
 export interface DirListing {
   entries: WorkspaceEntry[];
   unreadable: number;
+  /** The names of those entries, as far as the folder gave them. */
+  unreadable_names?: string[];
 }

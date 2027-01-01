@@ -68,6 +68,7 @@ const folder: FolderTree = {
   entriesFor: (path) => h.state.entries[path],
   errorFor: (path) => h.state.errors[path] ?? null,
   unreadableFor: (path) => h.state.unreadable[path] ?? 0,
+  unreadableNamesFor: () => [],
   isLoading: (path) => h.state.loading[path] === true,
   loadDir,
   revealEntry,

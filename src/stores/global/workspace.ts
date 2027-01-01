@@ -93,6 +93,7 @@ export const workspaceStore = {
   entriesFor: listing.entriesFor,
   errorFor: listing.errorFor,
   unreadableFor: listing.unreadableFor,
+  unreadableNamesFor: listing.unreadableNamesFor,
   isLoading: listing.isLoading,
   revealEntry,
   handleChanged,

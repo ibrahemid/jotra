@@ -34,6 +34,8 @@ export type TreeRow =
       parent: string;
       /** Entries left out, for `unreadable`. */
       count: number;
+      /** The names of those entries, as far as the folder gave them. */
+      names: readonly string[];
     };
 
 /** What the tree is read from. */
@@ -41,6 +43,7 @@ export interface TreeSource {
   entriesFor(path: string): WorkspaceEntry[] | undefined;
   errorFor(path: string): string | null;
   unreadableFor(path: string): number;
+  unreadableNamesFor(path: string): readonly string[];
   isExpanded(path: string): boolean;
 }
 
@@ -79,7 +82,7 @@ export function underFilter(
  * whatever the person had.
  *
  * Under an open folder the tree says what it knows: entries it could not read
- * are counted on a line after the rest, a folder that could not be listed says
+ * are counted and named on a line after the rest, a folder that could not be listed says
  * so, and an empty one says it is empty. A folder still being read for the
  * first time draws nothing under it. The root's own failure and emptiness are
  * the caller's to draw, outside the rows.
@@ -101,6 +104,7 @@ export function flattenTree(
       level,
       parent: dir,
       count,
+      names: kind === "unreadable" ? source.unreadableNamesFor(dir) : [],
     });
   }
 
@@ -150,8 +154,17 @@ export function statusLine(row: Extract<TreeRow, { kind: "status" }>): string {
     case "empty":
       return "Empty folder";
     case "unreadable":
-      return row.count === 1 ? "Could not read 1 item" : `Could not read ${row.count} items`;
+      return unreadableLine(row.count, row.names);
   }
+}
+
+// The names a folder gave, then how many more it gave none for.
+function unreadableLine(count: number, names: readonly string[]): string {
+  const counted = count === 1 ? "Could not read 1 item" : `Could not read ${count} items`;
+  if (names.length === 0) return counted;
+  if (count === 1) return `Could not read ${names[0]}`;
+  const unnamed = count - names.length;
+  return `${counted}: ${names.join(", ")}${unnamed > 0 ? ` and ${unnamed} more` : ""}`;
 }
 
 /**

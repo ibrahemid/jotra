@@ -108,6 +108,7 @@ export default function FileTree(props: FileTreeProps) {
         entriesFor: props.folder.entriesFor,
         errorFor: props.folder.errorFor,
         unreadableFor: props.folder.unreadableFor,
+        unreadableNamesFor: props.folder.unreadableNamesFor,
         isExpanded: (path) => treeExpansionStore.isExpanded(base, path),
       },
       tagged(),
@@ -612,7 +613,9 @@ export default function FileTree(props: FileTreeProps) {
     return (
       <>
         <span class="file-tree-caret" aria-hidden="true" />
-        <span class="file-tree-status-text">{statusLine(statusProps.row)}</span>
+        <Tooltip label={statusLine(statusProps.row)} requiresTruncation>
+          <span class="file-tree-status-text">{statusLine(statusProps.row)}</span>
+        </Tooltip>
         <Show when={statusProps.row.status === "failed"}>
           <span class="file-tree-retry">Try again</span>
         </Show>

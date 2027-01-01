@@ -56,7 +56,15 @@ pub struct DirListing {
     pub entries: Vec<WorkspaceEntry>,
     /// Entries left out because they could not be read.
     pub unreadable: u32,
+    /// The names of those entries, as far as the read gave them: an entry it
+    /// failed on before its name is only in the count. At most
+    /// [`MAX_UNREADABLE_NAMES`].
+    #[serde(default)]
+    pub unreadable_names: Vec<String>,
 }
+
+/// The most names of unreadable entries a listing carries.
+pub const MAX_UNREADABLE_NAMES: usize = 50;
 
 impl DirListing {
     /// A listing of `entries` with `unreadable` entries left out, sorted for
@@ -66,7 +74,16 @@ impl DirListing {
         Self {
             entries,
             unreadable,
+            unreadable_names: Vec::new(),
         }
+    }
+
+    /// Names the entries left out, in name order.
+    pub fn with_unreadable_names(mut self, mut names: Vec<String>) -> Self {
+        names.sort();
+        names.truncate(MAX_UNREADABLE_NAMES);
+        self.unreadable_names = names;
+        self
     }
 }
 
@@ -849,6 +866,18 @@ mod tests {
         let names: Vec<&str> = listing.entries.iter().map(|e| e.name.as_str()).collect();
         assert_eq!(names, ["src", "A.md", "b.md"]);
         assert_eq!(listing.unreadable, 2);
+    }
+
+    #[test]
+    fn a_listing_names_what_it_left_out_in_order_and_up_to_a_limit() {
+        let names = (0..MAX_UNREADABLE_NAMES + 5)
+            .rev()
+            .map(|n| format!("{n:03}.md"))
+            .collect();
+        let listing = DirListing::new(Vec::new(), 60).with_unreadable_names(names);
+        assert_eq!(listing.unreadable, 60);
+        assert_eq!(listing.unreadable_names.len(), MAX_UNREADABLE_NAMES);
+        assert_eq!(listing.unreadable_names[0], "000.md");
     }
 
     #[test]
