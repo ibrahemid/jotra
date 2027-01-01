@@ -97,6 +97,21 @@ function FolderRow() {
     }
   }
 
+  async function onUseAnother() {
+    const left = folder()?.display_path;
+    try {
+      if (!(await notesStore.useAnother())) return;
+      showToast(
+        `Jotra now uses ${folder()?.display_path}.${left ? ` Nothing moved from ${left}.` : ""}`,
+        "success",
+        8000,
+      );
+    } catch (error) {
+      showToast(userErrorText(error) ?? "Could not use that folder", "error");
+      logFailure("another folder could not be used");
+    }
+  }
+
   return (
     <SettingsRow id="notes.folder">
       <span class="settings-notes">
@@ -115,6 +130,9 @@ function FolderRow() {
           </Button>
           <Button data-action="notes-move" onClick={() => void onMove()}>
             Move…
+          </Button>
+          <Button data-action="notes-use-another" onClick={() => void onUseAnother()}>
+            Use another folder…
           </Button>
         </span>
         <Show when={folder()?.fallback}>

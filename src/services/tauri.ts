@@ -298,6 +298,14 @@ export async function pickNotesFolder(): Promise<MoveNotesOutcome | null> {
   return invoke("pick_notes_folder");
 }
 
+/**
+ * Asks for a folder and uses it as it is: no file moves. Answers the folder in
+ * force, or `null` if nothing was picked.
+ */
+export async function pickOtherNotesFolder(): Promise<string | null> {
+  return invoke("pick_other_notes_folder");
+}
+
 /** What the one-time pass that turned every note into a file did. */
 export interface NotesMigrationReport {
   ran_at: string;

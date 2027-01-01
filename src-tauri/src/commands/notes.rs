@@ -1461,10 +1461,9 @@ fn canonical_jotra_dir(state: &AppState) -> PathBuf {
     crate::security::canonicalize_root(&state.jotra_dir).unwrap_or_else(|_| state.jotra_dir.clone())
 }
 
-/// Applies [`jotra_core::notes::refuse_notes_root`] and puts the answer in the
-/// words Settings shows. The home folder is canonical for the same reason the
-/// data folder is.
-fn refuse_destination(state: &AppState, from: &Path, candidate: &Path) -> Result<(), String> {
+/// Applies [`jotra_core::notes::refuse_notes_root`]. The home folder is
+/// canonical for the same reason the data folder is.
+fn notes_root_refusal(state: &AppState, from: &Path, candidate: &Path) -> Option<NotesRootRefusal> {
     let in_force = canonical_jotra_dir(state);
     let home =
         dirs::home_dir().map(|home| crate::security::canonicalize_root(&home).unwrap_or(home));
@@ -1472,7 +1471,12 @@ fn refuse_destination(state: &AppState, from: &Path, candidate: &Path) -> Result
         in_force: &in_force,
         home: home.as_deref(),
     };
-    match jotra_core::notes::refuse_notes_root(candidate, from, guard) {
+    jotra_core::notes::refuse_notes_root(candidate, from, guard)
+}
+
+/// [`notes_root_refusal`] in the words Settings shows for a move.
+fn refuse_destination(state: &AppState, from: &Path, candidate: &Path) -> Result<(), String> {
+    match notes_root_refusal(state, from, candidate) {
         Some(NotesRootRefusal::HoldsJotraData) => Err(WOULD_HOLD_JOTRA_DATA.to_string()),
         Some(NotesRootRefusal::InsideNotesFolder) => Err(WOULD_HOLD_ITSELF.to_string()),
         None => Ok(()),
@@ -1563,6 +1567,62 @@ pub fn move_notes_folder_to(
         collided: Vec::new(),
         left_behind: outcome.left_behind,
     })
+}
+
+/// Points Jotra at `destination`, a folder that is already there, and answers
+/// the folder in force. No file moves, and none is written.
+///
+/// Every open note's turn is held, so a save under way lands while its file is
+/// still in the notes folder. A tab on a file of the old folder keeps that
+/// file: it is no longer inside the notes folder, so it stays writable as any
+/// file opened from elsewhere is, while its tab is open.
+///
+/// The old folder's index rows go with the walk [`follow_new_root`] asks for,
+/// which reads the new folder and prunes what it did not find there.
+pub fn use_notes_folder_at(state: &AppState, destination: &Path) -> Result<String, String> {
+    let _one_move = NOTES_MOVE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let from = state.notes_root();
+    let to = crate::security::canonicalize_root(destination)
+        .map_err(|_| CANNOT_BE_CHECKED.to_string())?;
+    if !to.is_dir() {
+        return Err(CANNOT_BE_CHECKED.to_string());
+    }
+    let text = path_text(&to);
+    if to == from {
+        return Ok(text);
+    }
+    // A folder inside the old one is a folder like any other when nothing moves.
+    if notes_root_refusal(state, &from, &to) == Some(NotesRootRefusal::HoldsJotraData) {
+        return Err(WOULD_HOLD_JOTRA_DATA.to_string());
+    }
+    crate::commands::config::check_notes_root_writable(state, &text)?;
+
+    let _turns = open_note_turns(state)?;
+    let watcher = PausedNotesWatcher::stop(state, &from);
+    bless_open_tabs(state)?;
+    // A walk that started against the old folder must not finish against the
+    // new one's rows.
+    state.notes_index.bump_generation();
+    adopt_notes_root(state, &to, &text)?;
+    watcher.moved();
+    follow_new_root(state, &to);
+    Ok(text)
+}
+
+/// Records the file of every open tab as one its tab may write.
+fn bless_open_tabs(state: &AppState) -> Result<(), String> {
+    let docs = state
+        .lock_store()
+        .list_by_status(jotra_core::buffer::document::BufferStatus::Active)
+        .map_err(|e| e.to_string())?;
+    for path in docs.iter().filter_map(|doc| doc.source_path.as_deref()) {
+        if let Ok(canonical) = canonicalize_for_authorization(Path::new(path)) {
+            state.authorized_paths.record_blessed_source(canonical);
+        }
+    }
+    Ok(())
 }
 
 /// Moves the files of a move Jotra could not adopt back to the folder it still
@@ -1761,7 +1821,11 @@ fn follow_notes_root(state: &AppState, from: &Path, to: &Path) {
         Ok(rekeyed) => info!(rekeyed, "notes index followed the folder"),
         Err(e) => warn!(error = %e, "notes index could not follow the folder"),
     }
+    follow_new_root(state, to);
+}
 
+/// The part of [`follow_notes_root`] that reads only the folder now in use.
+fn follow_new_root(state: &AppState, to: &Path) {
     refollow_open_tabs(state);
     // Every row changed its key at once, so the folder is named rather than
     // each file in it.
@@ -1846,6 +1910,33 @@ fn repoint_notes(state: &AppState, from: &Path, to: &Path) -> Result<(), String>
 /// `Ok(None)` when the dialog was dismissed.
 #[tauri::command]
 pub async fn pick_notes_folder(app: tauri::AppHandle) -> Result<Option<MoveNotesOutcome>, String> {
+    let Some(destination) = ask_for_folder(&app).await? else {
+        return Ok(None);
+    };
+    run_blocking(app, ERR_COMMAND_STOPPED, move |state| {
+        move_notes_folder_to(state, &destination).map(Some)
+    })
+    .await
+}
+
+/// IPC: asks for a folder and uses it as it is ([`use_notes_folder_at`]),
+/// answering the folder in force. The folder comes from the dialog and never
+/// from the webview.
+///
+/// `Ok(None)` when the dialog was dismissed.
+#[tauri::command]
+pub async fn pick_other_notes_folder(app: tauri::AppHandle) -> Result<Option<String>, String> {
+    let Some(destination) = ask_for_folder(&app).await? else {
+        return Ok(None);
+    };
+    run_blocking(app, ERR_COMMAND_STOPPED, move |state| {
+        use_notes_folder_at(state, &destination).map(Some)
+    })
+    .await
+}
+
+/// The folder picked in the OS dialog, or `None` when it was dismissed.
+async fn ask_for_folder(app: &tauri::AppHandle) -> Result<Option<PathBuf>, String> {
     use tauri_plugin_dialog::DialogExt;
 
     let (tx, rx) = tokio::sync::oneshot::channel::<Option<tauri_plugin_dialog::FilePath>>();
@@ -1856,15 +1947,10 @@ pub async fn pick_notes_folder(app: tauri::AppHandle) -> Result<Option<MoveNotes
             let _ = tx.send(path);
         });
 
-    let picked = rx.await.map_err(|e| e.to_string())?;
-    let Some(file_path) = picked else {
-        return Ok(None);
-    };
-    let destination = file_path.into_path().map_err(|e| e.to_string())?;
-    run_blocking(app, ERR_COMMAND_STOPPED, move |state| {
-        move_notes_folder_to(state, &destination).map(Some)
-    })
-    .await
+    match rx.await.map_err(|e| e.to_string())? {
+        Some(picked) => picked.into_path().map(Some).map_err(|e| e.to_string()),
+        None => Ok(None),
+    }
 }
 
 /// [`get_notes_migration_report`] without the IPC wrapper.

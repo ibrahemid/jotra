@@ -5,7 +5,7 @@ What Jotra does, at the level of detail that answers "does it do X".
 ## Files
 
 - Jotra opens any text file from Finder, the Dock, the Open dialog (`Cmd+O`) or the `jotra` command, and saves it back to its own path.
-- New files go in one folder, `~/Jotra` (`~/Writ` on a machine that ran Writ) until you move it with Move… under Settings, General, Folder. The file on disk is the copy Jotra reads and saves; its data folder keeps a search index and earlier versions of it.
+- New files go in one folder, `~/Jotra` (`~/Writ` on a machine that ran Writ) until you move it with Move…, or switch to a folder you already have with Use another folder…, under Settings, General, Folder. The file on disk is the copy Jotra reads and saves; its data folder keeps a search index and earlier versions of it.
 - A new file (`Cmd+N`) is `.txt` or `.md`, set under Settings, General, Default format. A file nobody named is called `jotra-<yymmdd>-<hhmm>`, and a second one in the same minute gets `-2`.
 - File > Today's File opens a file named for today's date, in the same format.
 - Renaming a file to a name ending in `.md`, `.markdown`, `.txt` or `.text` changes its format. Any other name keeps the file's own extension.

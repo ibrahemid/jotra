@@ -612,6 +612,7 @@ pub fn run() {
             commands::notes::get_notes_folder,
             commands::notes::show_notes_folder_in_finder,
             commands::notes::pick_notes_folder,
+            commands::notes::pick_other_notes_folder,
             commands::notes::get_notes_migration_report,
             commands::notes::dismiss_notes_migration_report,
             commands::notes::move_archived_notes,
