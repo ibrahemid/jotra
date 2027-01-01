@@ -623,7 +623,7 @@ fn rewrite_takes_piped_text_and_says_why_the_app_refused() {
     let _app = acquire(&fixture.data).expect("the test plays the running app");
     let app = answer_one_rewrite(fixture.data.clone(), |order| {
         assert_eq!(order.text, "piped text\n");
-        RewriteAnswer::Refused {
+        RewriteAnswer::NotRewritten {
             reason: "Rewriting is turned off.".to_string(),
         }
     });
