@@ -5,6 +5,9 @@ import { sidebarFolderStore, type FolderTree } from "../../stores/global/sidebar
 import { showToast } from "../../stores/global/notifications";
 import { basename } from "../../lib/path";
 import { logFailure } from "../../lib/log";
+import { configStore } from "../../stores/global/config";
+import { executeCommand } from "../../commands/registry";
+import Button from "../Button/Button";
 import Icon from "../Icon/Icon";
 import Tooltip from "../Tooltip/Tooltip";
 import FileTree from "./FileTree";
@@ -34,60 +37,76 @@ export default function FilesSection() {
   const filterTag = () =>
     sidebarFolderStore.showsNotes() ? win.sidebar.selectedTag() : null;
 
+  const offersFolder = () =>
+    workspaceStore.root() === null && !configStore.isSidebarSectionHidden("folder");
+
   return (
-    <Show when={sidebarFolderStore.tree()} keyed>
-      {(folder: FolderTree) => {
-        const isNotes = folder !== workspaceStore;
-        const root = () => folder.root() ?? "";
-        // An empty notes folder gets the empty state, which says so and offers
-        // the two ways to fill it. Read failures and an unread folder are the
-        // tree's to show.
-        const isEmptyNotesFolder = () => {
-          if (!isNotes || filterTag() !== null) return false;
-          const listing = folder.entriesFor(root());
+    <>
+      <Show when={offersFolder()}>
+        <div class="files-open">
+          <Button
+            variant="ghost"
+            icon="folder-open"
+            iconSize={16}
+            onClick={() => executeCommand("workspace.openFolder")}
+          >
+            Open a folder
+          </Button>
+        </div>
+      </Show>
+      <Show when={sidebarFolderStore.tree()} keyed>
+        {(folder: FolderTree) => {
+          const isNotes = folder !== workspaceStore;
+          const root = () => folder.root() ?? "";
+          // An empty notes folder gets the empty state, which says so and offers
+          // the two ways to fill it. Read failures and an unread folder are the
+          // tree's to show.
+          const isEmptyNotesFolder = () => {
+            if (!isNotes || filterTag() !== null) return false;
+            const listing = folder.entriesFor(root());
+            return (
+              listing !== undefined &&
+              listing.length === 0 &&
+              !folder.errorFor(root()) &&
+              folder.unreadableFor(root()) === 0
+            );
+          };
           return (
-            listing !== undefined &&
-            listing.length === 0 &&
-            !folder.errorFor(root()) &&
-            folder.unreadableFor(root()) === 0
-          );
-        };
-        return (
-          <SidebarSection
-            id="folder"
-            heading={basename(root())}
-            class="files-section"
-            action={
-              <>
-                <Show when={filterTag()}>
-                  {(tag) => (
-                    <span class="files-tag-chip">
-                      <span class="files-tag-chip-name">#{tag()}</span>
-                      <Tooltip label="Show all files">
-                        <button
-                          type="button"
-                          class="files-tag-chip-clear"
-                          aria-label="Show all files"
-                          onClick={() => win.sidebar.selectTag(null)}
-                        >
-                          <Icon name="x" size={12} />
-                        </button>
-                      </Tooltip>
-                    </span>
-                  )}
-                </Show>
-                <Show when={!isNotes}>
-                  <Tooltip label="Close folder">
-                    <button
-                      type="button"
-                      class="sidebar-section-action files-section-action"
-                      aria-label="Close folder"
-                      onClick={closeFolder}
-                    >
-                      <Icon name="x" size={16} />
-                    </button>
-                  </Tooltip>
-                </Show>
+            <SidebarSection
+              id="folder"
+              heading={basename(root())}
+              class="files-section"
+              action={
+                <>
+                  <Show when={filterTag()}>
+                    {(tag) => (
+                      <span class="files-tag-chip">
+                        <span class="files-tag-chip-name">#{tag()}</span>
+                        <Tooltip label="Show all files">
+                          <button
+                            type="button"
+                            class="files-tag-chip-clear"
+                            aria-label="Show all files"
+                            onClick={() => win.sidebar.selectTag(null)}
+                          >
+                            <Icon name="x" size={12} />
+                          </button>
+                        </Tooltip>
+                      </span>
+                    )}
+                  </Show>
+                  <Show when={!isNotes}>
+                    <Tooltip label="Close folder">
+                      <button
+                        type="button"
+                        class="sidebar-section-action files-section-action"
+                        aria-label="Close folder"
+                        onClick={closeFolder}
+                      >
+                        <Icon name="x" size={16} />
+                      </button>
+                    </Tooltip>
+                  </Show>
               </>
             }
           >
@@ -98,5 +117,6 @@ export default function FilesSection() {
         );
       }}
     </Show>
+    </>
   );
 }

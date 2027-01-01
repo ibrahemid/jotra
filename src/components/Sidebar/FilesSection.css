@@ -1,3 +1,8 @@
+/* Above the folder's tree, while no folder is opened by hand. */
+.files-open {
+  padding: var(--jotra-space-2) var(--jotra-space-2) 0;
+}
+
 /* The tag the tree is filtered by, in the Files heading: the same face as the
    tag row's name, on the selected-row ground, with its own clear control. */
 .files-tag-chip {
