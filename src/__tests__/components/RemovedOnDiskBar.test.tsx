@@ -27,7 +27,7 @@ vi.mock("../../components/WindowProvider/WindowProvider", () => ({
     editor: {
       isRemovedOnDisk: (id: string) => fixtures.removed().has(id),
       unmadeFileOf: (id: string) => fixtures.unmade().get(id) ?? null,
-      readFailure: () => null,
+      forPane: () => ({ readFailure: () => null }),
     },
     tabs: { closeTab: stubs.closeTab },
   }),
@@ -47,19 +47,19 @@ afterEach(cleanup);
 
 describe("RemovedOnDiskBar", () => {
   it("shows nothing while the note still has a file", () => {
-    const { container } = render(() => <RemovedOnDiskBar noteId="one" />);
+    const { container } = render(() => <RemovedOnDiskBar pane="right" noteId="one" />);
     expect(container.querySelector(".removed-on-disk-bar")).toBeNull();
   });
 
   it("shows nothing when there is no note in front", () => {
     fixtures.setRemoved(new Set(["one"]));
-    const { container } = render(() => <RemovedOnDiskBar noteId={null} />);
+    const { container } = render(() => <RemovedOnDiskBar pane="right" noteId={null} />);
     expect(container.querySelector(".removed-on-disk-bar")).toBeNull();
   });
 
   it("names the file and says the text is still here", () => {
     fixtures.setRemoved(new Set(["one"]));
-    const { container } = render(() => <RemovedOnDiskBar noteId="one" />);
+    const { container } = render(() => <RemovedOnDiskBar pane="right" noteId="one" />);
 
     const bar = container.querySelector<HTMLElement>(".removed-on-disk-bar")!;
     expect(bar.getAttribute("role")).toBe("alert");
@@ -69,13 +69,13 @@ describe("RemovedOnDiskBar", () => {
 
   it("tells only the note whose file is gone", () => {
     fixtures.setRemoved(new Set(["one"]));
-    const { container } = render(() => <RemovedOnDiskBar noteId="two" />);
+    const { container } = render(() => <RemovedOnDiskBar pane="right" noteId="two" />);
     expect(container.querySelector(".removed-on-disk-bar")).toBeNull();
   });
 
   it("hands the note to the save-a-copy command", () => {
     fixtures.setRemoved(new Set(["one"]));
-    const { getByText } = render(() => <RemovedOnDiskBar noteId="one" />);
+    const { getByText } = render(() => <RemovedOnDiskBar pane="right" noteId="one" />);
 
     fireEvent.click(getByText("Save a copy…"));
 
@@ -84,11 +84,11 @@ describe("RemovedOnDiskBar", () => {
 
   it("closes the tab on the other way out", () => {
     fixtures.setRemoved(new Set(["one"]));
-    const { getByText } = render(() => <RemovedOnDiskBar noteId="one" />);
+    const { getByText } = render(() => <RemovedOnDiskBar pane="right" noteId="one" />);
 
     fireEvent.click(getByText("Close"));
 
-    expect(stubs.closeTab).toHaveBeenCalledWith("one");
+    expect(stubs.closeTab).toHaveBeenCalledWith("one", "right");
   });
 
   // ADR-044 §4: the launch could not make the note's first file. Nothing was
@@ -97,7 +97,7 @@ describe("RemovedOnDiskBar", () => {
   it("names the file that could not be made and its folder", () => {
     fixtures.setRemoved(new Set(["one"]));
     fixtures.setUnmade(new Map([["one", { name: "2026-10-13.txt", folder: "Jotra" }]]));
-    const { container, queryByText } = render(() => <RemovedOnDiskBar noteId="one" />);
+    const { container, queryByText } = render(() => <RemovedOnDiskBar pane="right" noteId="one" />);
 
     const bar = container.querySelector<HTMLElement>(".removed-on-disk-bar")!;
     expect(bar.getAttribute("role")).toBe("alert");
@@ -112,7 +112,7 @@ describe("RemovedOnDiskBar", () => {
   it("hands a note whose first file could not be made to Save As", () => {
     fixtures.setRemoved(new Set(["one"]));
     fixtures.setUnmade(new Map([["one", { name: "2026-10-13.txt", folder: "Jotra" }]]));
-    const { getByText } = render(() => <RemovedOnDiskBar noteId="one" />);
+    const { getByText } = render(() => <RemovedOnDiskBar pane="right" noteId="one" />);
 
     fireEvent.click(getByText("Save As…"));
 
@@ -122,7 +122,7 @@ describe("RemovedOnDiskBar", () => {
 
   it("goes away once the file is back", () => {
     fixtures.setRemoved(new Set(["one"]));
-    const { container } = render(() => <RemovedOnDiskBar noteId="one" />);
+    const { container } = render(() => <RemovedOnDiskBar pane="right" noteId="one" />);
     expect(container.querySelector(".removed-on-disk-bar")).not.toBeNull();
 
     fixtures.setRemoved(new Set<string>());

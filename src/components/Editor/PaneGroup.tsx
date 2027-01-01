@@ -1,11 +1,13 @@
-import { Show, createEffect, createMemo, untrack, type JSX } from "solid-js";
+import { Show, createEffect, untrack, type JSX } from "solid-js";
 import EditorInstance from "./EditorInstance";
+import FileStateBar from "./FileStateBar";
 import NoteDownloading from "./NoteDownloading";
 import StartSurface from "./StartSurface";
 import TabBar from "./TabBar";
 import PreviewSplit from "../Preview/PreviewSplit";
 import { bufferRegistry } from "../../stores/global/buffer-registry";
 import { useWindow } from "../WindowProvider/WindowProvider";
+import { createPaneBuffers } from "../../lib/use-pane-buffer";
 import { MAX_PANE_RATIO, MIN_PANE_RATIO, type PaneId } from "../../lib/pane-layout";
 import type { BufferDocument } from "../../types/buffer";
 import "./PaneGroup.css";
@@ -17,6 +19,9 @@ interface PaneProps {
   buffer: BufferDocument | null;
   /** Whether the pane carries its own tab strip: only while both show. */
   strip: boolean;
+  /** Whether the preview lies over the pane's editor. */
+  covered: boolean;
+  bodyRef: (el: HTMLDivElement) => void;
   style?: JSX.CSSProperties;
 }
 
@@ -36,8 +41,9 @@ function EditorPane(props: PaneProps) {
     >
       <Show when={props.strip}>
         <TabBar pane={props.pane} />
+        <FileStateBar noteId={props.buffer?.id ?? null} pane={props.pane} />
       </Show>
-      <div class="editor-pane-body">
+      <div class="editor-pane-body" classList={{ "is-covered": props.covered }} ref={props.bodyRef}>
         <Show
           when={buffer()}
           fallback={
@@ -65,6 +71,10 @@ function EditorPane(props: PaneProps) {
 interface Props {
   /** The focused pane's tab, which the preview beside the panes shows too. */
   focusedBuffer: BufferDocument | null;
+  /** The pane whose editor the preview lies over, while both show. */
+  coveredPane: PaneId | null;
+  /** Hands over each pane's body, which the preview measures to cover one. */
+  onBody: (pane: PaneId, el: HTMLDivElement) => void;
 }
 
 /**
@@ -76,14 +86,7 @@ export default function PaneGroup(props: Props) {
   const win = useWindow();
   let groupRef: HTMLDivElement | undefined;
   const split = () => win.panes.isSplit();
-  // The focused pane shows the tab it is given; the other one looks its tab
-  // up. Both name the same row, so focus moving reloads nothing.
-  const otherBuffer = createMemo(() => {
-    const id = win.panes.activeIn(win.panes.focused() === "left" ? "right" : "left");
-    if (id === null) return null;
-    return bufferRegistry.activeTabs().find((b) => b.id === id) ?? null;
-  });
-  const bufferOf = (pane: PaneId) => (win.panes.focused() === pane ? props.focusedBuffer : otherBuffer());
+  const bufferOf = createPaneBuffers(() => props.focusedBuffer);
 
   // Tabs closed by anything other than the tab store (a folder moved, a file
   // removed) leave the panes too.
@@ -99,7 +102,14 @@ export default function PaneGroup(props: Props) {
 
   return (
     <div class="pane-group" ref={groupRef}>
-      <EditorPane pane="left" buffer={bufferOf("left")} strip={split()} style={leftStyle()} />
+      <EditorPane
+        pane="left"
+        buffer={bufferOf("left")}
+        strip={split()}
+        covered={split() && props.coveredPane === "left"}
+        bodyRef={(el) => props.onBody("left", el)}
+        style={leftStyle()}
+      />
       <Show when={split()}>
         <PreviewSplit
           orientation="vertical"
@@ -110,7 +120,13 @@ export default function PaneGroup(props: Props) {
           label="Resize panes"
           bounds={PANE_BOUNDS}
         />
-        <EditorPane pane="right" buffer={bufferOf("right")} strip />
+        <EditorPane
+          pane="right"
+          buffer={bufferOf("right")}
+          strip
+          covered={props.coveredPane === "right"}
+          bodyRef={(el) => props.onBody("right", el)}
+        />
       </Show>
     </div>
   );

@@ -6,7 +6,8 @@ const fixtures = await vi.hoisted(async () => {
   const [changed, setChanged] = createSignal<ReadonlySet<string>>(new Set<string>());
   const [loaded, setLoaded] = createSignal<string | null>("one");
   const [asked, setAsked] = createSignal<{ id: string; seq: number } | null>(null);
-  return { changed, setChanged, loaded, setLoaded, asked, setAsked };
+  const [focused, setFocused] = createSignal<"left" | "right">("left");
+  return { focused, setFocused, changed, setChanged, loaded, setLoaded, asked, setAsked };
 });
 
 const stubs = vi.hoisted(() => ({
@@ -19,11 +20,14 @@ vi.mock("../../lib/note-actions", () => ({
 }));
 vi.mock("../../components/WindowProvider/WindowProvider", () => ({
   useWindow: () => ({
+    panes: { focused: () => fixtures.focused() },
     editor: {
-      currentBufferId: () => fixtures.loaded(),
+      forPane: (pane: string) => ({
+        currentBufferId: () => fixtures.loaded(),
+        focusEditor: () => stubs.focusEditor(pane),
+      }),
       isFileChangedOnDisk: (id: string) => fixtures.changed().has(id),
       pendingChangeAnswer: () => fixtures.asked(),
-      focusEditor: stubs.focusEditor,
     },
   }),
 }));
@@ -38,6 +42,7 @@ beforeEach(() => {
   fixtures.setChanged(new Set<string>());
   fixtures.setLoaded("one");
   fixtures.setAsked(null);
+  fixtures.setFocused("left");
   stubs.resolveNoteChange.mockClear();
   stubs.focusEditor.mockClear();
 });
@@ -45,20 +50,42 @@ beforeEach(() => {
 afterEach(cleanup);
 
 describe("FileChangedBar", () => {
+  it("takes the keyboard only in the focused pane, and hands it back to its own", async () => {
+    fixtures.setFocused("right");
+    fixtures.setChanged(new Set(["one"]));
+    const { container } = render(() => (
+      <>
+        <div class="in-left"><FileChangedBar pane="left" noteId="one" /></div>
+        <div class="in-right"><FileChangedBar pane="right" noteId="one" /></div>
+      </>
+    ));
+    const left = container.querySelector<HTMLElement>(".in-left .file-changed-bar")!;
+    const right = container.querySelector<HTMLElement>(".in-right .file-changed-bar")!;
+    expect(right.contains(document.activeElement)).toBe(true);
+    for (const bar of [left, right]) {
+      const named = bar.getAttribute("aria-labelledby")!;
+      expect(container.querySelectorAll(`#${named}`)).toHaveLength(1);
+      expect(bar.querySelector(`#${named}`)).not.toBeNull();
+    }
+
+    fireEvent.click(left.querySelector(".jotra-btn")!);
+    await waitFor(() => expect(stubs.focusEditor).toHaveBeenCalledWith("left"));
+  });
+
   it("shows nothing while nothing has changed under the note", () => {
-    const { container } = render(() => <FileChangedBar noteId="one" />);
+    const { container } = render(() => <FileChangedBar pane="left" noteId="one" />);
     expect(container.querySelector(".file-changed-bar")).toBeNull();
   });
 
   it("shows nothing when there is no note in front", () => {
     fixtures.setChanged(new Set(["one"]));
-    const { container } = render(() => <FileChangedBar noteId={null} />);
+    const { container } = render(() => <FileChangedBar pane="left" noteId={null} />);
     expect(container.querySelector(".file-changed-bar")).toBeNull();
   });
 
   it("says what happened, in three answers and no jargon", () => {
     fixtures.setChanged(new Set(["one"]));
-    const { container } = render(() => <FileChangedBar noteId="one" />);
+    const { container } = render(() => <FileChangedBar pane="left" noteId="one" />);
 
     const bar = container.querySelector<HTMLElement>(".file-changed-bar")!;
     expect(bar.getAttribute("role")).toBe("alertdialog");
@@ -78,7 +105,7 @@ describe("FileChangedBar", () => {
 
   it("is labelled by the sentence it is asking about", () => {
     fixtures.setChanged(new Set(["one"]));
-    const { container } = render(() => <FileChangedBar noteId="one" />);
+    const { container } = render(() => <FileChangedBar pane="left" noteId="one" />);
 
     const bar = container.querySelector<HTMLElement>(".file-changed-bar")!;
     const label = bar.getAttribute("aria-labelledby")!;
@@ -88,7 +115,7 @@ describe("FileChangedBar", () => {
   });
 
   it("takes the focus when it appears", async () => {
-    const { container } = render(() => <FileChangedBar noteId="one" />);
+    const { container } = render(() => <FileChangedBar pane="left" noteId="one" />);
     fixtures.setChanged(new Set(["one"]));
 
     await waitFor(() =>
@@ -98,7 +125,7 @@ describe("FileChangedBar", () => {
 
   it("takes the focus back when a save is asked for", async () => {
     fixtures.setChanged(new Set(["one"]));
-    const { container } = render(() => <FileChangedBar noteId="one" />);
+    const { container } = render(() => <FileChangedBar pane="left" noteId="one" />);
     await waitFor(() =>
       expect(container.ownerDocument.activeElement).toBe(buttons(container)[0]),
     );
@@ -113,7 +140,7 @@ describe("FileChangedBar", () => {
 
   it("hands the focus back to the editor once it is answered", async () => {
     fixtures.setChanged(new Set(["one"]));
-    const { container } = render(() => <FileChangedBar noteId="one" />);
+    const { container } = render(() => <FileChangedBar pane="left" noteId="one" />);
 
     fireEvent.click(buttons(container)[0]);
 
@@ -122,7 +149,7 @@ describe("FileChangedBar", () => {
 
   it("sends the choice the button stands for", async () => {
     fixtures.setChanged(new Set(["one"]));
-    const { container } = render(() => <FileChangedBar noteId="one" />);
+    const { container } = render(() => <FileChangedBar pane="left" noteId="one" />);
 
     for (const [index, choice] of ["keep_mine", "use_disk", "keep_both"].entries()) {
       stubs.resolveNoteChange.mockClear();
@@ -135,7 +162,7 @@ describe("FileChangedBar", () => {
 
   it("asks only about the note in front", () => {
     fixtures.setChanged(new Set(["one"]));
-    const { container } = render(() => <FileChangedBar noteId="two" />);
+    const { container } = render(() => <FileChangedBar pane="left" noteId="two" />);
     expect(container.querySelector(".file-changed-bar")).toBeNull();
   });
 
@@ -145,7 +172,7 @@ describe("FileChangedBar", () => {
     fixtures.setChanged(new Set(["one"]));
     fixtures.setLoaded("two");
 
-    const { container } = render(() => <FileChangedBar noteId="one" />);
+    const { container } = render(() => <FileChangedBar pane="left" noteId="one" />);
 
     expect(container.querySelector(".file-changed-bar")).toBeNull();
   });

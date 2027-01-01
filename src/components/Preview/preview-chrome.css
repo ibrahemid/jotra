@@ -6,6 +6,7 @@
  */
 
 .preview-layout {
+  position: relative;
   display: flex;
   flex-direction: row;
   width: 100%;
@@ -39,6 +40,11 @@
 .preview-pane-slot.is-hidden,
 .preview-pane-slot[hidden] {
   display: none;
+}
+
+/* Laid over one editor pane, in the box PreviewLayout measures for it. */
+.preview-pane-slot.is-covering {
+  position: absolute;
 }
 
 .preview-pane {

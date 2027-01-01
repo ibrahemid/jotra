@@ -38,14 +38,14 @@ describe("the divider between the panes", () => {
   afterEach(() => cleanup());
 
   it("announces the range the panes are held to", () => {
-    const { container } = render(() => <PaneGroup focusedBuffer={null} />);
+    const { container } = render(() => <PaneGroup focusedBuffer={null} coveredPane={null} onBody={() => {}} />);
     const handle = container.querySelector<HTMLElement>('[role="separator"]')!;
     expect(handle.getAttribute("aria-valuemin")).toBe(String(Math.round(MIN_PANE_RATIO * 100)));
     expect(handle.getAttribute("aria-valuemax")).toBe(String(Math.round(MAX_PANE_RATIO * 100)));
   });
 
   it("stops a keyboard step at the narrowest pane", () => {
-    const { container } = render(() => <PaneGroup focusedBuffer={null} />);
+    const { container } = render(() => <PaneGroup focusedBuffer={null} coveredPane={null} onBody={() => {}} />);
     const handle = container.querySelector<HTMLElement>('[role="separator"]')!;
     fireEvent.keyDown(handle, { key: "ArrowLeft" });
     expect(h.setRatio).toHaveBeenCalledWith(MIN_PANE_RATIO, false);

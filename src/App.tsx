@@ -397,6 +397,8 @@ function AppShell() {
       description: "Move the keyboard to the pane beside this one",
       keywords: ["pane", "split", "switch"],
       keybinding: "F6",
+      // F6 needs fn on a Mac keyboard.
+      keybindingAliases: ["CmdOrCtrl+Alt+P"],
       scope: "app",
       global: true,
       isAvailable: () => windowRegistry.getActive()?.panes.isSplit() === true,

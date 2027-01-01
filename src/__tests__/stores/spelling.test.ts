@@ -267,7 +267,7 @@ describe("spellingStore", () => {
   it("clears the count when the feature is switched off", () => {
     spellingStore.publishCount(3);
     expect(spellingStore.count()).toBe(3);
-    spellingStore.deactivate();
+    spellingStore.release();
     expect(spellingStore.count()).toBe(0);
   });
 });

@@ -34,7 +34,7 @@ vi.mock("../../stores/global/dialogs", () => ({
 vi.mock("../../lib/log", () => ({ logFailure: vi.fn() }));
 
 const active = vi.hoisted(() => ({
-  win: null as { editor: unknown; tabs: { openFile: unknown } } | null,
+  win: null as { editor: unknown; tabs: { openFile: unknown }; panes: { focused: () => string } } | null,
 }));
 
 vi.mock("../../stores/global/window-registry", () => ({
@@ -79,7 +79,7 @@ function openNote() {
   views.push(view);
   store.registerView(view);
   store.setCurrentBufferId(NOTE);
-  active.win = { editor: store, tabs: { openFile: vi.fn() } };
+  active.win = { editor: store, tabs: { openFile: vi.fn() }, panes: { focused: () => "left" } };
 
   const deps = createExternalEditDeps({
     editor: store,
@@ -161,7 +161,7 @@ describe("a note that is waiting for an answer about its file", () => {
     const { store, reports } = openNote();
     await reports("modified");
 
-    const { container } = render(() => <FileChangedBar noteId={NOTE} />);
+    const { container } = render(() => <FileChangedBar pane="left" noteId={NOTE} />);
     await waitFor(() => expect(buttons(container)).toHaveLength(3));
 
     // The person carried on typing, so the focus is back in the editor and

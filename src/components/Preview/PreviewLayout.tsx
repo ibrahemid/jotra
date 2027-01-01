@@ -1,4 +1,4 @@
-import { Show, createEffect, createMemo, type JSX } from "solid-js";
+import { Show, createEffect, createMemo, createSignal, onCleanup, untrack, type JSX } from "solid-js";
 import type { BufferDocument } from "../../types/buffer";
 import PaneGroup from "../Editor/PaneGroup";
 import PreviewPane from "./PreviewPane";
@@ -7,6 +7,8 @@ import { configStore } from "../../stores/global/config";
 import { rendererRegistry } from "../../stores/global/renderer-registry";
 import { useWindow } from "../WindowProvider/WindowProvider";
 import { contentTypeForBuffer } from "../../lib/content-type";
+import { createPaneBuffers } from "../../lib/use-pane-buffer";
+import { otherPane, type PaneId } from "../../lib/pane-layout";
 import {
   defaultSplit,
   markdownDefaultLayout,
@@ -18,8 +20,7 @@ interface Props {
   // Nullable: the layout is always mounted (so the preview iframe element is
   // never torn down — see PreviewPane), even between buffers / when none is
   // open. A null buffer parks the preview blank. It is the focused pane's
-  // tab: the editor slot holds both panes, and the one preview follows focus
-  // (ADR-056).
+  // tab: the editor slot holds both panes (ADR-056).
   buffer: BufferDocument | null;
 }
 
@@ -34,22 +35,57 @@ export default function PreviewLayout(props: Props) {
   // is never re-resolved, so a user's manual layout choice is never clobbered.
   const resolvedRenderable = new Map<string, boolean>();
 
-  const contentType = createMemo(() =>
-    props.buffer ? contentTypeForBuffer(props.buffer) : null,
-  );
+  const bufferOf = createPaneBuffers(() => props.buffer);
+
+  /** Whether `pane`'s tab asks for its preview in place of its editor. */
+  function asksForPreview(pane: PaneId): boolean {
+    const buf = bufferOf(pane);
+    if (!buf) return false;
+    const ct = contentTypeForBuffer(buf);
+    if (!rendererRegistry.hasRenderer(ct) || win.layout.get(buf.id, ct).kind !== "preview") return false;
+    return win.editor.forPane(pane).readFailure()?.bufferId !== buf.id;
+  }
+
+  // The pane the one preview belongs to (ADR-056). It follows focus, except
+  // that a pane in Preview keeps it while the other pane has no use for it, or
+  // shows the same file: the source stays editable beside its preview.
+  const previewPane = createMemo<PaneId>((previous) => {
+    const focused = win.panes.focused();
+    if (!win.panes.isSplit()) return focused;
+    const other = otherPane(focused);
+    if (!asksForPreview(other)) return focused;
+    if (asksForPreview(focused)) {
+      const sameFile = bufferOf(focused)?.id === bufferOf(other)?.id;
+      return sameFile ? previous : focused;
+    }
+    const shown = bufferOf(focused);
+    const besideEditor = shown !== null && win.layout.get(shown.id, contentTypeForBuffer(shown)).kind === "split";
+    return besideEditor && rendererRegistry.hasRenderer(contentTypeForBuffer(shown)) ? focused : other;
+  }, untrack(win.panes.focused));
+  const shownBuffer = createMemo(() => bufferOf(previewPane()));
+
+  const contentType = createMemo(() => {
+    const buf = shownBuffer();
+    return buf ? contentTypeForBuffer(buf) : null;
+  });
   const renderable = createMemo(() => {
     const ct = contentType();
     return ct !== null && rendererRegistry.hasRenderer(ct);
   });
-  const layout = createMemo<LayoutMode>(() =>
-    props.buffer ? win.layout.get(props.buffer.id, contentType()) : SOURCE_LAYOUT,
-  );
+  const layout = createMemo<LayoutMode>(() => {
+    const buf = shownBuffer();
+    return buf ? win.layout.get(buf.id, contentType()) : SOURCE_LAYOUT;
+  });
 
   // Resolve initial layout: persisted (source-backed) → content-type config
   // default (if renderable) → source. Re-runs on rename so a buffer that
   // becomes renderable picks up its content-type default without a reopen.
   createEffect(() => {
-    const buf = props.buffer;
+    resolveLayout(bufferOf("left"));
+    if (win.panes.isSplit()) resolveLayout(bufferOf("right"));
+  });
+
+  function resolveLayout(buf: BufferDocument | null) {
     if (!buf) return;
     const canRender = rendererRegistry.hasRenderer(contentTypeForBuffer(buf));
     const prev = resolvedRenderable.get(buf.id);
@@ -57,7 +93,7 @@ export default function PreviewLayout(props: Props) {
       resolvedRenderable.set(buf.id, canRender);
       void initLayout(buf);
     }
-  });
+  }
 
   async function initLayout(buf: BufferDocument) {
     const ct = contentTypeForBuffer(buf);
@@ -84,7 +120,7 @@ export default function PreviewLayout(props: Props) {
   }
 
   function setRatioLive(ratio: number) {
-    const buf = props.buffer;
+    const buf = shownBuffer();
     const current = layout();
     if (buf && current.kind === "split") {
       win.layout.setLocal(buf.id, { ...current, ratio });
@@ -92,7 +128,7 @@ export default function PreviewLayout(props: Props) {
   }
 
   function commitRatio() {
-    const buf = props.buffer;
+    const buf = shownBuffer();
     if (buf) win.layout.set(buf.id, buf.source_path, layout());
   }
 
@@ -103,8 +139,8 @@ export default function PreviewLayout(props: Props) {
   // A note whose file could not be read has nothing to render; the editor's
   // slot carries the reason and takes the whole pane.
   const readFailed = () => {
-    const failure = win.editor.readFailure();
-    return failure !== null && failure.bufferId === props.buffer?.id;
+    const failure = win.editor.forPane(previewPane()).readFailure();
+    return failure !== null && failure.bufferId === shownBuffer()?.id;
   };
   const previewable = () => renderable() && !readFailed();
   // Whether a real preview is shown: a preview-intent layout on a renderable
@@ -122,12 +158,43 @@ export default function PreviewLayout(props: Props) {
     return l.kind === "split" ? l.orientation : "vertical";
   };
 
+  // With both panes showing, Preview covers its own pane's editor: the slot is
+  // laid over that pane's body, under its strip and its bar, and never moves in
+  // the document (#124).
+  const coveredPane = createMemo<PaneId | null>(() =>
+    win.panes.isSplit() && layout().kind === "preview" && showsIframe() ? previewPane() : null,
+  );
+  const [bodies, setBodies] = createSignal<Record<PaneId, HTMLDivElement | null>>({ left: null, right: null });
+  const [coverBox, setCoverBox] = createSignal<JSX.CSSProperties>({});
+  createEffect(() => {
+    const pane = coveredPane();
+    const body = pane === null ? null : bodies()[pane];
+    const container = containerEl;
+    if (!body || !container) return;
+    const measure = () => {
+      const outer = container.getBoundingClientRect();
+      const inner = body.getBoundingClientRect();
+      setCoverBox({
+        left: `${inner.left - outer.left}px`,
+        top: `${inner.top - outer.top}px`,
+        width: `${inner.width}px`,
+        height: `${inner.height}px`,
+      });
+    };
+    measure();
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(measure);
+    observer.observe(body);
+    observer.observe(container);
+    onCleanup(() => observer.disconnect());
+  });
+
   const editorStyle = (): JSX.CSSProperties => {
     const l = layout();
     // Hide the editor only when a real preview pane is showing. A
     // preview-intent layout on an unrenderable buffer keeps the editor
     // visible alongside the "no preview" note.
-    if (l.kind === "preview" && showsIframe()) return { display: "none" };
+    if (l.kind === "preview" && showsIframe() && coveredPane() === null) return { display: "none" };
     // Only reserve split width when a preview pane actually shows. A split
     // layout on an unrenderable buffer (e.g. .md renamed back to .txt) must
     // give the editor full width, not leave an empty pane gap.
@@ -144,7 +211,11 @@ export default function PreviewLayout(props: Props) {
       ref={containerEl}
     >
       <div class="preview-editor-slot" style={editorStyle()}>
-        <PaneGroup focusedBuffer={props.buffer} />
+        <PaneGroup
+          focusedBuffer={props.buffer}
+          coveredPane={coveredPane()}
+          onBody={(pane, el) => setBodies((prev) => ({ ...prev, [pane]: el }))}
+        />
       </div>
 
       <Show when={isSplit() && previewable()}>
@@ -163,11 +234,13 @@ export default function PreviewLayout(props: Props) {
           the note; the pane parks the iframe on a blank doc. */}
       <div
         class="preview-pane-slot"
-        classList={{ "is-hidden": !showsIframe() }}
+        classList={{ "is-hidden": !showsIframe(), "is-covering": coveredPane() !== null }}
+        style={coveredPane() === null ? undefined : coverBox()}
         hidden={win.folderGraph.isOpen()}
       >
         <PreviewPane
-          buffer={props.buffer}
+          buffer={shownBuffer()}
+          pane={previewPane()}
           contentType={contentType()}
           isActive={showsIframe()}
           isSplit={isSplit() && previewable()}

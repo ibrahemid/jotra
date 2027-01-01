@@ -19,49 +19,72 @@ import {
   type SpellingEntry,
 } from "../../editor/spelling";
 
-// Singleton state — Jotra is single-window: one active editor view checks at a
-// time. The store owns the debounced re-lint (with a generation counter that
-// drops stale results) and exposes the live decoration set to the chip, the
-// anchored menu, and the preview overlay. A re-lint sends what was edited
+// Singleton state — Jotra is single-window. Each pane's editor is checked on
+// its own, and the chip, the anchored menu and the preview overlay act on one
+// of them: the focused pane's (ADR-056). The store owns each view's debounced
+// re-lint, with a generation counter that drops stale results. A re-lint sends what was edited
 // since the last one, each stretch widened to its paragraph; edits that leave
 // more stretches than one check sends (a Replace All) go as one stretch from
 // the first to the last.
 
 const DEBOUNCE_MS = 400;
 
+/** One view's checking: the re-lint it waits for and the newest request. */
+interface Checker {
+  timer: ReturnType<typeof setTimeout> | null;
+  generation: number;
+}
+
 function createSpellingStore() {
   // Count of live decorations, published by the editor extension so it never
   // lags the visible underlines.
   const [count, setCount] = createSignal(0);
+  // The view the chip, the menu and the fixes act on.
   let view: EditorView | null = null;
-  let timer: ReturnType<typeof setTimeout> | null = null;
-  let generation = 0;
+  const checkers = new Map<EditorView, Checker>();
   let undoOffer: { view: EditorView; doc: Text; toast: number } | null = null;
 
-  function cancelTimer() {
-    if (timer) {
-      clearTimeout(timer);
-      timer = null;
+  function checkerFor(target: EditorView): Checker {
+    let checker = checkers.get(target);
+    if (!checker) {
+      checker = { timer: null, generation: 0 };
+      checkers.set(target, checker);
     }
+    return checker;
   }
 
-  /** Binds the active editor view. Called when spell check turns on for a buffer. */
+  /** Drops the re-lint a view waits for and the result it has in flight. */
+  function cancel(checker: Checker) {
+    if (checker.timer) clearTimeout(checker.timer);
+    checker.timer = null;
+    checker.generation += 1;
+  }
+
+  /** Makes `next` the view the chip, the menu and the fixes act on. */
   function attach(next: EditorView) {
+    if (view !== next) withdrawUndo();
     view = next;
+    checkerFor(next);
+    setCount(spellingEntries(next.state).length);
   }
 
-  /** Stops checking and clears the count/view. Used when the feature is switched off. */
-  function deactivate() {
-    cancelTimer();
-    generation += 1;
+  /** Leaves the chip, the menu and the fixes with no view. Other panes stay checked. */
+  function release() {
     view = null;
     withdrawUndo();
     setCount(0);
   }
 
-  /** Full reset for buffer switch or editor teardown. */
-  function detach() {
-    deactivate();
+  /**
+   * Stops checking `target`: spell check off for its note, another note coming
+   * into it, or its editor going.
+   */
+  function detach(target: EditorView | null = view) {
+    if (!target) return;
+    const checker = checkers.get(target);
+    if (checker) cancel(checker);
+    checkers.delete(target);
+    if (target === view) release();
   }
 
   /** Called by the editor extension whenever the decoration set changes. */
@@ -70,24 +93,24 @@ function createSpellingStore() {
   }
 
   /**
-   * Schedules a re-lint of what changed since the last one, dropping any
-   * result an intervening edit supersedes. The stretches are read from the
-   * view when the debounce fires.
+   * Schedules a re-lint of what changed in `target` since the last one,
+   * dropping any result an intervening edit supersedes. The stretches are read
+   * from the view when the debounce fires.
    */
-  function requestCheck() {
+  function requestCheck(target: EditorView | null = view) {
     withdrawStaleUndo();
-    cancelTimer();
-    const requested = ++generation;
-    timer = setTimeout(() => {
-      timer = null;
-      void checkPending(requested);
+    if (!target) return;
+    const checker = checkerFor(target);
+    cancel(checker);
+    const requested = checker.generation;
+    checker.timer = setTimeout(() => {
+      checker.timer = null;
+      void checkPending(target, checker, requested);
     }, DEBOUNCE_MS);
   }
 
-  async function checkPending(requested: number) {
-    const active = view;
-    if (!active) return;
-    const state = active.state;
+  async function checkPending(target: EditorView, checker: Checker, requested: number) {
+    const state = target.state;
     const ranges = checkRanges(state);
     if (ranges.length === 0) return;
     let checked: CheckedRange[];
@@ -104,9 +127,9 @@ function createSpellingStore() {
       return;
     }
     // A later edit has its own request coming, and the stretches this one
-    // sent stay pending for it.
-    if (requested !== generation || view !== active || active.state.doc !== state.doc) return;
-    active.dispatch({ effects: setSpellingLintsIn.of(checked) });
+    // sent stay pending for it. A detached view was cancelled.
+    if (requested !== checker.generation || target.state.doc !== state.doc) return;
+    target.dispatch({ effects: setSpellingLintsIn.of(checked) });
   }
 
   function offsetLint(lint: SpellingLint, by: number): SpellingLint {
@@ -115,9 +138,10 @@ function createSpellingStore() {
 
   /** Drops all decorations without a re-lint (used when turning the feature off). */
   function clear() {
-    cancelTimer();
-    generation += 1;
-    view?.dispatch({ effects: clearSpellingLints.of() });
+    if (view) {
+      cancel(checkerFor(view));
+      view.dispatch({ effects: clearSpellingLints.of() });
+    }
     setCount(0);
   }
 
@@ -216,7 +240,9 @@ function createSpellingStore() {
 
   /** Adds a word to the ignore list and drops its decorations immediately. */
   async function ignoreWord(word: string) {
-    view?.dispatch({ effects: removeSpellingWord.of(word) });
+    for (const checked of checkers.keys()) {
+      checked.dispatch({ effects: removeSpellingWord.of(word) });
+    }
     await spellingAddIgnoredWord(word);
     // The command persisted the word server-side; resync so a later
     // update_config write does not clobber it with the stale in-memory list.
@@ -226,8 +252,8 @@ function createSpellingStore() {
   return {
     count,
     attach,
+    release,
     detach,
-    deactivate,
     publishCount,
     requestCheck,
     clear,

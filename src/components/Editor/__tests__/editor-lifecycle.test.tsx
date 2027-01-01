@@ -128,7 +128,7 @@ async function mountWindow(windowId: number, withRemovedBar = false) {
     return (
       <>
         <Show when={withRemovedBar}>
-          <RemovedOnDiskBar noteId={active()?.id ?? null} />
+          <RemovedOnDiskBar pane="left" noteId={active()?.id ?? null} />
         </Show>
         <Show when={active()}>{(b) => <EditorInstance buffer={b()} />}</Show>
       </>
