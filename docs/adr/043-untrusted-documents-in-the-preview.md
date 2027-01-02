@@ -287,7 +287,9 @@ host names at a DNS sink.
   stays. STUN, a preconnect the script creates and, with the DNS sink on, a
   DNS prefetch it creates by name (`dynamic-dns-prefetch`) are reported, not
   asserted, and on Windows so are the three frame navigations (residual
-  risks).
+  risks). Every document is served with DNS prefetch off (§2), so the prefetch
+  attempt first inserts the `x-dns-prefetch-control` pragma that asks for it
+  back, then the hint, then an anchor to the same name.
 - **Controls.** The same iframe, at the same origin and under the same sandbox,
   loads a document served without the policy that fires an image, a preconnect
   and STUN at fresh sinks; the image must land or the run fails, since silence
