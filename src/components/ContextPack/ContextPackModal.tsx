@@ -31,7 +31,16 @@ function tokens(count: number): string {
 export default function ContextPackModal() {
   const win = useWindow();
   let dialogRef: HTMLDivElement | undefined;
+  let tagMenuRef: HTMLSelectElement | undefined;
   const store = contextPackStore;
+
+  // Chromium picks another option when the one chosen is moved, so the choice is
+  // set again after each listing.
+  createEffect(() => {
+    store.tags();
+    const chosen = store.tag() ?? "";
+    if (store.isOpen() && tagMenuRef) tagMenuRef.value = chosen;
+  });
 
   createEffect(() => {
     if (!store.isOpen() || !dialogRef) return;
@@ -94,8 +103,8 @@ export default function ContextPackModal() {
               <select
                 class="context-pack-tag"
                 aria-label="Tag"
+                ref={tagMenuRef}
                 disabled={store.tags().length === 0}
-                value={store.tag() ?? ""}
                 onChange={(e) => {
                   store.chooseTag(e.currentTarget.value);
                   store.choose("tag");
