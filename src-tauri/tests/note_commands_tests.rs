@@ -2,11 +2,20 @@
 
 #[path = "support/app_state.rs"]
 mod app_state;
+#[cfg(target_os = "macos")]
+#[path = "../../crates/jotra-storage/tests/support/disk_image.rs"]
+mod disk_image;
 #[path = "support/fed_watchers.rs"]
 mod fed_watchers;
+#[path = "support/opened_folder.rs"]
+mod opened_folder;
+#[path = "support/stand_in_trash.rs"]
+mod stand_in_trash;
 
 use app_state::AppStateBuilder;
 use fed_watchers::FedWatchers;
+use opened_folder::OpenedFolder;
+use stand_in_trash::StandInTrash;
 use std::path::PathBuf;
 use std::sync::mpsc;
 use std::sync::Arc;
@@ -21,27 +30,31 @@ use jotra_core::notes::{WriteOrigin, Writer};
 use jotra_core::text_encoding::TextEncoding;
 use jotra_core::watcher::change_event::ExternalChange;
 use jotra_core::watcher::pending::hold_window;
-use jotra_storage::errors::StorageError;
+use jotra_storage::database::connection::open_database;
+use jotra_storage::errors::{StorageError, TrashRefusal};
 use jotra_storage::notes_index::{self};
 #[cfg(unix)]
 use jotra_tauri_lib::commands::buffer::ERR_FOLDER_NOT_WRITABLE;
 use jotra_tauri_lib::commands::buffer::{
     close_buffer_inner, note_file_unchanged_inner, read_buffer_content_inner,
     resolve_external_change_at, resolve_external_change_inner, restore_note_file_inner,
-    save_buffer_content_inner, ERR_FILE_CHANGED_ON_DISK, ERR_FILE_MISSING, ERR_FILE_NOT_DOWNLOADED,
-    ERR_FILE_REMOVED_ON_DISK,
+    save_buffer_as_utf8_inner, save_buffer_content_inner, ERR_ENCODING_LOSSY,
+    ERR_FILE_CHANGED_ON_DISK, ERR_FILE_MISSING, ERR_FILE_NOT_DOWNLOADED, ERR_FILE_REMOVED_ON_DISK,
+    ERR_READ_NOT_IN_ENCODING,
 };
 use jotra_tauri_lib::commands::file::open_file_from_path;
 use jotra_tauri_lib::commands::note_index::resolve_note_link_inner;
 use jotra_tauri_lib::commands::notes::{
-    delete_note_inner, move_notes_folder_to, new_note_from_link_inner, new_note_in_folder_inner,
-    new_note_inner, new_note_named_inner, note_path_for_id, notes_root_text, path_is_inside_notes,
-    rename_note_inner, rename_note_recording, save_note_copy_inner, undo_delete_note_inner,
+    delete_note_handing, delete_note_inner, move_notes_folder_to, new_note_from_link_inner,
+    new_note_in_folder_inner, new_note_inner, new_note_named_inner, note_path_for_id,
+    notes_root_text, path_is_inside_notes, path_is_inside_workspace, rename_note_inner,
+    rename_note_recording, rename_note_with_undo, save_note_copy_inner, undo_delete_note_inner,
+    FOLDER_GONE_SINCE, TRASH_UNDO_MAX_BYTES,
 };
 use jotra_tauri_lib::commands::workspace::{
     clear_workspace_root_inner, set_workspace_root_from_path,
 };
-use jotra_tauri_lib::security::canonicalize_for_authorization;
+use jotra_tauri_lib::security::{canonicalize_for_authorization, canonicalize_root};
 use jotra_tauri_lib::state::AppState;
 use jotra_tauri_lib::watcher::handler::{start_notes_watcher, NOTES_DEBOUNCE_WINDOW};
 use jotra_tauri_lib::watcher::moves::{FileTracking, MoveOutcome};
@@ -90,8 +103,8 @@ fn minted_stems(
     stems
 }
 
-/// Opens a file from outside the notes folder the way the frontend does.
-fn open_note_at(state: &AppState, path: &std::path::Path, content: &str) -> String {
+/// Opens a file holding `content` the way the frontend does.
+fn open_note_at(state: &AppState, path: &std::path::Path, content: impl AsRef<[u8]>) -> String {
     std::fs::write(path, content).expect("write");
     let canonical = canonicalize_for_authorization(path).expect("canonical");
     state.authorized_paths.record_for_open(canonical.clone());
@@ -256,6 +269,44 @@ fn a_link_target_that_names_a_folder_creates_the_note_inside_it() {
             .join("Ideas-2.md"),
         "the second note of that name takes the next one in the same folder"
     );
+}
+
+/// The tab holds the text of the note that was deleted, and an empty file would
+/// have the two on one path.
+#[test]
+fn a_link_to_a_deleted_note_goes_to_the_tab_that_still_has_it() {
+    let dir = TempDir::new().expect("temp dir");
+    let state = make_state(&dir);
+    let doc = new_note_from_link_inner(&state, "projects/Ideas").expect("note from link");
+    let path = std::path::PathBuf::from(doc.source_path.clone().expect("a file"));
+    std::fs::remove_file(&path).expect("delete");
+
+    let again = new_note_from_link_inner(&state, "projects/Ideas").expect("the link again");
+
+    assert_eq!(again.id, doc.id);
+    assert!(!path.exists(), "the tab asks what becomes of its file");
+}
+
+/// Two tabs on one file would each save over the other. On macOS and Windows a
+/// name in other capitals is that file's name.
+#[test]
+fn a_rename_to_the_name_of_a_tab_whose_file_was_deleted_is_refused_in_any_spelling() {
+    let dir = TempDir::new().expect("temp dir");
+    let state = make_state(&dir);
+    let gone = new_note_from_link_inner(&state, "Gone").expect("note");
+    let kept = new_note_from_link_inner(&state, "Kept").expect("note");
+    std::fs::remove_file(gone.source_path.expect("a file")).expect("delete");
+
+    let mut names = vec!["Gone"];
+    if cfg!(any(target_os = "macos", windows)) {
+        names.push("gone");
+    }
+    for name in names {
+        let refused =
+            rename_note_with_undo(&state, &kept.id, name).expect_err("one file, two tabs");
+        assert!(refused.contains("is open in a tab"), "{name}: {refused}");
+    }
+    assert!(std::path::Path::new(&kept.source_path.expect("a file")).exists());
 }
 
 /// Anything a target holds that could walk out of the notes folder is gone
@@ -580,7 +631,7 @@ fn delete_moves_to_trash_and_closes_the_tab() {
     let path = note_file(&state, &doc.id);
     assert!(path.exists());
 
-    delete_note_inner(&state, &doc.id).expect("delete");
+    StandInTrash::new().delete(&state, &doc.id).expect("delete");
 
     // Where the note went is the platform's business; that it left its path
     // and left Jotra is this test's.
@@ -599,8 +650,10 @@ fn undo_after_delete_puts_the_file_back_where_it_was() {
     save_buffer_content_inner(&state, &doc.id, "the text\r\nmore").expect("save");
     let path = note_file(&state, &doc.id);
     let before = std::fs::read(&path).expect("read");
+    let trash = StandInTrash::new();
 
-    let token = delete_note_inner(&state, &doc.id)
+    let token = trash
+        .delete(&state, &doc.id)
         .expect("delete")
         .expect("a note with a file has an undo");
     assert!(!path.exists());
@@ -622,8 +675,10 @@ fn undo_after_delete_leaves_a_file_written_since() {
     let doc = new_note_inner(&state).expect("new note");
     save_buffer_content_inner(&state, &doc.id, "the old text").expect("save");
     let path = note_file(&state, &doc.id);
+    let trash = StandInTrash::new();
 
-    let token = delete_note_inner(&state, &doc.id)
+    let token = trash
+        .delete(&state, &doc.id)
         .expect("delete")
         .expect("undo");
     std::fs::write(&path, "written since").expect("write since");
@@ -641,7 +696,7 @@ fn undo_after_delete_refuses_a_token_it_did_not_hand_out() {
     let state = make_state(&dir);
     let doc = new_note_inner(&state).expect("new note");
     save_buffer_content_inner(&state, &doc.id, "the text").expect("save");
-    delete_note_inner(&state, &doc.id).expect("delete");
+    StandInTrash::new().delete(&state, &doc.id).expect("delete");
 
     assert!(undo_delete_note_inner(&state, "not-the-token").is_err());
 }
@@ -797,6 +852,7 @@ fn a_rename_the_row_cannot_follow_puts_the_file_back() {
                   _: &str,
                   _: &str,
                   _: &str,
+                  _: &jotra_storage::buffer_store::MovedFile,
                   _: &str|
      -> Result<(), StorageError> {
         Err(StorageError::Consistency {
@@ -1547,6 +1603,10 @@ fn a_file_opened_from_outside_the_notes_folder_follows_its_move_too() {
         canonicalize_for_authorization(std::path::Path::new(landed)).expect("canonical"),
         canonicalize_for_authorization(&renamed).expect("canonical")
     );
+    assert!(
+        !state.authorized_paths.is_blessed_source(&canonical),
+        "the name the file left is still writable"
+    );
     assert_eq!(
         canonicalize_for_authorization(&note_file(
             &state,
@@ -2073,6 +2133,95 @@ fn keeping_mine_writes_the_file_s_text_beside_the_note_before_the_save_lands() {
     // refused by the guard over the change the person has already answered.
     save_buffer_content_inner(&state, &id, "typed after").expect("the next save was refused");
     assert_eq!(std::fs::read_to_string(&path).expect("read"), "typed after");
+}
+
+/// What the unsaved-text journal holds for the tab, if anything.
+fn journaled(state: &AppState, id: &str) -> Option<String> {
+    let store = state.store.lock().expect("store");
+    let journal = store.unsaved_text().expect("read the journal");
+    journal
+        .entries
+        .into_iter()
+        .find(|entry| entry.buffer_id == id)
+        .map(|entry| entry.text)
+}
+
+#[test]
+fn keeping_mine_the_encoding_cannot_hold_answers_the_change_and_keeps_the_text() {
+    let dir = TempDir::new().expect("temp dir");
+    let state = make_state(&dir);
+    let path = state.notes_root().join("Lettre.txt");
+    let id = open_note_at(&state, &path, b"caf\xe9, cr\xe8me\n");
+    read_buffer_content_inner(&state, &id).expect("the tab reads its file");
+    let theirs = b"caf\xe9, cr\xe8me, th\xe9\n";
+    std::fs::write(&path, theirs).expect("the other program's write");
+    let mine = "café, crème \u{1F370}\n";
+
+    let outcome = resolve_external_change_inner(&state, &id, ChangeChoice::KeepMine, mine)
+        .expect("the change is answered");
+
+    assert!(outcome.unsaved);
+    assert_eq!(outcome.content, None, "the tab keeps what it is holding");
+    assert_eq!(
+        outcome.disk_hash,
+        jotra_core::hash::comparison_digest_hex("café, crème, thé\n".as_bytes())
+    );
+    assert_eq!(
+        std::fs::read(&path).expect("read"),
+        theirs,
+        "the file is left exactly as the other program wrote it"
+    );
+    let copies = copies_beside(&state.notes_root());
+    assert_eq!(copies.len(), 1, "{copies:?}");
+    assert_eq!(std::fs::read(&copies[0]).expect("read"), theirs);
+    assert_eq!(
+        outcome
+            .conflict_copy_path
+            .as_deref()
+            .and_then(|path| std::path::Path::new(path).file_name()),
+        copies[0].file_name()
+    );
+    assert_eq!(
+        journaled(&state, &id).as_deref(),
+        Some(mine),
+        "the text is kept until a save of it lands"
+    );
+
+    let refused = save_buffer_content_inner(&state, &id, mine).expect_err("the encoding refuses");
+    assert!(refused.starts_with(ERR_ENCODING_LOSSY), "{refused}");
+    save_buffer_as_utf8_inner(&state, &id, mine).expect("the guard has nothing left to ask");
+    assert_eq!(std::fs::read_to_string(&path).expect("read"), mine);
+    assert_eq!(copies_beside(&state.notes_root()), copies);
+    assert_eq!(journaled(&state, &id), None);
+}
+
+#[test]
+fn a_binary_file_has_no_text_for_a_tab_in_another_encoding_to_take() {
+    let picture = b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR";
+    for choice in [ChangeChoice::UseDisk, ChangeChoice::KeepBoth] {
+        let dir = TempDir::new().expect("temp dir");
+        let state = make_state(&dir);
+        let path = state.notes_root().join("Lettre.txt");
+        let id = open_note_at(&state, &path, b"caf\xe9, cr\xe8me\n");
+        read_buffer_content_inner(&state, &id).expect("the tab reads its file");
+        std::fs::write(&path, picture).expect("the other program's write");
+
+        let refused = resolve_external_change_inner(&state, &id, choice, "café noir\n")
+            .expect_err("there is no text to show");
+
+        assert!(
+            refused.starts_with(ERR_READ_NOT_IN_ENCODING),
+            "{choice:?}: {refused}"
+        );
+        assert_eq!(copies_beside(&state.notes_root()), Vec::<PathBuf>::new());
+        assert_eq!(std::fs::read(&path).expect("read"), picture);
+
+        resolve_external_change_inner(&state, &id, ChangeChoice::KeepMine, "café noir\n")
+            .expect("my text is still an answer");
+        assert_eq!(std::fs::read(&path).expect("read"), b"caf\xe9 noir\n");
+        let copies = copies_beside(&state.notes_root());
+        assert_eq!(std::fs::read(&copies[0]).expect("read"), picture);
+    }
 }
 
 #[test]
@@ -2673,10 +2822,10 @@ fn a_save_inside_the_hold_of_a_split_rename_lands_at_the_new_path() {
 }
 
 #[test]
-fn a_stranger_at_the_path_during_the_hold_is_still_a_deletion() {
-    // Something else at the path is not the note's file coming back. Reading
-    // the path alone cannot tell them apart, and forgetting the hold for a
-    // stranger leaves the tab bound to a file it never opened.
+fn a_stranger_at_the_path_during_the_hold_is_a_change_and_not_a_deletion() {
+    // The tab is on a path with a file at it, so it hears what that file
+    // holds. Nothing is written over the file: the guard stops a save of text
+    // typed on what the tab read before.
     let dir = TempDir::new().expect("temp dir");
     let (state, mut fed) = fed_state(&dir);
     let root = state.notes_root();
@@ -2698,18 +2847,16 @@ fn a_stranger_at_the_path_during_the_hold_is_still_a_deletion() {
     )));
     seen.extend(externals(fed.holds_pass()));
     let told: Vec<_> = seen.iter().filter(|e| named_by(e).0 == doc.id).collect();
-    assert!(
-        told.iter()
-            .any(|e| change_of(e).0 == &ExternalChange::Removed),
-        "the note's own file is gone and nothing said so, saw {seen:?}"
+    assert_eq!(
+        told.iter().map(|e| change_of(e).0).collect::<Vec<_>>(),
+        vec![&ExternalChange::Modified],
+        "the file at the path is told once and no deletion with it, saw {seen:?}"
     );
-    assert!(
-        !told
-            .iter()
-            .any(|e| change_of(e).0 == &ExternalChange::Moved),
-        "the tab followed a file it never opened, saw {seen:?}"
-    );
-    assert!(state.is_removed_on_disk(&doc.id));
+    assert!(!state.is_removed_on_disk(&doc.id));
+
+    let refused = save_buffer_content_inner(&state, &doc.id, "text worth keeping, edited")
+        .expect_err("the save must not land over the stranger's file");
+    assert!(refused.starts_with(ERR_FILE_CHANGED_ON_DISK), "{refused}");
     assert_eq!(
         std::fs::read_to_string(&path).expect("read the stranger's file"),
         "somebody else's file",
@@ -3202,6 +3349,8 @@ fn every_note_command_is_registered() {
         "commands::notes::get_notes_root,",
         "commands::notes::get_notes_folder,",
         "commands::notes::pick_notes_folder,",
+        "commands::notes::pick_other_notes_folder,",
+        "commands::notes::show_migrated_files,",
     ] {
         assert!(
             LIB_RS.contains(command),
@@ -3219,21 +3368,257 @@ fn open_folder_with(state: &AppState, dir: &TempDir, name: &str) -> std::path::P
     folder.join(name)
 }
 
+/// What the commands answer for a file neither folder holds.
+#[cfg(unix)]
+const NOT_YOURS: &str =
+    "Only files in your folder or the folder you opened can be moved to the Trash from here.";
+
+/// What an undo answers once no folder holds the file's path. Written out, so a
+/// change that turns it into something the window leaves out is seen.
+const FOLDER_IS_GONE: &str =
+    "That folder is no longer open in Jotra, so the file stays in the Trash.";
+
+/// The same folder, listened to and not watched, so nothing is heard that no
+/// command said.
+fn listen_to_a_folder(state: &AppState, dir: &TempDir) -> (std::path::PathBuf, OpenedFolder) {
+    let folder = dir.path().join("project");
+    std::fs::create_dir(&folder).expect("folder");
+    let opened = OpenedFolder::listening(state, &folder);
+    (folder, opened)
+}
+
+#[cfg(unix)]
+fn mode_of(path: &std::path::Path) -> u32 {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(path).expect("stat").permissions().mode() & 0o777
+}
+
+#[cfg(unix)]
+fn set_mode(path: &std::path::Path, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).expect("chmod");
+}
+
+#[test]
+fn a_file_outside_the_notes_folder_is_called_exactly_what_was_typed() {
+    for (name, typed, becomes) in [
+        ("util.js", "util.ts", "util.ts"),
+        (".env.example", ".env", ".env"),
+        ("main.rs", "engine", "engine.rs"),
+        ("page.html", "  صفحة #1.html ", "صفحة #1.html"),
+        ("Dockerfile.dev", "Dockerfile", "Dockerfile"),
+    ] {
+        let dir = TempDir::new().expect("temp dir");
+        let state = make_state(&dir);
+        let path = open_folder_with(&state, &dir, name);
+        let id = open_note_at(&state, &path, "the text");
+
+        let renamed = rename_note_inner(&state, &id, typed).expect("rename");
+
+        let folder = path.parent().expect("folder");
+        let names: Vec<String> = std::fs::read_dir(folder)
+            .expect("read the folder")
+            .map(|entry| {
+                let name = entry.expect("an entry").file_name();
+                name.to_string_lossy().into_owned()
+            })
+            .collect();
+        assert_eq!(names, [becomes], "{name} typed {typed:?}");
+        assert_eq!(renamed.title, becomes);
+        assert_eq!(
+            note_file(&state, &id),
+            canonicalize_root(folder).expect("canonical").join(becomes)
+        );
+        save_buffer_content_inner(&state, &id, "more text").expect("save under the new name");
+    }
+}
+
+#[test]
+fn a_name_no_file_can_have_is_refused_outside_the_notes_folder() {
+    let dir = TempDir::new().expect("temp dir");
+    let state = make_state(&dir);
+    let path = open_folder_with(&state, &dir, "main.rs");
+    let id = open_note_at(&state, &path, "the text");
+
+    for (typed, said) in [
+        ("  ", "That name is empty."),
+        ("..", "A file cannot be named \"..\"."),
+        ("../main.rs", "A file name cannot contain \"/\"."),
+        (
+            "a\nb.rs",
+            "A file name cannot contain line breaks or other hidden characters.",
+        ),
+    ] {
+        assert_eq!(
+            rename_note_inner(&state, &id, typed).expect_err("refused"),
+            said
+        );
+    }
+    assert!(path.exists());
+}
+
+#[test]
+fn a_rename_in_the_opened_folder_is_announced_before_it_answers() {
+    let dir = TempDir::new().expect("temp dir");
+    let state = make_state(&dir);
+    let (folder, opened) = listen_to_a_folder(&state, &dir);
+    let id = open_note_at(&state, &folder.join("a.rs"), "fn main() {}");
+
+    rename_note_inner(&state, &id, "b.rs").expect("rename");
+
+    assert_eq!(
+        opened.take_news(),
+        [("a.rs".to_string(), true), ("b.rs".to_string(), false)]
+    );
+}
+
+#[test]
+fn a_trashed_file_and_its_undo_are_announced_in_the_opened_folder() {
+    let dir = TempDir::new().expect("temp dir");
+    let state = make_state(&dir);
+    let (folder, opened) = listen_to_a_folder(&state, &dir);
+    let id = open_note_at(&state, &folder.join("a.rs"), "fn main() {}");
+    let trash = StandInTrash::new();
+
+    let token = trash.delete(&state, &id).expect("delete").expect("undo");
+    assert_eq!(opened.take_news(), [("a.rs".to_string(), true)]);
+    undo_delete_note_inner(&state, &token).expect("undo");
+    assert_eq!(opened.take_news(), [("a.rs".to_string(), false)]);
+}
+
+#[test]
+fn a_rename_outside_the_opened_folder_says_nothing_about_it() {
+    let dir = TempDir::new().expect("temp dir");
+    let state = make_state(&dir);
+    let (_, opened) = listen_to_a_folder(&state, &dir);
+    let id = open_note_at(&state, &dir.path().join("elsewhere.rs"), "fn main() {}");
+
+    rename_note_inner(&state, &id, "moved.rs").expect("rename");
+
+    assert!(opened.take_news().is_empty());
+}
+
 #[test]
 fn a_file_in_the_opened_folder_goes_to_the_trash_and_comes_back() {
     let dir = TempDir::new().expect("temp dir");
     let state = make_state(&dir);
     let path = open_folder_with(&state, &dir, "readme.md");
     let id = open_note_at(&state, &path, "line\r\n");
+    let trash = StandInTrash::new();
 
-    let token = delete_note_inner(&state, &id)
-        .expect("delete")
-        .expect("undo");
+    let token = trash.delete(&state, &id).expect("delete").expect("undo");
     assert!(!path.exists());
 
     undo_delete_note_inner(&state, &token).expect("undo");
     assert_eq!(std::fs::read(&path).expect("read back"), b"line\r\n");
     assert!(undo_delete_note_inner(&state, &token).is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_trashed_script_can_still_run_after_undo() {
+    let dir = TempDir::new().expect("temp dir");
+    let state = make_state(&dir);
+    let path = open_folder_with(&state, &dir, "deploy.sh");
+    let trash = StandInTrash::new();
+    // The file itself coming back, and the bytes Jotra kept of it.
+    for says_where in [true, false] {
+        let id = open_note_at(&state, &path, "#!/bin/sh\n");
+        set_mode(&path, 0o755);
+
+        let token = match says_where {
+            true => trash.delete(&state, &id),
+            false => trash.delete_silently(&state, &id),
+        }
+        .expect("delete")
+        .expect("undo");
+        assert!(!path.exists());
+        undo_delete_note_inner(&state, &token).expect("undo");
+
+        assert_eq!(mode_of(&path), 0o755, "says where: {says_where}");
+        assert_eq!(std::fs::read_to_string(&path).expect("read"), "#!/bin/sh\n");
+        assert_eq!(
+            trash.names().is_empty(),
+            says_where,
+            "the trash keeps a copy only when the file did not come back out of it"
+        );
+    }
+}
+
+#[test]
+fn a_file_too_large_to_keep_has_an_undo_while_its_place_in_the_trash_is_known() {
+    let dir = TempDir::new().expect("temp dir");
+    let state = make_state(&dir);
+    let path = open_folder_with(&state, &dir, "export.csv");
+    let line = "a,b,c\n";
+    let text = line.repeat(TRASH_UNDO_MAX_BYTES as usize / line.len() + 1);
+    let trash = StandInTrash::new();
+    let id = open_note_at(&state, &path, &text);
+
+    let token = trash.delete(&state, &id).expect("delete").expect("undo");
+    undo_delete_note_inner(&state, &token).expect("undo");
+    assert_eq!(
+        std::fs::metadata(&path).expect("stat").len(),
+        text.len() as u64
+    );
+
+    let id = open_note_at(&state, &path, &text);
+    let token = trash.delete_silently(&state, &id).expect("delete");
+    assert!(!path.exists());
+    assert_eq!(token, None, "nothing could bring this file back");
+}
+
+#[test]
+fn an_undo_says_when_the_trash_no_longer_holds_a_file_too_large_to_keep() {
+    let dir = TempDir::new().expect("temp dir");
+    let state = make_state(&dir);
+    let path = open_folder_with(&state, &dir, "export.csv");
+    let line = "a,b,c\n";
+    let text = line.repeat(TRASH_UNDO_MAX_BYTES as usize / line.len() + 1);
+    let id = open_note_at(&state, &path, &text);
+
+    let token = StandInTrash::new()
+        .delete(&state, &id)
+        .expect("delete")
+        .expect("undo");
+
+    // The stand-in went with the statement, as an emptied Trash does.
+    assert_eq!(
+        undo_delete_note_inner(&state, &token).expect_err("gone"),
+        "The file is no longer in the Trash."
+    );
+    assert!(!path.exists());
+}
+
+#[test]
+fn each_of_the_last_four_trashed_files_has_its_own_undo() {
+    let dir = TempDir::new().expect("temp dir");
+    let state = make_state(&dir);
+    let trash = StandInTrash::new();
+    let trashed: Vec<(std::path::PathBuf, String)> = ["1.txt", "2.txt", "3.txt", "4.txt", "5.txt"]
+        .into_iter()
+        .map(|name| {
+            let path = open_folder_with(&state, &dir, name);
+            let id = open_note_at(&state, &path, name);
+            let token = trash.delete(&state, &id).expect("delete").expect("undo");
+            (path, token)
+        })
+        .collect();
+
+    let (path, token) = &trashed[0];
+    assert_eq!(
+        undo_delete_note_inner(&state, token).expect_err("the oldest was let go"),
+        "There is nothing to put back."
+    );
+    assert!(!path.exists());
+
+    // Not the order they went in.
+    for (path, token) in [&trashed[1], &trashed[4], &trashed[2], &trashed[3]] {
+        undo_delete_note_inner(&state, token).expect("undo");
+        assert!(path.exists(), "{} did not come back", path.display());
+        assert!(undo_delete_note_inner(&state, token).is_err());
+    }
+    assert_eq!(trash.names(), ["1.txt"]);
 }
 
 #[test]
@@ -3244,7 +3629,7 @@ fn a_file_in_the_opened_folder_stays_once_its_tab_is_closed() {
     let id = open_note_at(&state, &path, "kept");
     close_buffer_inner(&state, &id).expect("close");
 
-    assert!(delete_note_inner(&state, &id).is_err());
+    assert!(StandInTrash::new().delete(&state, &id).is_err());
     assert!(path.exists());
 }
 
@@ -3254,14 +3639,18 @@ fn a_trashed_file_stays_in_the_trash_once_its_folder_is_closed() {
     let state = make_state(&dir);
     let path = open_folder_with(&state, &dir, "readme.md");
     let id = open_note_at(&state, &path, "gone");
-    let token = delete_note_inner(&state, &id)
-        .expect("delete")
-        .expect("undo");
+    let trash = StandInTrash::new();
+    let token = trash.delete(&state, &id).expect("delete").expect("undo");
 
     clear_workspace_root_inner(&state).expect("close the folder");
 
-    assert!(undo_delete_note_inner(&state, &token).is_err());
+    assert_eq!(
+        undo_delete_note_inner(&state, &token).expect_err("the folder is closed"),
+        FOLDER_IS_GONE
+    );
+    assert_eq!(FOLDER_GONE_SINCE, FOLDER_IS_GONE);
     assert!(!path.exists());
+    assert_eq!(trash.names(), ["readme.md"]);
 }
 
 #[cfg(unix)]
@@ -3269,11 +3658,253 @@ fn a_trashed_file_stays_in_the_trash_once_its_folder_is_closed() {
 fn a_link_out_of_the_opened_folder_is_not_trashed_through_it() {
     let dir = TempDir::new().expect("temp dir");
     let state = make_state(&dir);
-    let outside = dir.path().join("outside.md");
-    let link = open_folder_with(&state, &dir, "link.md");
-    let id = open_note_at(&state, &outside, "not in the folder");
-    std::os::unix::fs::symlink(&outside, &link).expect("link");
+    let sub = open_folder_with(&state, &dir, "sub");
+    std::fs::create_dir(&sub).expect("mkdir");
+    let id = open_note_at(&state, &sub.join("x.md"), "in the folder");
+    let elsewhere = dir.path().join("elsewhere");
+    std::fs::create_dir(&elsewhere).expect("mkdir");
+    std::fs::write(elsewhere.join("x.md"), "not in the folder").expect("seed");
+    std::fs::rename(&sub, dir.path().join("moved away")).expect("move the folder away");
+    std::os::unix::fs::symlink(&elsewhere, &sub).expect("link");
+    let trash = StandInTrash::new();
 
-    assert!(delete_note_inner(&state, &id).is_err());
-    assert!(outside.exists());
+    assert_eq!(
+        trash.delete(&state, &id).expect_err("through the link"),
+        NOT_YOURS
+    );
+
+    assert!(trash.names().is_empty());
+    assert_eq!(
+        std::fs::read_to_string(elsewhere.join("x.md")).expect("read"),
+        "not in the folder"
+    );
+
+    // With nothing at the other end the gate a save passes lets the path
+    // through, and the folder's own check is the only one left.
+    std::fs::remove_file(elsewhere.join("x.md")).expect("the other file goes");
+    assert_eq!(
+        trash.delete(&state, &id).expect_err("through the link"),
+        NOT_YOURS
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn an_undo_does_not_write_through_a_link_out_of_the_opened_folder() {
+    let dir = TempDir::new().expect("temp dir");
+    let state = make_state(&dir);
+    let sub = open_folder_with(&state, &dir, "sub");
+    std::fs::create_dir(&sub).expect("mkdir");
+    let id = open_note_at(&state, &sub.join("x.md"), "in the folder");
+    let trash = StandInTrash::new();
+    let token = trash.delete(&state, &id).expect("delete").expect("undo");
+    let elsewhere = dir.path().join("elsewhere");
+    std::fs::create_dir(&elsewhere).expect("mkdir");
+    std::fs::remove_dir(&sub).expect("the folder goes");
+    std::os::unix::fs::symlink(&elsewhere, &sub).expect("link");
+
+    assert_eq!(
+        undo_delete_note_inner(&state, &token).expect_err("through the link"),
+        FOLDER_IS_GONE
+    );
+
+    assert_eq!(
+        std::fs::read_dir(&elsewhere).expect("read").count(),
+        0,
+        "the undo wrote outside the opened folder"
+    );
+    assert_eq!(trash.names(), ["x.md"]);
+}
+
+#[test]
+fn only_a_file_the_opened_folder_holds_is_inside_it() {
+    let dir = TempDir::new().expect("temp dir");
+    let state = make_state(&dir);
+    let inside = dir.path().join("project").join("a.txt");
+    std::fs::create_dir(dir.path().join("project")).expect("mkdir");
+    std::fs::write(&inside, "a").expect("seed");
+    let outside = dir.path().join("outside.txt");
+    std::fs::write(&outside, "b").expect("seed");
+    let is_inside =
+        |path: &std::path::Path| path_is_inside_workspace(&state, path.to_str().expect("utf-8"));
+    assert!(!is_inside(&inside), "no folder is open");
+
+    let folder = open_folder_with(&state, &dir, "");
+
+    assert!(is_inside(&inside));
+    assert!(is_inside(&folder.join("not made yet.txt")));
+    assert!(is_inside(&folder.join("no folder yet").join("b.txt")));
+    assert!(!is_inside(&outside));
+    assert!(!is_inside(&folder.join("../outside.txt")));
+    assert!(!is_inside(&folder.join("..").join("not made yet.txt")));
+    assert!(!is_inside(std::path::Path::new("a.txt")));
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(dir.path(), folder.join("out")).expect("link");
+        std::os::unix::fs::symlink(&outside, folder.join("link.txt")).expect("link");
+        assert!(!is_inside(&folder.join("out").join("outside.txt")));
+        assert!(!is_inside(&folder.join("out").join("not made yet.txt")));
+        assert!(!is_inside(&folder.join("link.txt")));
+    }
+
+    clear_workspace_root_inner(&state).expect("close the folder");
+    assert!(!is_inside(&inside), "the folder was closed");
+}
+
+#[test]
+fn a_folder_that_took_a_files_place_is_neither_trashed_nor_renamed() {
+    const FOLDER_IN_ITS_PLACE: &str = "A folder has taken this file's place, so nothing was moved.";
+    let dir = TempDir::new().expect("temp dir");
+    let state = make_state(&dir);
+    let path = open_folder_with(&state, &dir, "config");
+    let id = open_note_at(&state, &path, "one file");
+    std::fs::remove_file(&path).expect("the file goes");
+    std::fs::create_dir(&path).expect("mkdir");
+    std::fs::write(path.join("inner.txt"), "in the folder").expect("seed");
+    let trash = StandInTrash::new();
+
+    assert_eq!(
+        trash.delete(&state, &id).expect_err("a folder"),
+        FOLDER_IN_ITS_PLACE
+    );
+    assert_eq!(
+        rename_note_inner(&state, &id, "settings").expect_err("a folder"),
+        FOLDER_IN_ITS_PLACE
+    );
+    // A tab not read since launch has no record of what its file held.
+    state.forget_disk_state(&id);
+    assert_eq!(
+        rename_note_inner(&state, &id, "settings").expect_err("a folder"),
+        FOLDER_IN_ITS_PLACE
+    );
+
+    assert!(trash.names().is_empty());
+    assert_eq!(
+        std::fs::read_to_string(path.join("inner.txt")).expect("read"),
+        "in the folder"
+    );
+    assert_eq!(title_of(&state, &id), "config");
+}
+
+#[test]
+fn a_file_that_went_to_the_trash_is_never_reported_as_still_there() {
+    let dir = TempDir::new().expect("temp dir");
+    let state = make_state(&dir);
+    let path = open_folder_with(&state, &dir, "notes.txt");
+    let id = open_note_at(&state, &path, "the text");
+    let fileless = {
+        let store = state.store.lock().expect("lock");
+        let doc = jotra_core::buffer::manager::BufferManager::new()
+            .create_buffer(None)
+            .expect("mint");
+        store.insert(&doc).expect("insert");
+        doc.id
+    };
+    open_database(&dir.path().join("jotra.db"))
+        .expect("a second connection")
+        .execute_batch(
+            "CREATE TRIGGER rows_stay BEFORE DELETE ON buffers \
+             BEGIN SELECT RAISE(ABORT, 'the row stays'); END;",
+        )
+        .expect("trigger");
+    let trash = StandInTrash::new();
+
+    let token = trash
+        .delete(&state, &id)
+        .expect("the file went, whatever became of its row")
+        .expect("undo");
+    assert!(!path.exists());
+    undo_delete_note_inner(&state, &token).expect("undo");
+    assert_eq!(std::fs::read_to_string(&path).expect("read"), "the text");
+
+    // Nothing went anywhere for this one, so the row is the whole answer.
+    assert!(trash.delete(&state, &fileless).is_err());
+}
+
+#[test]
+fn a_delete_the_trash_refuses_answers_the_reason_alone() {
+    let dir = TempDir::new().expect("temp dir");
+    let state = make_state(&dir);
+    let path = open_folder_with(&state, &dir, "a.txt");
+    let id = open_note_at(&state, &path, "the text");
+    let refused = |refusal| StorageError::TrashRefused {
+        path: path.clone(),
+        refusal,
+        message: "error 513".to_string(),
+    };
+
+    for (error, said) in [
+        (refused(TrashRefusal::NoTrash), "This drive has no Trash."),
+        (
+            refused(TrashRefusal::InUse),
+            "Another program has this file open.",
+        ),
+        (
+            refused(TrashRefusal::NotPermitted),
+            "Jotra may not change this folder.",
+        ),
+        (
+            StorageError::NoteTrash {
+                path: path.clone(),
+                message: "error 4".to_string(),
+            },
+            "ERR_TRASH_FAILED",
+        ),
+    ] {
+        let error = std::cell::RefCell::new(Some(error));
+        let answer = delete_note_handing(&state, &id, &|_| {
+            Err(error.borrow_mut().take().expect("asked once"))
+        });
+        assert_eq!(answer.expect_err("refused"), said);
+    }
+
+    assert!(path.exists());
+    assert_eq!(title_of(&state, &id), "a.txt", "the tab lost its row");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_file_renamed_on_a_mac_os_extended_disk_can_still_be_saved_and_trashed() {
+    // That disk stores a name decomposed, so the one it lists is not the one
+    // that was typed.
+    let dir = TempDir::new().expect("temp dir");
+    let state = make_state(&dir);
+    let disk = disk_image::DiskImage::mounted();
+    let folder = disk.root().join("project");
+    std::fs::create_dir(&folder).expect("mkdir");
+    set_workspace_root_from_path(&state, &folder).expect("open the folder");
+    let id = open_note_at(&state, &folder.join("a.md"), "the text");
+
+    for typed in [
+        "r\u{e9}sum\u{e9}.md",
+        "\u{623}\u{62d}\u{645}\u{62f}.md",
+        "plain.md",
+    ] {
+        rename_note_inner(&state, &id, typed).expect("rename");
+
+        save_buffer_content_inner(&state, &id, typed).expect("save under the new name");
+        let path = note_file(&state, &id);
+        assert_eq!(std::fs::read_to_string(&path).expect("read"), typed);
+        let listing = jotra_storage::workspace_store::list_dir(&folder, &folder).expect("list");
+        let listed: Vec<&str> = listing
+            .entries
+            .iter()
+            .map(|entry| entry.path.as_str())
+            .collect();
+        assert_eq!(
+            listed,
+            [path.to_str().expect("utf-8")],
+            "the tab and the tree name two files"
+        );
+    }
+
+    rename_note_inner(&state, &id, "r\u{e9}sum\u{e9}.md").expect("rename");
+    let path = note_file(&state, &id);
+    // The disk has a Trash of its own.
+    let token = delete_note_inner(&state, &id)
+        .expect("delete")
+        .expect("undo");
+    assert!(!path.exists());
+    undo_delete_note_inner(&state, &token).expect("undo");
+    assert_eq!(std::fs::read_to_string(&path).expect("read"), "plain.md");
 }

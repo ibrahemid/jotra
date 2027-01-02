@@ -6,16 +6,21 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
 
 use chrono::{DateTime, TimeZone, Utc};
 use jotra_core::buffer::document::{BufferDocument, BufferStatus};
+use jotra_core::notes::containment::lookup;
 use jotra_storage::buffer_store::BufferStore;
 use jotra_storage::database::connection::open_database;
 use jotra_storage::database::migrations::run_migrations;
 use jotra_storage::errors::StorageError;
 use jotra_storage::notes_migration::{
-    run_notes_migration, MigrationReport, MigrationRoots, RowOutcome, RECOVERED_FOLDER,
+    dismiss_report, record_files_folder, run_notes_migration, stored_report, MigrationReport,
+    MigrationRoots, RowOutcome, RECOVERED_FOLDER,
 };
+use jotra_storage::notes_move::{move_archive_into_notes, repoint_rows, FolderMove};
 use jotra_storage::rollback::{ROLLBACK_COPY_SUFFIX, ROLLBACK_KEEP_LAUNCHES};
 use jotra_storage::schema_meta::{self, KEY_NOTES_MIGRATION_RAN_AT, KEY_NOTES_MIGRATION_REPORT};
 use tempfile::TempDir;
@@ -88,6 +93,11 @@ impl Fixture {
     }
 
     fn run_at(&self, now: DateTime<Utc>) -> MigrationReport {
+        self.run_within(now, Duration::from_secs(10))
+    }
+
+    /// A run that waits for the files the rows name no longer than `limit`.
+    fn run_within(&self, now: DateTime<Utc>, limit: Duration) -> MigrationReport {
         let db_path = self.db_path();
         let notes = self.notes();
         let archive = self.archive();
@@ -101,6 +111,7 @@ impl Fixture {
                 piped: &piped,
             },
             now,
+            Instant::now() + limit,
         )
         .expect("the migration must not fail the launch")
     }
@@ -758,6 +769,73 @@ fn a_row_that_failed_verification_is_tried_again_on_the_next_launch() {
 }
 
 #[test]
+fn a_note_whose_file_does_not_answer_waits_for_the_next_launch_alone() {
+    let fixture = Fixture::new();
+    for at in 0..40 {
+        fixture.add_source_backed(
+            &format!("there-{at}"),
+            &format!("{at}.md"),
+            b"same",
+            b"same",
+        );
+    }
+    let file = fixture.add_source_backed("there", "Plan.md", b"as it was", b"typed since");
+    let copy = fixture.mirror("there");
+    fixture.add_scratch("here", "Ideas", b"a thought", BufferStatus::Active);
+    let near = fixture.dir.path().join("Near.md");
+    std::fs::write(&near, b"same").expect("write the file");
+    let near = row("near", "Near.md", Some(near.to_string_lossy().into_owned()));
+    fixture.store.insert(&near).expect("insert");
+    std::fs::write(fixture.mirror("near"), b"same").expect("write the copy");
+    let stopped = lookup::stop_answering(file.parent().expect("its folder"));
+
+    let (done, ran) = mpsc::channel();
+    std::thread::spawn(move || {
+        let report = fixture.run_within(day(2026, 8, 28), Duration::from_millis(200));
+        let _ = done.send((fixture, report));
+    });
+    let ran = ran.recv_timeout(Duration::from_secs(10));
+    drop(stopped);
+    let (fixture, first) = ran.expect("the launch waited for the file");
+
+    assert!(fixture.notes().join("Ideas.md").exists());
+    assert!(!fixture.mirror("near").exists());
+    assert_eq!((first.migrated, first.recovered, first.failed), (2, 0, 0));
+    assert_eq!(std::fs::read(&copy).expect("the copy"), b"typed since");
+
+    let second = fixture.run_at(day(2026, 8, 29));
+
+    assert!(matches!(
+        fixture.outcome(&second, "there"),
+        RowOutcome::RecoveredUnsavedEdits { .. }
+    ));
+    assert_eq!((second.migrated, second.recovered), (42, 1));
+    assert_eq!(std::fs::read(&file).expect("its file"), b"as it was");
+    assert!(!copy.exists());
+}
+
+#[test]
+fn a_file_with_no_copy_left_holds_back_none_that_has_one() {
+    let fixture = Fixture::new();
+    let done = fixture.add_source_backed("done", "A.md", b"same", b"same");
+    std::fs::remove_file(fixture.mirror("done")).expect("it is done");
+    fixture.add_source_backed("left", "B.md", b"same", b"same");
+    let stopped = lookup::stop_answering(&done);
+
+    let (ended, ran) = mpsc::channel();
+    std::thread::spawn(move || {
+        let report = fixture.run_within(day(2026, 8, 28), Duration::from_millis(200));
+        let _ = ended.send((fixture, report));
+    });
+    let ran = ran.recv_timeout(Duration::from_secs(10));
+    drop(stopped);
+    let (fixture, report) = ran.expect("the launch waited for the file");
+
+    assert!(!fixture.mirror("left").exists());
+    assert_eq!((report.migrated, report.recovered), (1, 0));
+}
+
+#[test]
 fn a_re_run_keeps_what_the_earlier_run_placed() {
     let fixture = Fixture::new();
     for (id, title, body) in [
@@ -828,7 +906,7 @@ fn emptying_the_archive_into_itself_renames_nothing_and_rewrites_no_row() {
         .expect("insert");
 
     let error = jotra_storage::notes_move::move_archive_into_notes(
-        &fixture.store,
+        || &fixture.store,
         &archive,
         &archive,
         day(2026, 8, 28),
@@ -861,7 +939,7 @@ fn emptying_the_archive_into_a_folder_that_holds_it_is_turned_down() {
     let holding = archive.parent().expect("the folder above").to_path_buf();
 
     let error = jotra_storage::notes_move::move_archive_into_notes(
-        &fixture.store,
+        || &fixture.store,
         &archive,
         &holding,
         day(2026, 8, 28),
@@ -870,4 +948,140 @@ fn emptying_the_archive_into_a_folder_that_holds_it_is_turned_down() {
 
     assert!(matches!(error, StorageError::ArchiveHoldsNotes { .. }));
     assert!(archive.join("Ideas.md").exists(), "nothing moved");
+}
+
+/// The folder the stored report says its files are in.
+fn files_folder(fixture: &Fixture) -> Option<PathBuf> {
+    stored_report(&fixture.store)
+        .expect("read the report")
+        .expect("a report is stored")
+        .files_folder
+        .map(PathBuf::from)
+}
+
+#[test]
+fn the_first_folder_jotra_leaves_is_the_one_the_report_speaks_of() {
+    let fixture = Fixture::new();
+    fixture.add_scratch("one", "Ideas", b"a thought", BufferStatus::Active);
+    fixture.run();
+    assert_eq!(
+        files_folder(&fixture),
+        None,
+        "they are in the folder in use"
+    );
+
+    record_files_folder(&fixture.store, &fixture.notes()).expect("the first switch");
+    record_files_folder(&fixture.store, &fixture.dir.path().join("Vault"))
+        .expect("the second switch");
+
+    assert_eq!(files_folder(&fixture), Some(fixture.notes()));
+}
+
+#[test]
+fn a_report_with_no_file_to_point_at_names_no_folder() {
+    let archived_only = Fixture::new();
+    archived_only.add_scratch("one", "Closed", b"a thought", BufferStatus::History);
+    archived_only.run();
+    record_files_folder(&archived_only.store, &archived_only.notes()).expect("switch");
+    assert_eq!(files_folder(&archived_only), None);
+
+    let read = Fixture::new();
+    read.add_scratch("one", "Ideas", b"a thought", BufferStatus::Active);
+    read.run();
+    dismiss_report(&read.store, day(2026, 8, 29)).expect("dismiss");
+    record_files_folder(&read.store, &read.notes()).expect("switch");
+    assert_eq!(files_folder(&read), None);
+
+    let never_upgraded = Fixture::new();
+    record_files_folder(&never_upgraded.store, &never_upgraded.notes()).expect("switch");
+    assert_eq!(
+        stored_report(&never_upgraded.store).expect("read the report"),
+        None
+    );
+}
+
+#[test]
+fn archived_files_moved_into_another_folder_are_not_counted_in_the_first() {
+    let fixture = Fixture::new();
+    fixture.add_scratch("open", "Ideas", b"a thought", BufferStatus::Active);
+    fixture.add_scratch("closed", "Closed", b"an old one", BufferStatus::History);
+    let report = fixture.run();
+    assert_eq!((report.migrated, report.archived), (1, 1));
+    record_files_folder(&fixture.store, &fixture.notes()).expect("switch");
+
+    let vault = fixture.dir.path().join("Vault");
+    move_archive_into_notes(
+        || &fixture.store,
+        &fixture.archive(),
+        &vault,
+        day(2026, 8, 29),
+    )
+    .expect("move the archive");
+
+    let report = stored_report(&fixture.store)
+        .expect("read the report")
+        .expect("a report is stored");
+    assert!(vault.join("Closed.md").exists());
+    assert_eq!((report.migrated, report.archived), (1, 0));
+    assert!(matches!(
+        fixture.outcome(&report, "closed"),
+        RowOutcome::Skipped { .. }
+    ));
+}
+
+#[test]
+fn a_re_run_in_another_folder_counts_only_the_files_of_the_first() {
+    let fixture = Fixture::new();
+    fixture.add_scratch("one", "Ideas", b"a thought", BufferStatus::Active);
+    fixture.run();
+    record_files_folder(&fixture.store, &fixture.notes()).expect("switch");
+    std::fs::write(fixture.piped().join("piped-1.md"), "from a command").expect("seed");
+
+    let vault = fixture.dir.path().join("Vault");
+    std::fs::create_dir_all(&vault).expect("folder");
+    let report = run_notes_migration(
+        &fixture.store,
+        MigrationRoots {
+            db_path: &fixture.db_path(),
+            notes: &vault,
+            archive: &fixture.archive(),
+            piped: &fixture.piped(),
+        },
+        day(2026, 9, 1),
+        Instant::now() + Duration::from_secs(10),
+    )
+    .expect("the next launch");
+
+    assert_eq!(
+        names_in(&vault).len(),
+        1,
+        "the piped file is in the folder in use"
+    );
+    assert_eq!((report.migrated, report.piped), (1, 0), "{:?}", report.rows);
+    assert_eq!(files_folder(&fixture), Some(fixture.notes()));
+}
+
+#[test]
+fn moving_the_folder_the_report_speaks_of_takes_the_report_along() {
+    let fixture = Fixture::new();
+    fixture.add_scratch("one", "Ideas", b"a thought", BufferStatus::Active);
+    fixture.run();
+    record_files_folder(&fixture.store, &fixture.notes()).expect("switch");
+    let elsewhere = fixture.dir.path().join("Elsewhere");
+
+    let unrelated = fixture.dir.path().join("Vault");
+    repoint_rows(
+        &fixture.store,
+        &FolderMove::new(&unrelated, &elsewhere, &[], []),
+    )
+    .expect("another folder moves");
+    assert_eq!(files_folder(&fixture), Some(fixture.notes()));
+
+    let entries = ["Ideas.md".to_string()];
+    repoint_rows(
+        &fixture.store,
+        &FolderMove::new(&fixture.notes(), &elsewhere, &entries, []),
+    )
+    .expect("the folder itself moves");
+    assert_eq!(files_folder(&fixture), Some(elsewhere));
 }

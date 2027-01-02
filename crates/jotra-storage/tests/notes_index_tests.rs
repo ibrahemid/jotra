@@ -585,6 +585,31 @@ fn reconcile_stops_when_cancelled() {
     );
 }
 
+#[test]
+fn a_folder_that_goes_away_during_a_walk_keeps_its_rows() {
+    let (dir, conn, notes) = fixture();
+    for idx in 0..20 {
+        write_note(&notes, &format!("note-{idx:03}.md"), "a body that stays");
+    }
+    notes_index::reconcile(&conn, &notes, &never_cancelled(), &never_dataless())
+        .expect("reconcile");
+    let away = dir.path().join("taken out");
+    let disk_goes = || {
+        let _ = std::fs::rename(&notes, &away);
+        false
+    };
+
+    let outcome =
+        notes_index::reconcile(&conn, &notes, &disk_goes, &never_dataless()).expect("reconcile");
+
+    assert!(outcome.cancelled, "the pass did not see the whole folder");
+    assert_eq!(outcome.removed, 0);
+    assert_eq!(
+        NotesIndex::new(&conn).count("\"stays\"").expect("count"),
+        20
+    );
+}
+
 // Query-behaviour assertions ported from the retired `fts_tests.rs`. The
 // tokenizer, the prefix index and the snippet builder are unchanged by the
 // re-key to paths (migration 040 recreates them verbatim), and these are what

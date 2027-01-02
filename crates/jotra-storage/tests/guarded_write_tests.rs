@@ -444,7 +444,7 @@ fn the_hook_the_crate_ships_keeps_both_texts_and_lets_the_write_through() {
     let data = TempDir::new().expect("temp dir");
     let versions = NoteHistoryStore::open(data.path()).expect("open the store");
     versions.set_notes_root(root.path().to_path_buf());
-    let keep = keep_versions(&versions);
+    let keep = keep_versions(&versions, &path);
 
     let mut request = saving(&path, b"what is there now\n", Some(recorded(&path)));
     request.history = Some(&keep);
@@ -534,13 +534,48 @@ fn the_version_of_what_landed_is_kept_before_the_write_lock_is_let_go() {
     assert!(lock.hold_within(std::time::Duration::ZERO).is_some());
 }
 
+#[cfg(unix)]
+#[test]
+fn a_write_over_a_note_renamed_outside_keeps_the_versions_it_had_under_its_old_name() {
+    let (root, path) = seeded("what was there\n");
+    let data = TempDir::new().expect("temp dir");
+    let versions = NoteHistoryStore::open(data.path()).expect("open the store");
+    versions.set_notes_root(root.path().to_path_buf());
+    versions.set_probe(std::sync::Arc::new(
+        jotra_storage::identity::PlatformIdentity,
+    ));
+    let save = |path: &Path, text: &str| {
+        let keep = keep_versions(&versions, path);
+        let mut request = saving(path, text.as_bytes(), Some(recorded(path)));
+        request.history = Some(&keep);
+        write_note_guarded(request, None).expect("write");
+    };
+    save(&path, "what is there now\n");
+    let renamed = path.with_file_name("Renamed.md");
+    std::fs::rename(&path, &renamed).expect("rename outside");
+
+    save(&renamed, "and after the rename\n");
+
+    let key = versions.key_for(&renamed).expect("key");
+    let texts: Vec<Vec<u8>> = versions
+        .versions(&key)
+        .expect("versions")
+        .into_iter()
+        .map(|entry| versions.content(entry.id).expect("content"))
+        .collect();
+    assert!(
+        texts.contains(&b"what was there\n".to_vec()),
+        "the text from before the rename is listed: {texts:?}"
+    );
+}
+
 #[test]
 fn a_run_of_saves_inside_the_merge_window_keeps_one_version_of_the_note() {
     let (root, path) = seeded("what was there\n");
     let data = TempDir::new().expect("temp dir");
     let versions = NoteHistoryStore::open(data.path()).expect("open the store");
     versions.set_notes_root(root.path().to_path_buf());
-    let keep = keep_versions(&versions);
+    let keep = keep_versions(&versions, &path);
 
     for save in 0..20 {
         let text = format!("draft {save}\n");
@@ -634,7 +669,7 @@ fn a_dated_copy_never_replaces_a_file_holding_its_name() {
     std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o333)).expect("chmod");
 
     let written =
-        jotra_storage::guarded::write_recovered_copy(&note, "recovered text\n", now, None);
+        jotra_storage::guarded::write_recovered_copy(&note, b"recovered text\n", now, None);
 
     std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o755)).expect("chmod");
     let written = written.expect("the copy lands under another name");

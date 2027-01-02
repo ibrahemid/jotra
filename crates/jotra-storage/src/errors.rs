@@ -212,6 +212,17 @@ pub enum StorageError {
         id: i64,
     },
 
+    /// The notes folder could not be listed for a move, and nothing moved: its
+    /// disk is gone, or Jotra may not read it. It is not a folder without files.
+    #[error("the folder could not be read")]
+    NotesFolderUnreadable {
+        /// The folder.
+        path: std::path::PathBuf,
+        /// Why it could not be read.
+        #[source]
+        source: std::io::Error,
+    },
+
     /// A move of the notes folder to another disk found files whose bytes are
     /// not on this machine, and copied nothing.
     ///
@@ -278,6 +289,33 @@ pub enum StorageError {
         path: std::path::PathBuf,
         /// What the platform reported.
         message: String,
+    },
+
+    /// The operating system's trash would not take a file, for a cause its
+    /// answer names. The file is where it was.
+    #[error("{} could not be moved to the trash: {message}", path.display())]
+    TrashRefused {
+        /// The file that is still on disk.
+        path: std::path::PathBuf,
+        /// What stood in the way.
+        refusal: TrashRefusal,
+        /// What the platform reported.
+        message: String,
+    },
+
+    /// A trashed file was asked back and is not in the trash any more, or the
+    /// trash cannot say where it is.
+    #[error("{} is not in the trash", path.display())]
+    NotInTrash {
+        /// Where the file was before it went to the trash.
+        path: std::path::PathBuf,
+    },
+
+    /// A folder is at a path an operation on a file was aimed at.
+    #[error("{} is a folder", path.display())]
+    NotAFile {
+        /// The path the folder is at.
+        path: std::path::PathBuf,
     },
 
     /// A `schema_meta` row holds a value that is not the shape its key
@@ -360,6 +398,18 @@ impl StorageError {
             _ => SaveLanding::NotLanded,
         }
     }
+}
+
+/// Why the operating system's trash would not take a file, where its answer
+/// says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrashRefusal {
+    /// The drive the file is on has no trash.
+    NoTrash,
+    /// Another program has the file open.
+    InUse,
+    /// The folder may not be changed: its permissions, or a read-only drive.
+    NotPermitted,
 }
 
 /// Shorthand for a result whose error arm is [`StorageError`].

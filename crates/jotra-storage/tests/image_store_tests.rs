@@ -3,7 +3,9 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use jotra_storage::image_store::{make_folder_within, save_image, ImageSaveError, SavedImage};
+use jotra_storage::image_store::{
+    make_folder_within, missing_folders, save_image, take_back_images, ImageSaveError, SavedImage,
+};
 use jotra_storage::paths::strip_verbatim_prefix;
 use tempfile::TempDir;
 
@@ -137,6 +139,45 @@ fn a_write_that_fails_takes_back_its_mark() {
     );
     assert!(result.is_err(), "{result:?}");
     assert_eq!(lost, vec![assets.join("shot.png")]);
+}
+
+#[test]
+fn images_taken_back_leave_nothing_of_the_folders_made_for_them() {
+    let (dir, _) = folder();
+    let shots = dir.path().join("media").join("shots");
+    let made = missing_folders(dir.path(), &shots);
+    assert_eq!(made, vec![shots.clone(), dir.path().join("media")]);
+    let saved = save_image(&shots, "shot.png", PNG_A, no_stamp, no_stamp).unwrap();
+    assert!(missing_folders(dir.path(), &shots).is_empty());
+    take_back_images(&[saved.written().unwrap()], &made, no_stamp);
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+}
+
+#[test]
+fn a_file_written_to_since_it_was_copied_is_not_taken_back() {
+    let (dir, _) = folder();
+    let shots = dir.path().join("media").join("shots");
+    let made = missing_folders(dir.path(), &shots);
+    let [copied, edited] = ["copied.png", "edited.png"]
+        .map(|name| save_image(&shots, name, PNG_A, no_stamp, no_stamp).unwrap());
+    let written = [&copied, &edited].map(|saved| saved.written().unwrap());
+    fs::write(edited.path(), b"\x89PNG, cropped").unwrap();
+    let mut unstamped = Vec::new();
+    take_back_images(&written, &made, |path: &Path| {
+        unstamped.push(path.to_path_buf());
+    });
+    assert!(!copied.path().exists());
+    assert!(edited.path().exists());
+    assert_eq!(unstamped, vec![copied.path().to_path_buf()]);
+}
+
+#[test]
+fn a_file_that_was_there_is_not_one_a_save_wrote() {
+    let (_dir, assets) = folder();
+    fs::create_dir_all(&assets).unwrap();
+    fs::write(assets.join("shot.png"), PNG_A).unwrap();
+    let saved = save_image(&assets, "shot.png", PNG_A, no_stamp, no_stamp).unwrap();
+    assert_eq!(saved.written(), None);
 }
 
 /// The temp folder as `canonicalize` spells it (`\\?\C:\…` on Windows) and as

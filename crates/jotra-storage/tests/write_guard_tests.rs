@@ -7,11 +7,13 @@ use jotra_core::buffer::document::{BufferDocument, BufferStatus};
 use jotra_core::file_ops::THRESHOLD_LARGE_BYTES;
 use jotra_core::hash::{sha256_bytes, sha256_hex};
 use jotra_core::notes::guard::{DiskState, SF_DATALESS};
-use jotra_storage::buffer_store::{BufferStore, RecoveredText};
+use jotra_storage::buffer_store::{read_disk_state, BufferStore, RecoveredText};
 use jotra_storage::database::connection::open_database;
 use jotra_storage::database::migrations::run_migrations;
 use jotra_storage::errors::StorageError;
-use jotra_storage::guarded::write_conflict_copy;
+use jotra_storage::guarded::{
+    find_conflict_copy, write_conflict_copy, write_conflict_copy_bytes, write_recovered_copy,
+};
 use tempfile::TempDir;
 
 fn setup() -> (TempDir, BufferStore) {
@@ -252,6 +254,111 @@ fn the_conflict_copy_dedupes_when_one_exists() {
     );
     assert_eq!(std::fs::read_to_string(&first).unwrap(), "first");
     assert_eq!(std::fs::read_to_string(&second).unwrap(), "second");
+}
+
+#[test]
+fn a_copy_of_a_files_bytes_holds_them_as_they_are() {
+    let notes = TempDir::new().unwrap();
+    let path = notes.path().join("Meeting notes.md");
+    let bytes = b"\xff\xfec\0a\0f\0\xe9\0 and a stray \xe9\r\n";
+    std::fs::write(&path, bytes).unwrap();
+
+    let copy = write_conflict_copy_bytes(&path, bytes, fixed_now(), None).expect("copy");
+
+    assert_eq!(std::fs::read(&copy).unwrap(), bytes);
+    assert_eq!(
+        find_conflict_copy(&path, &[b"Meeting", bytes]),
+        Some(copy),
+        "it is named like any other copy of the note"
+    );
+}
+
+#[test]
+fn the_copy_that_holds_a_text_is_found_beside_the_note() {
+    let notes = TempDir::new().unwrap();
+    for name in ["Meeting notes.md", "README", "archive.tar.gz"] {
+        let path = notes.path().join(name);
+        std::fs::write(&path, "on disk").unwrap();
+        assert_eq!(find_conflict_copy(&path, &[b"first"]), None);
+        let first = write_conflict_copy(&path, "first", fixed_now(), None).expect("first copy");
+        let second = write_conflict_copy(&path, "second", fixed_now(), None).expect("second copy");
+
+        assert_eq!(
+            find_conflict_copy(&path, &[b"first"]),
+            Some(first),
+            "{name}"
+        );
+        assert_eq!(
+            find_conflict_copy(&path, &[b"third", b"second"]),
+            Some(second.clone()),
+            "{name}"
+        );
+        assert_eq!(find_conflict_copy(&path, &[b"third"]), None, "{name}");
+        assert_eq!(find_conflict_copy(&path, &[]), None, "{name}");
+
+        std::fs::write(&second, "sec0nd").unwrap();
+        assert_eq!(
+            find_conflict_copy(&path, &[b"second"]),
+            None,
+            "{name}: a copy edited since holds another text"
+        );
+    }
+}
+
+#[test]
+fn only_a_dated_copy_of_the_note_itself_counts() {
+    let notes = TempDir::new().unwrap();
+    let path = notes.path().join("plan.md");
+    std::fs::write(&path, "mine").unwrap();
+    for beside in [
+        "plan copy.md",
+        "plan (conflict).md",
+        "plan (conflict yesterday).md",
+        "plan (conflict 2026-09-05 10.00.00).txt",
+        "plan (conflict 2026-09-05 10.00.00) again.md",
+        "plan (recovered 2026-09-05 10.00.00).md",
+        "my plan (conflict 2026-09-05 10.00.00).md",
+        "plan 2 (conflict 2026-09-05 10.00.00).md",
+    ] {
+        std::fs::write(notes.path().join(beside), "mine").unwrap();
+    }
+    let folder = notes.path().join("plan (conflict 2026-09-05 10.00.01).md");
+    std::fs::create_dir(folder).unwrap();
+
+    assert_eq!(find_conflict_copy(&path, &[b"mine"]), None);
+
+    let copy = notes
+        .path()
+        .join("plan (conflict 2026-09-05 10.00.00)-3.md");
+    std::fs::write(&copy, "mine").unwrap();
+    assert_eq!(find_conflict_copy(&path, &[b"mine"]), Some(copy));
+}
+
+/// The date a copy adds does not fit behind the longest names the disk takes,
+/// and a copy that cannot be written is text that comes back nowhere.
+#[test]
+fn a_file_with_the_longest_name_has_copies_beside_it_too() {
+    let notes = TempDir::new().unwrap();
+    for (name, ending) in [
+        (format!("{}.txt", "n".repeat(251)), ".txt"),
+        (format!("v1. {}", "a sentence ".repeat(22).trim_end()), ")"),
+    ] {
+        let path = notes.path().join(name);
+        std::fs::write(&path, "theirs").expect("the disk takes the name");
+        let now = Utc::now();
+
+        let recovered = write_recovered_copy(&path, b"mine", now, None).expect("a recovered copy");
+        assert_eq!(std::fs::read(&recovered).unwrap(), b"mine");
+        assert!(
+            recovered.to_string_lossy().ends_with(ending),
+            "{recovered:?}"
+        );
+        let again = write_recovered_copy(&path, b"mine too", now, None).expect("a second one");
+        assert_ne!(again, recovered);
+
+        let copy = write_conflict_copy(&path, "the other side", now, None).expect("a copy");
+        assert_eq!(find_conflict_copy(&path, &[b"the other side"]), Some(copy));
+    }
 }
 
 /// A note whose text the last session never flushed: the row and the file
@@ -578,11 +685,13 @@ fn a_note_read_back_from_disk_moves_its_row_forward() {
 
     let refreshed = b"# What another program wrote";
     std::fs::write(&path, refreshed).expect("write");
+    let read = read_disk_state(&path).expect("read").expect("a file");
     let state = store
-        .note_synced_from_disk("guard-1", sha256_bytes(refreshed), refreshed.len() as u64)
+        .note_synced_from_disk("guard-1", read)
         .expect("the row takes the sync")
         .expect("a note with a file has a disk state");
 
+    assert_eq!(state, read);
     assert_eq!(state.hash, sha256_bytes(refreshed));
     assert_eq!(state.size, refreshed.len() as u64);
     let after = store.get("guard-1").expect("the row").updated_at;
@@ -611,8 +720,9 @@ fn a_note_jotra_itself_re_read_leaves_nothing_for_the_next_launch_to_write_back(
     // Another program writes the note and Jotra reads it back into the tab.
     let refreshed = b"# What another program wrote";
     std::fs::write(&path, refreshed).expect("write");
+    let read = read_disk_state(&path).expect("read").expect("a file");
     store
-        .note_synced_from_disk("guard-1", sha256_bytes(refreshed), refreshed.len() as u64)
+        .note_synced_from_disk("guard-1", read)
         .expect("the row takes the read");
 
     assert!(

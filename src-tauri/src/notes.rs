@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Utc};
 use jotra_core::config::FileExtension;
+use jotra_core::notes::containment::lookup;
 
 /// Picks the path a note with `title` takes inside `notes_root`, in
 /// `extension`.
@@ -33,67 +34,75 @@ pub fn mint_note_path(
     now: DateTime<Utc>,
     extension: FileExtension,
 ) -> PathBuf {
+    free_note_path(notes_root, title, now, extension, &taken_names(notes_root))
+}
+
+/// [`mint_note_path`] beside the names in `taken`, for a caller that listed the
+/// folder before it took the store.
+pub fn free_note_path(
+    notes_root: &Path,
+    title: &str,
+    now: DateTime<Utc>,
+    extension: FileExtension,
+    taken: &HashSet<String>,
+) -> PathBuf {
     let stem = jotra_core::notes::note_file_stem(title, now);
-    let taken = taken_names(notes_root);
     notes_root.join(jotra_core::notes::dedupe_file_name(
         &stem,
         extension.as_str(),
-        &taken,
+        taken,
     ))
 }
 
-/// The names `notes_root` already holds, lowercased the way the dedupe
-/// compares them.
-fn taken_names(notes_root: &Path) -> HashSet<String> {
+/// The names `notes_root` already holds.
+pub fn taken_names(notes_root: &Path) -> HashSet<String> {
+    lookup::about_to_ask(notes_root);
     let Ok(entries) = std::fs::read_dir(notes_root) else {
         return HashSet::new();
     };
     entries
         .filter_map(Result::ok)
-        .map(|entry| entry.file_name().to_string_lossy().to_lowercase())
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
         .collect()
-}
-
-/// [`mint_note_path`] as the text a database row holds.
-///
-/// A path that would not survive the round trip back to a path is refused
-/// rather than stored lossily: a note whose recorded path does not reopen is
-/// a note nobody can find again.
-pub fn mint_note_path_text(
-    notes_root: &Path,
-    title: &str,
-    now: DateTime<Utc>,
-    extension: FileExtension,
-) -> Result<String, String> {
-    let path = mint_note_path(notes_root, title, now, extension);
-    path.to_str()
-        .map(str::to_string)
-        .ok_or_else(|| format!("the file name {} cannot be recorded", path.display()))
 }
 
 /// Gives a note that has no file the one the invariant requires, and records
 /// it on the row (ADR-028 §2).
 ///
-/// Returns the path the caller then writes to. The write is left to the
-/// caller so exactly one code path writes a note's text.
+/// `listed` is what the folder held a moment ago ([`taken_names`]), asked
+/// before the store was taken. The names the rows put in the folder are taken
+/// too, open and closed: a first save takes its name here and makes its file
+/// once the store is let go, so until then no listing shows it.
 ///
-/// A caller whose write then makes nothing at the path takes it back
-/// ([`jotra_storage::buffer_store::BufferStore::detach_source_path_with_no_file`]):
-/// a row naming a file that was never made reads at the next launch as a note
-/// whose file was deleted.
+/// Returns the path the caller then writes to. The write is left to the
+/// caller so exactly one code path writes a note's text. A caller whose write
+/// then makes nothing at the path takes it back
+/// ([`jotra_storage::buffer_store::BufferStore::detach_source_path`]): a row
+/// naming a file that was never made reads at the next launch as a note whose
+/// file was deleted.
+///
+/// A path that would not survive the round trip back to a path is refused
+/// rather than stored lossily: a note whose recorded path does not reopen is
+/// a note nobody can find again.
 pub fn attach_note_file(
     store: &jotra_storage::buffer_store::BufferStore,
     notes_root: &Path,
+    listed: HashSet<String>,
     id: &str,
     title: &str,
     now: DateTime<Utc>,
     extension: FileExtension,
 ) -> Result<String, String> {
-    let path = mint_note_path_text(notes_root, title, now, extension)?;
+    let mut taken = listed;
+    taken.extend(store.file_names_in(notes_root).map_err(|e| e.to_string())?);
+    let path = free_note_path(notes_root, title, now, extension, &taken);
+    let recorded = path
+        .to_str()
+        .ok_or_else(|| format!("the file name {} cannot be recorded", path.display()))?;
     store
-        .attach_source_path(id, &path)
+        .attach_source_path(id, recorded)
         .map_err(|e| e.to_string())?;
-    Ok(path)
+    Ok(recorded.to_string())
 }
 
 #[cfg(test)]

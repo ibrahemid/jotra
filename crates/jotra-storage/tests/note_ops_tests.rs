@@ -3,12 +3,23 @@
 
 use std::path::{Path, PathBuf};
 
+use jotra_core::buffer::document::{BufferDocument, BufferStatus};
+use jotra_core::buffer::manager::BufferManager;
 use jotra_core::hash::sha256_bytes;
 use jotra_core::notes::guard::DiskState;
 use jotra_core::notes::WriteOrigin;
-use jotra_storage::errors::StorageError;
-use jotra_storage::note_ops;
+use jotra_storage::atomic::CarriedMetadata;
+use jotra_storage::buffer_store::BufferStore;
+use jotra_storage::database::connection::open_database;
+use jotra_storage::database::migrations::run_migrations;
+use jotra_storage::errors::{StorageError, StorageResult};
+use jotra_storage::identity::read_identity;
+use jotra_storage::note_ops::{self, KeptCopy, TrashedFile};
 use tempfile::TempDir;
+
+#[cfg(target_os = "macos")]
+#[path = "support/disk_image.rs"]
+mod disk_image;
 
 /// A stem of the shape `jotra_core::notes::minted_stem` mints, fixed so the
 /// expectations can be read.
@@ -323,7 +334,7 @@ fn restore_trashed_puts_the_bytes_back_as_they_were() {
             .push((at.to_path_buf(), written.to_vec()))
     };
 
-    note_ops::restore_trashed(&path, &bytes, Some(&hook), None).expect("restore");
+    note_ops::restore_trashed(&path, &bytes, None, Some(&hook), None).expect("restore");
 
     assert_eq!(std::fs::read(&path).expect("read back"), bytes);
     assert_eq!(
@@ -338,7 +349,8 @@ fn restore_trashed_never_replaces_a_file_at_the_path() {
     let path = root.path().join("Plan.md");
     std::fs::write(&path, "written since").expect("seed");
 
-    let error = note_ops::restore_trashed(&path, b"the old text", None, None).expect_err("taken");
+    let error =
+        note_ops::restore_trashed(&path, b"the old text", None, None, None).expect_err("taken");
 
     assert!(matches!(error, StorageError::NoteNameTaken { ref name, .. } if name == "Plan.md"));
     assert_eq!(
@@ -347,10 +359,65 @@ fn restore_trashed_never_replaces_a_file_at_the_path() {
     );
 }
 
+/// A folder standing in for the system's trash, which says where it puts a
+/// file as the one on macOS does.
+struct StandInTrash {
+    folder: TempDir,
+}
+
+impl StandInTrash {
+    fn new() -> Self {
+        Self {
+            folder: TempDir::new().expect("temp dir"),
+        }
+    }
+
+    fn take(&self, path: &Path) -> StorageResult<Option<PathBuf>> {
+        let place = self
+            .folder
+            .path()
+            .join(path.file_name().expect("a file name"));
+        std::fs::rename(path, &place)?;
+        Ok(Some(place))
+    }
+
+    fn holds(&self, name: &str) -> bool {
+        self.folder.path().join(name).exists()
+    }
+}
+
+/// Trashes the file at `path` into `trash`, keeping what an Undo keeps.
+fn trash_into(trash: &StandInTrash, path: &Path) -> (TrashedFile, Vec<u8>, CarriedMetadata) {
+    let bytes = std::fs::read(path).expect("read");
+    let metadata = CarriedMetadata::of(path);
+    let trashed = note_ops::move_to_trash(path, &|path| trash.take(path)).expect("trash");
+    (trashed, bytes, metadata)
+}
+
+#[cfg(unix)]
+fn mode_of(path: &Path) -> u32 {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(path).expect("stat").permissions().mode() & 0o777
+}
+
+#[cfg(unix)]
+fn set_mode(path: &Path, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).expect("chmod");
+}
+
 #[test]
 fn trash_note_does_not_unlink() {
+    // On a disk of its own, whose Trash is not the user's.
+    #[cfg(target_os = "macos")]
+    let root = disk_image::DiskImage::mounted();
+    #[cfg(target_os = "macos")]
+    let root = root.root();
+    #[cfg(not(target_os = "macos"))]
     let root = TempDir::new().expect("temp dir");
-    let path = root.path().join("2026-08-29.md");
+    #[cfg(not(target_os = "macos"))]
+    let root = root.path();
+    let path = root.join("2026-08-29.md");
     std::fs::write(&path, "the text").expect("seed");
 
     note_ops::trash_note(&path).expect("trash");
@@ -376,12 +443,476 @@ fn the_trash_never_goes_through_finder() {
     // edit may quietly put Finder back.
     let source = module_source();
     assert!(
-        !source.contains("DeleteMethod::Finder"),
-        "note_ops selects the Finder delete route, which a shipped build cannot use"
+        !source.contains("DeleteMethod") && !source.contains("NSAppleScript"),
+        "note_ops selects a delete route that can go through Finder, which a shipped build cannot use"
     );
     assert!(
-        source.contains("DeleteMethod::NsFileManager"),
-        "note_ops no longer selects a delete route, so it takes the crate default"
+        source.contains("trashItemAtURL_resultingItemURL_error"),
+        "note_ops no longer asks NSFileManager for the move to the Trash"
+    );
+}
+
+#[test]
+fn a_folder_where_the_file_was_is_neither_trashed_nor_renamed() {
+    let root = TempDir::new().expect("temp dir");
+    let path = root.path().join("config");
+    std::fs::create_dir(&path).expect("mkdir");
+    std::fs::write(path.join("inner.txt"), "in the folder").expect("seed");
+    let trash = StandInTrash::new();
+
+    let trashing = note_ops::move_to_trash(&path, &|path| trash.take(path));
+    let renaming = note_ops::prepare_rename_to(&path, "other", None, WriteOrigin::Editor, None);
+    let renaming_a_note = note_ops::rename_note(&path, "other", None, WriteOrigin::Editor, None);
+
+    for error in [
+        trashing.expect_err("a folder went to the trash"),
+        renaming.expect_err("a folder passed the checks"),
+        renaming_a_note.expect_err("a folder was renamed"),
+    ] {
+        assert!(
+            matches!(error, StorageError::NotAFile { path: ref at } if *at == path),
+            "{error:?}"
+        );
+    }
+    assert!(!trash.holds("config"));
+    assert_eq!(
+        std::fs::read_to_string(path.join("inner.txt")).expect("read"),
+        "in the folder"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_trashed_file_comes_back_as_the_file_it_was() {
+    let root = TempDir::new().expect("temp dir");
+    let path = root.path().join("deploy.sh");
+    std::fs::write(&path, "#!/bin/sh\n").expect("seed");
+    set_mode(&path, 0o755);
+    let before = read_identity(&path);
+    let trash = StandInTrash::new();
+
+    let (trashed, bytes, metadata) = trash_into(&trash, &path);
+    assert!(!path.exists() && trash.holds("deploy.sh"));
+    assert!(trashed.is_in_trash());
+    let stamped = std::cell::RefCell::new(Vec::new());
+    let hook = |at: &Path, held: &[u8]| {
+        stamped
+            .borrow_mut()
+            .push((at.to_path_buf(), held.to_vec(), at.exists()))
+    };
+
+    let kept = KeptCopy {
+        bytes: &bytes,
+        metadata: &metadata,
+    };
+    note_ops::put_back(&trashed, Some(kept), Some(&hook), None).expect("put back");
+
+    assert_eq!(read_identity(&path), before, "another file came back");
+    assert_eq!(mode_of(&path), 0o755);
+    assert_eq!(
+        *stamped.borrow(),
+        [(path.clone(), bytes, false)],
+        "the watcher reads the file coming back as somebody else's"
+    );
+    assert!(
+        !trash.holds("deploy.sh"),
+        "the trash kept a copy of a file that was put back"
+    );
+    assert!(!trashed.is_in_trash());
+}
+
+#[test]
+fn a_trashed_file_is_put_back_into_a_folder_that_went_since() {
+    let root = TempDir::new().expect("temp dir");
+    let folder = root.path().join("drafts");
+    std::fs::create_dir(&folder).expect("mkdir");
+    let path = folder.join("Plan.md");
+    std::fs::write(&path, "the plan").expect("seed");
+    let trash = StandInTrash::new();
+    let (trashed, _, _) = trash_into(&trash, &path);
+    std::fs::remove_dir(&folder).expect("rmdir");
+
+    note_ops::put_back(&trashed, None, None, None).expect("put back");
+
+    assert_eq!(std::fs::read_to_string(&path).expect("read"), "the plan");
+}
+
+#[test]
+fn putting_a_trashed_file_back_never_replaces_one() {
+    let root = TempDir::new().expect("temp dir");
+    let path = root.path().join("Plan.md");
+    std::fs::write(&path, "the plan").expect("seed");
+    let trash = StandInTrash::new();
+    let (trashed, bytes, metadata) = trash_into(&trash, &path);
+    std::fs::write(&path, "written since").expect("another file");
+
+    let kept = KeptCopy {
+        bytes: &bytes,
+        metadata: &metadata,
+    };
+    let error = note_ops::put_back(&trashed, Some(kept), None, None).expect_err("taken");
+
+    assert!(
+        matches!(error, StorageError::NoteNameTaken { ref name, .. } if name == "Plan.md"),
+        "{error:?}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&path).expect("read"),
+        "written since"
+    );
+    assert!(trash.holds("Plan.md"), "the trashed file went with it");
+}
+
+#[test]
+fn another_file_in_its_place_in_the_trash_is_not_put_back() {
+    let root = TempDir::new().expect("temp dir");
+    let path = root.path().join("Plan.md");
+    std::fs::write(&path, "the plan").expect("seed");
+    let trash = StandInTrash::new();
+    let (trashed, bytes, metadata) = trash_into(&trash, &path);
+    let place = trashed.place.clone().expect("where it went");
+    let other = root.path().join("other");
+    std::fs::write(&other, "another plan").expect("seed");
+    std::fs::rename(&other, &place).expect("take its place");
+
+    assert!(!trashed.is_in_trash());
+    let error = note_ops::put_back(&trashed, None, None, None).expect_err("another file");
+    assert!(
+        matches!(error, StorageError::NotInTrash { path: ref at } if *at == path),
+        "{error:?}"
+    );
+    assert!(!path.exists());
+
+    let kept = KeptCopy {
+        bytes: &bytes,
+        metadata: &metadata,
+    };
+    note_ops::put_back(&trashed, Some(kept), None, None).expect("the kept bytes");
+    assert_eq!(std::fs::read_to_string(&path).expect("read"), "the plan");
+    assert_eq!(
+        std::fs::read_to_string(&place).expect("read"),
+        "another plan"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_file_the_trash_will_not_let_go_is_written_again_with_what_it_carried() {
+    // A folder nothing can be moved out of refuses as macOS does when the app
+    // may not reach into the Trash.
+    // SAFETY: reads the process's effective user id.
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    let root = TempDir::new().expect("temp dir");
+    let path = root.path().join("deploy.sh");
+    std::fs::write(&path, "#!/bin/sh\n").expect("seed");
+    set_mode(&path, 0o755);
+    let long_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(90 * 86_400);
+    std::fs::File::options()
+        .write(true)
+        .open(&path)
+        .and_then(|file| file.set_modified(long_ago))
+        .expect("an old file");
+    let before = std::fs::metadata(&path).expect("stat");
+    let trash = StandInTrash::new();
+    let (trashed, bytes, metadata) = trash_into(&trash, &path);
+    set_mode(trash.folder.path(), 0o555);
+    let stamped = std::cell::RefCell::new(Vec::new());
+    let hook = |at: &Path, written: &[u8]| {
+        stamped
+            .borrow_mut()
+            .push((at.to_path_buf(), written.to_vec()))
+    };
+
+    let refused = note_ops::put_back(&trashed, None, Some(&hook), None);
+    let written = note_ops::put_back(
+        &trashed,
+        Some(KeptCopy {
+            bytes: &bytes,
+            metadata: &metadata,
+        }),
+        Some(&hook),
+        None,
+    );
+    set_mode(trash.folder.path(), 0o755);
+
+    assert!(
+        matches!(refused, Err(StorageError::Io(ref error)) if error.kind() == std::io::ErrorKind::PermissionDenied),
+        "{refused:?}"
+    );
+    written.expect("the kept bytes");
+    assert_eq!(std::fs::read_to_string(&path).expect("read"), "#!/bin/sh\n");
+    assert_eq!(mode_of(&path), 0o755, "the script can no longer run");
+    let after = std::fs::metadata(&path).expect("stat");
+    assert_eq!(
+        after.modified().expect("modified"),
+        before.modified().expect("modified")
+    );
+    #[cfg(target_os = "macos")]
+    assert_eq!(
+        after.created().expect("created"),
+        before.created().expect("created")
+    );
+    assert!(trash.holds("deploy.sh"));
+    assert!(
+        stamped
+            .borrow()
+            .iter()
+            .all(|(at, held)| *at == path && *held == bytes),
+        "the watcher reads the file coming back as somebody else's"
+    );
+    assert!(!stamped.borrow().is_empty());
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn the_system_trash_says_where_it_put_a_file_and_gives_it_back() {
+    let disk = disk_image::DiskImage::mounted();
+    for name in ["deploy.sh", "résumé.md", "ملاحظات.txt", "a b %20 #1.md"] {
+        let path = disk.root().join(name);
+        std::fs::write(&path, name).expect("seed");
+        set_mode(&path, 0o755);
+        let before = read_identity(&path);
+
+        let trashed =
+            note_ops::move_to_trash(&path, &note_ops::system_trash).expect("move to the trash");
+
+        let place = trashed.place.as_deref().expect("where it went");
+        let place = place.canonicalize().expect("the file is there");
+        assert!(!path.exists(), "{name} is still at its path");
+        assert!(place.starts_with(disk.root()), "{}", place.display());
+        assert!(trashed.is_in_trash(), "{name} at {}", place.display());
+
+        note_ops::put_back(&trashed, None, None, None).expect("put back");
+        assert_eq!(read_identity(&path), before, "another {name} came back");
+        assert_eq!(mode_of(&path), 0o755);
+        assert!(!trashed.is_in_trash());
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn the_system_trash_says_why_it_refuses_a_file_where_it_can() {
+    use jotra_storage::errors::TrashRefusal;
+
+    let disk = disk_image::DiskImage::mounted();
+    let folder = disk.root().join("locked folder");
+    std::fs::create_dir(&folder).expect("mkdir");
+    let inside = folder.join("a.txt");
+    std::fs::write(&inside, "a").expect("seed");
+    set_mode(&folder, 0o555);
+    let not_permitted = note_ops::system_trash(&inside);
+    set_mode(&folder, 0o755);
+    assert!(
+        matches!(
+            not_permitted,
+            Err(StorageError::TrashRefused {
+                refusal: TrashRefusal::NotPermitted,
+                ..
+            })
+        ),
+        "{not_permitted:?}"
+    );
+
+    // The same code comes back for a file that is locked itself, which is not
+    // the folder's doing.
+    let locked = disk.root().join("locked.txt");
+    std::fs::write(&locked, "b").expect("seed");
+    chflags(&locked, "uchg");
+    let refused = note_ops::system_trash(&locked);
+    chflags(&locked, "nouchg");
+    assert!(
+        matches!(refused, Err(StorageError::NoteTrash { .. })),
+        "{refused:?}"
+    );
+
+    let missing = note_ops::system_trash(&disk.root().join("gone.txt"));
+    assert!(
+        matches!(missing, Err(StorageError::NoteTrash { .. })),
+        "{missing:?}"
+    );
+
+    disk.remount_read_only();
+    let no_trash = note_ops::system_trash(&locked);
+    assert!(
+        matches!(
+            no_trash,
+            Err(StorageError::TrashRefused {
+                refusal: TrashRefusal::NoTrash,
+                ..
+            })
+        ),
+        "{no_trash:?}"
+    );
+    // The command line answers every refusal alike.
+    let for_the_command = note_ops::trash_note(&locked);
+    assert!(
+        matches!(for_the_command, Err(StorageError::NoteTrash { .. })),
+        "{for_the_command:?}"
+    );
+}
+
+#[cfg(target_os = "macos")]
+fn chflags(path: &Path, flags: &str) {
+    let status = std::process::Command::new("chflags")
+        .arg(flags)
+        .arg(path)
+        .status()
+        .expect("run chflags");
+    assert!(status.success());
+}
+
+/// The trash of Windows and Linux does not say where a file went, so the file
+/// is looked for there.
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn the_system_trash_is_searched_for_the_file_it_took() {
+    let root = TempDir::new().expect("temp dir");
+    let path = root.path().join(format!("jotra-{}.md", std::process::id()));
+    std::fs::write(&path, "the text").expect("seed");
+    let before = read_identity(&path);
+
+    let trashed = note_ops::move_to_trash(&path, &note_ops::system_trash).expect("trash");
+    assert!(!path.exists(), "the note is still at its path");
+    assert_eq!(trashed.place, None);
+
+    if trashed.is_in_trash() {
+        note_ops::put_back(&trashed, None, None, None).expect("put back");
+        assert_eq!(read_identity(&path), before);
+        assert!(!trashed.is_in_trash(), "the trash kept a record of it");
+    } else {
+        // The trash is on another volume, so the file there is a copy.
+        let bytes = b"the text".to_vec();
+        let metadata = CarriedMetadata::default();
+        let kept = KeptCopy {
+            bytes: &bytes,
+            metadata: &metadata,
+        };
+        note_ops::put_back(&trashed, Some(kept), None, None).expect("the kept bytes");
+    }
+    assert_eq!(std::fs::read_to_string(&path).expect("read"), "the text");
+}
+
+#[test]
+fn a_whole_name_is_taken_as_it_is() {
+    for (from, name) in [
+        ("util.js", "util.ts"),
+        (".env.example", ".env"),
+        ("notes.md", "C# notes [draft].md"),
+        ("Dockerfile.dev", "Dockerfile"),
+    ] {
+        let root = TempDir::new().expect("temp dir");
+        let from = root.path().join(from);
+        std::fs::write(&from, "the text").expect("seed");
+
+        let to = note_ops::prepare_rename_to(&from, name, None, WriteOrigin::Editor, None)
+            .and_then(note_ops::PreparedRename::commit)
+            .expect("rename");
+
+        assert_eq!(to, root.path().join(name));
+        assert_eq!(listed(root.path()), [name]);
+    }
+}
+
+#[test]
+fn a_whole_name_cannot_take_a_file_to_another_folder() {
+    let root = TempDir::new().expect("temp dir");
+    let folder = root.path().join("folder");
+    std::fs::create_dir(&folder).expect("mkdir");
+    let from = folder.join("a.txt");
+    std::fs::write(&from, "the text").expect("seed");
+
+    for name in ["../a.txt", "sub/a.txt", "/a.txt", "..", ".", "a.txt/"] {
+        let error = note_ops::prepare_rename_to(&from, name, None, WriteOrigin::Editor, None)
+            .expect_err("a name with a folder in it");
+        assert!(
+            matches!(error, StorageError::Io(ref error) if error.kind() == std::io::ErrorKind::InvalidInput),
+            "{name}: {error:?}"
+        );
+    }
+    let empty = note_ops::prepare_rename_to(&from, "", None, WriteOrigin::Editor, None)
+        .expect_err("no name");
+    assert!(matches!(empty, StorageError::NoteNameEmpty), "{empty:?}");
+    assert_eq!(listed(&folder), ["a.txt"]);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_renamed_link_keeps_the_name_it_was_given() {
+    let root = TempDir::new().expect("temp dir");
+    std::fs::create_dir(root.path().join("docs")).expect("mkdir");
+    std::fs::write(root.path().join("README.md"), "the text").expect("seed");
+    let link = root.path().join("docs").join("link.md");
+    std::os::unix::fs::symlink(root.path().join("README.md"), &link).expect("link");
+
+    let to = note_ops::prepare_rename_to(&link, "Readme.md", None, WriteOrigin::Editor, None)
+        .and_then(note_ops::PreparedRename::commit)
+        .expect("rename");
+
+    assert_eq!(to, root.path().join("docs").join("Readme.md"));
+    assert_eq!(listed(&root.path().join("docs")), ["Readme.md"]);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_renamed_file_is_named_as_its_disk_spells_it() {
+    let disk = disk_image::DiskImage::mounted();
+    let from = disk.root().join("a.md");
+    std::fs::write(&from, "the text").expect("seed");
+
+    let to = note_ops::rename_note(&from, "r\u{e9}sum\u{e9}", None, WriteOrigin::Editor, None)
+        .expect("rename");
+
+    assert_eq!(to, disk.root().join("re\u{301}sume\u{301}.md"));
+    assert_eq!(to, to.canonicalize().expect("canonical"));
+}
+
+#[test]
+fn the_rows_of_closed_tabs_follow_a_renamed_file() {
+    let root = TempDir::new().expect("temp dir");
+    let conn = open_database(&root.path().join("jotra.db")).expect("open db");
+    run_migrations(&conn).expect("migrations");
+    let store = BufferStore::new(conn, root.path().join("buffers"));
+    let [from, to, other] = ["config.ts", "settings.ts", "other.ts"].map(|n| root.path().join(n));
+    for (id, path, status) in [
+        ("closed", &from, BufferStatus::History),
+        ("closed before it", &from, BufferStatus::History),
+        ("open", &from, BufferStatus::Active),
+        ("of another file", &other, BufferStatus::History),
+    ] {
+        let opened = BufferManager::new()
+            .open_external(path.to_string_lossy().into_owned())
+            .expect("a row");
+        let row = BufferDocument {
+            id: id.to_string(),
+            status,
+            ..opened
+        };
+        store.insert(&row).expect("insert");
+    }
+    let row = |id: &str| store.get(id).expect("a row");
+    let before = ["closed", "closed before it"].map(|id| (id, row(id)));
+
+    note_ops::move_closed_rows(&store, &from, &to).expect("move the rows");
+
+    for (id, before) in before {
+        let moved = BufferDocument {
+            title: "settings.ts".to_string(),
+            source_path: to.to_str().map(str::to_string),
+            ..before
+        };
+        assert_eq!(
+            format!("{:?}", row(id)),
+            format!("{moved:?}"),
+            "something else changed on the row"
+        );
+    }
+    assert_eq!(row("open").source_path.as_deref(), from.to_str());
+    assert_eq!(row("open").title, "config.ts");
+    assert_eq!(
+        row("of another file").source_path.as_deref(),
+        other.to_str()
     );
 }
 
@@ -658,6 +1189,67 @@ fn a_normalisation_only_rename_reaches_the_disk() {
 
     assert_eq!(to, root.path().join("Caf\u{e9}.md"));
     assert_eq!(listed(root.path()), vec!["Caf\u{e9}.md".to_string()]);
+}
+
+/// A Mac reads each of these pairs as one name, and other disks as two.
+#[test]
+fn a_rename_to_a_name_the_disk_reads_as_the_files_own_reaches_it() {
+    for (name, typed) in [
+        ("Stra\u{df}e.md", "Strasse"),
+        ("Strasse.md", "Stra\u{df}e"),
+        ("\u{fb01}rst.md", "first"),
+    ] {
+        let root = TempDir::new().expect("temp dir");
+        let from = root.path().join(name);
+        std::fs::write(&from, "the text").expect("seed");
+
+        let to = note_ops::rename_note(&from, typed, None, WriteOrigin::Editor, None)
+            .unwrap_or_else(|error| panic!("{name} to {typed}: {error}"));
+
+        assert_eq!(to, root.path().join(format!("{typed}.md")));
+        assert_eq!(listed(root.path()), vec![format!("{typed}.md")]);
+        assert_eq!(std::fs::read_to_string(&to).expect("read"), "the text");
+    }
+}
+
+/// Two links to one file lead to the same place, and each is a name of its own.
+#[cfg(unix)]
+#[test]
+fn a_link_is_not_renamed_over_another_to_the_same_file() {
+    let root = TempDir::new().expect("temp dir");
+    let (file, first) = (root.path().join("File.md"), root.path().join("First.md"));
+    std::fs::write(&file, "the text").expect("seed");
+    for link in [&first, &root.path().join("Second.md")] {
+        std::os::unix::fs::symlink(&file, link).expect("link");
+    }
+
+    let error = note_ops::rename_note(&first, "Second", None, WriteOrigin::Editor, None)
+        .expect_err("the rename should stop");
+
+    assert!(
+        matches!(error, StorageError::NoteNameTaken { ref name, .. } if name == "Second.md"),
+        "expected a taken name, got {error:?}"
+    );
+    assert_eq!(listed(root.path()), ["File.md", "First.md", "Second.md"]);
+}
+
+/// Only a disk that tells case apart can hold both.
+#[test]
+fn a_second_link_named_in_another_case_is_a_taken_name() {
+    let root = TempDir::new().expect("temp dir");
+    let from = root.path().join("First.md");
+    std::fs::write(&from, "the text").expect("seed");
+    if std::fs::hard_link(&from, root.path().join("first.md")).is_err() {
+        return;
+    }
+
+    let error = note_ops::rename_note(&from, "first", None, WriteOrigin::Editor, None)
+        .expect_err("the rename should stop");
+
+    assert!(
+        matches!(error, StorageError::NoteNameTaken { ref name, .. } if name == "first.md"),
+        "expected a taken name, got {error:?}"
+    );
 }
 
 #[test]

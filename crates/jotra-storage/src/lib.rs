@@ -38,11 +38,10 @@
 //!   [`errors::StorageResult`].
 
 // Denied rather than forbidden: `atomic::metadata` lifts it for the handful
-// of `libc` calls that carry a file's extended attributes and creation date
-// across the rename a save performs and the Windows calls that limit a
-// private file to its owner, `identity` for the one Windows call that reads a
-// file's id, and `note_ops` for the rename that refuses to replace a file.
-// Nothing else in the crate may.
+// of `libc` calls that carry a file's extended attributes across the rename a
+// save performs and the Windows calls that limit a private file to its owner,
+// `identity` for the one Windows call that reads a file's id, and `note_ops`
+// for the rename that refuses to replace a file. Nothing else in the crate may.
 #![deny(unsafe_code)]
 #![warn(missing_docs)]
 #![warn(rustdoc::broken_intra_doc_links)]
@@ -113,13 +112,15 @@ pub mod notes_move;
 pub mod off_calls;
 /// The answers the app leaves for a `get_context` call (ADR-053).
 pub mod open_context;
+/// How the editor panes were left (ADR-056).
+pub mod pane_layout;
 /// The one spelling of a path the stores hand over.
 pub mod paths;
 /// Programs the harness has seen and the user has not decided on.
 pub mod pending_clients;
 /// Session snapshots and dirty-shutdown detection.
 pub mod recovery;
-/// The files a held write travels in between `jotra mcp` and the app (ADR-053).
+/// The files a rewrite travels in between `jotra rewrite` and the app.
 pub mod rewrite_order;
 /// The copy of the database taken before the notes migration (ADR-028).
 pub mod rollback;
@@ -135,4 +136,5 @@ pub mod workspace_search;
 pub mod workspace_store;
 /// The lock Jotra's processes hold around the compare and rename of a write.
 pub mod write_lock;
+/// The files a held write travels in between `jotra mcp` and the app (ADR-053).
 pub mod write_review;

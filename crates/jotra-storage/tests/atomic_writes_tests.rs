@@ -681,6 +681,122 @@ fn a_save_keeps_the_date_the_file_was_created() {
     );
 }
 
+/// Makes a file changed and, on macOS, created long ago.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn make_old(path: &Path) {
+    let day = std::time::Duration::from_secs(86_400);
+    let times = fs::FileTimes::new().set_modified(std::time::SystemTime::now() - day * 30);
+    #[cfg(target_os = "macos")]
+    let times = {
+        use std::os::macos::fs::FileTimesExt;
+        times.set_created(std::time::SystemTime::now() - day * 400)
+    };
+    fs::File::options()
+        .write(true)
+        .open(path)
+        .and_then(|file| file.set_times(times))
+        .expect("an old file");
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn what_a_file_carried_is_put_on_the_one_written_in_its_place() {
+    use jotra_storage::atomic::CarriedMetadata;
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = TempDir::new().expect("tempdir");
+    let gone = dir.path().join("deploy.sh");
+    // A mode without a write bit is put on last, or the rest would be refused.
+    for mode in [0o755, 0o444] {
+        fs::write(&gone, b"#!/bin/sh\n").expect("seed");
+        set_xattr(&gone, TAG_ATTRIBUTE, b"Red\n");
+        #[cfg(target_os = "macos")]
+        set_xattr(&gone, "com.apple.quarantine", b"0081;00000000;Jotra;");
+        make_old(&gone);
+        fs::set_permissions(&gone, fs::Permissions::from_mode(mode)).expect("chmod");
+        let before = fs::metadata(&gone).expect("stat");
+
+        let carried = CarriedMetadata::of(&gone);
+        fs::remove_file(&gone).expect("the file goes");
+        jotra_storage::atomic::write_atomic(&gone, b"#!/bin/sh\n").expect("write it again");
+        assert_ne!(CarriedMetadata::of(&gone), carried);
+        carried.put_on(&gone);
+
+        let after = fs::metadata(&gone).expect("stat");
+        assert_eq!(after.permissions().mode() & 0o7777, mode);
+        assert_eq!(after.modified().ok(), before.modified().ok());
+        assert_eq!(
+            read_xattr(&gone, TAG_ATTRIBUTE).as_deref(),
+            Some(&b"Red\n"[..])
+        );
+        #[cfg(target_os = "macos")]
+        {
+            assert_eq!(after.created().ok(), before.created().ok());
+            assert!(
+                read_xattr(&gone, "com.apple.quarantine").is_some(),
+                "the file came back without its quarantine record"
+            );
+        }
+        fs::remove_file(&gone).expect("clean up");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn what_a_file_carried_is_not_put_on_what_a_link_points_at() {
+    use jotra_storage::atomic::CarriedMetadata;
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = TempDir::new().expect("tempdir");
+    let source = dir.path().join("script.sh");
+    fs::write(&source, b"x").expect("seed");
+    fs::set_permissions(&source, fs::Permissions::from_mode(0o755)).expect("chmod");
+    let other = dir.path().join("other");
+    fs::write(&other, b"y").expect("seed");
+    fs::set_permissions(&other, fs::Permissions::from_mode(0o600)).expect("chmod");
+    let link = dir.path().join("link");
+    std::os::unix::fs::symlink(&other, &link).expect("symlink");
+
+    CarriedMetadata::of(&source).put_on(&link);
+
+    let mode = fs::metadata(&other).expect("stat").permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600, "the file behind the link was changed");
+}
+
+#[test]
+fn a_file_that_is_not_there_carries_nothing() {
+    use jotra_storage::atomic::CarriedMetadata;
+
+    let dir = TempDir::new().expect("tempdir");
+    let missing = dir.path().join("never-written.md");
+
+    assert_eq!(CarriedMetadata::of(&missing), CarriedMetadata::default());
+    assert_eq!(CarriedMetadata::default().attribute_bytes(), 0);
+    CarriedMetadata::default().put_on(&missing);
+    assert!(!missing.exists());
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn what_a_file_carries_is_counted_and_never_printed() {
+    use jotra_storage::atomic::CarriedMetadata;
+
+    let dir = TempDir::new().expect("tempdir");
+    let path = dir.path().join("downloaded.md");
+    fs::write(&path, b"x").expect("seed");
+    let without = CarriedMetadata::of(&path).attribute_bytes();
+    set_xattr(&path, TAG_ATTRIBUTE, b"https://example.com/private");
+
+    let carried = CarriedMetadata::of(&path);
+
+    assert_eq!(
+        carried.attribute_bytes() - without,
+        TAG_ATTRIBUTE.len() + b"https://example.com/private".len()
+    );
+    let printed = format!("{carried:?}");
+    assert!(!printed.contains("example.com"), "{printed}");
+}
+
 #[cfg(unix)]
 #[test]
 fn a_save_refuses_a_file_that_has_a_second_name() {

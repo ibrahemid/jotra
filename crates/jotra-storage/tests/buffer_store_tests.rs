@@ -722,6 +722,27 @@ fn reordered_tabs_keep_their_order_and_their_dates() {
 }
 
 #[test]
+fn an_order_that_fails_partway_leaves_the_tabs_as_they_were() {
+    let (dir, store) = setup();
+    for id in ["a", "b", "c"] {
+        store.insert(&make_doc(id, id)).expect("insert failed");
+    }
+    assert_eq!(open_tabs(&store), ["a", "b", "c"]);
+    second_conn(&dir)
+        .execute_batch(
+            "CREATE TRIGGER refuse_b BEFORE UPDATE ON buffers
+             WHEN NEW.id = 'b'
+             BEGIN SELECT RAISE(ABORT, 'refused'); END;",
+        )
+        .unwrap();
+
+    let result = store.reorder_tabs(&["c".into(), "b".into(), "a".into()]);
+
+    assert!(result.is_err(), "a failure partway must propagate");
+    assert_eq!(open_tabs(&store), ["a", "b", "c"]);
+}
+
+#[test]
 fn an_opened_and_a_reopened_note_go_after_the_other_tabs() {
     let (_dir, store) = setup();
     for id in ["a", "b", "c"] {
@@ -936,20 +957,21 @@ fn rename_to_file_under_the_same_path_keeps_what_the_index_holds() {
 fn indexable_text_is_empty_for_rows_the_index_holds_no_text_of() {
     use jotra_storage::buffer_store::{indexable_text_at, indexable_text_of};
 
+    let legacy = jotra_core::text_encoding::TextEncoding::windows_1252();
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("cafe.md");
     std::fs::write(&file, b"caf\xe9\n").unwrap();
     let mut doc = make_doc("indexable", "Cafe");
-    doc.encoding = Some(jotra_core::text_encoding::TextEncoding::windows_1252());
+    doc.encoding = Some(legacy);
     doc.size_bytes = 5;
-    assert_eq!(indexable_text_of(&doc, b"caf\xe9\n"), "caf\u{e9}\n");
+    assert_eq!(indexable_text_of(&doc, legacy, b"caf\xe9\n"), "caf\u{e9}\n");
     assert_eq!(indexable_text_at(&doc, &file), "caf\u{e9}\n");
 
     let read_only = BufferDocument {
         read_only: true,
         ..doc.clone()
     };
-    assert_eq!(indexable_text_of(&read_only, b"caf\xe9\n"), "");
+    assert_eq!(indexable_text_of(&read_only, legacy, b"caf\xe9\n"), "");
     assert_eq!(indexable_text_at(&read_only, &file), "");
 
     let large = BufferDocument {
@@ -957,6 +979,23 @@ fn indexable_text_is_empty_for_rows_the_index_holds_no_text_of() {
         ..doc
     };
     assert_eq!(indexable_text_at(&large, &file), "");
+}
+
+#[test]
+fn a_moved_file_another_program_converted_is_read_for_the_index_as_it_reads_now() {
+    let dir = tempfile::tempdir().unwrap();
+    let moved = dir.path().join("moved.md");
+    std::fs::write(&moved, "caf\u{e9}\n").unwrap();
+    let doc = BufferDocument {
+        encoding: Some(jotra_core::text_encoding::TextEncoding::windows_1252()),
+        size_bytes: 5,
+        ..make_doc("moved", "Cafe")
+    };
+
+    assert_eq!(
+        jotra_storage::buffer_store::indexable_text_at(&doc, &moved),
+        "caf\u{e9}\n"
+    );
 }
 
 #[test]
@@ -1330,6 +1369,46 @@ fn reclaim_empty_scratch_never_deletes_a_file() {
     assert!(note_path("re-file").exists());
 }
 
+/// A note from before its text lived in a file, with `text` still in its copy
+/// under the retired mirror folder, where a migration that could not write it
+/// anywhere else leaves it.
+fn add_with_a_copy_left(dir: &TempDir, store: &BufferStore, id: &str, text: &str) -> PathBuf {
+    let doc = make_unwritten(id, "2026-08-28");
+    store.insert(&doc).unwrap();
+    let copy = dir.path().join("buffers").join(&doc.filename);
+    std::fs::write(&copy, text).unwrap();
+    copy
+}
+
+#[test]
+fn reclaim_empty_scratch_keeps_a_note_whose_text_is_still_in_its_copy() {
+    let (dir, store) = setup();
+    let holding = add_with_a_copy_left(&dir, &store, "re-copy", "the only copy");
+    let closed = add_with_a_copy_left(&dir, &store, "re-copy-closed", "a closed one's");
+    store.close("re-copy-closed").unwrap();
+    let blank = add_with_a_copy_left(&dir, &store, "re-copy-blank", "");
+
+    assert_eq!(store.reclaim_empty_scratch().unwrap(), 1);
+
+    assert_eq!(std::fs::read_to_string(holding).unwrap(), "the only copy");
+    assert_eq!(std::fs::read_to_string(closed).unwrap(), "a closed one's");
+    assert!(store.get("re-copy").is_ok());
+    assert!(store.get("re-copy-closed").is_ok());
+    assert!(store.get("re-copy-blank").is_err());
+    assert!(!blank.exists());
+}
+
+#[test]
+fn find_empty_scratch_active_skips_a_note_whose_text_is_still_in_its_copy() {
+    let (dir, store) = setup();
+    add_with_a_copy_left(&dir, &store, "scratch-copy", "the only copy");
+
+    assert!(
+        store.find_empty_scratch_active().unwrap().is_none(),
+        "a new tab would take the row of a note that holds text"
+    );
+}
+
 // Custom doc with a caller-chosen filename, to exercise legacy rows whose
 // mirror filename predates the UUID-derived naming (audit blocker #53.7).
 fn make_doc_with_filename(id: &str, title: &str, filename: &str) -> BufferDocument {
@@ -1471,6 +1550,31 @@ fn a_save_waits_for_the_write_lock_another_writer_holds_and_lands_after() {
 }
 
 #[test]
+fn a_choice_taken_back_is_gone_from_the_row_and_the_other_stays() {
+    let (_dir, store) = setup();
+    store
+        .insert(&make_doc("taken-back", "dump.json"))
+        .expect("insert");
+    for feature in [ViewFeature::Wrap, ViewFeature::Highlight] {
+        store
+            .set_view_choice("taken-back", feature, Some(false))
+            .expect("choose");
+    }
+
+    store
+        .set_view_choice("taken-back", ViewFeature::Wrap, None)
+        .expect("take back");
+
+    assert_eq!(
+        store.get("taken-back").expect("get").view_choices,
+        ViewChoices {
+            wrap: None,
+            highlight: Some(false),
+        }
+    );
+}
+
+#[test]
 fn a_choice_made_for_a_file_is_kept_on_its_row_through_close_and_reopen() {
     let (_dir, store) = setup();
     store.insert(&make_doc("big", "big.json")).expect("insert");
@@ -1482,10 +1586,10 @@ fn a_choice_made_for_a_file_is_kept_on_its_row_through_close_and_reopen() {
     let edited = store.get("big").expect("get").updated_at;
 
     store
-        .set_view_choice("big", ViewFeature::Wrap, true)
+        .set_view_choice("big", ViewFeature::Wrap, Some(true))
         .expect("wrap");
     store
-        .set_view_choice("big", ViewFeature::Highlight, false)
+        .set_view_choice("big", ViewFeature::Highlight, Some(false))
         .expect("highlight");
     assert_eq!(store.get("big").expect("get").updated_at, edited);
 

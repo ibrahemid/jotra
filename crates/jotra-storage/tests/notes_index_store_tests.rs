@@ -481,3 +481,153 @@ fn a_row_is_forgotten_by_the_key_it_was_written_under() {
 
     assert_eq!(index.note_paths().expect("paths"), vec![key(&kept)]);
 }
+
+/// A folder another program renamed or deleted is named by its own path, and
+/// the rows of its files are still there.
+#[test]
+fn a_folder_holds_the_files_below_it_and_none_of_its_neighbours() {
+    let (_dir, db_path, notes) = fixture();
+    write(&notes, "Projects 2/Plan.md", "# Plan\n");
+    write(&notes, "Projects.md", "# Projects\n");
+    write(&notes, "Work/2026/Plan.md", "# Plan\n");
+    let index = NotesIndexStore::open(&db_path).expect("index");
+    assert!(
+        !index.holds_files_in(&notes).expect("read"),
+        "nothing read yet"
+    );
+    walk(&index, &notes);
+
+    let holds = |name: &str| index.holds_files_in(&notes.join(name)).expect("read");
+    assert!(index.holds_files_in(&notes).expect("read"));
+    for name in ["Projects 2", "Work", "Work/2026"] {
+        assert!(holds(name), "{name}");
+    }
+    for name in ["Projects", "Projects.md", "Work/2026/Plan.md", "Work/20"] {
+        assert!(!holds(name), "{name}");
+    }
+
+    std::fs::remove_dir_all(notes.join("Work")).expect("another program's delete");
+    assert!(holds("Work"), "its rows outlive it");
+    walk(&index, &notes);
+    assert!(!holds("Work"));
+    assert!(holds("Projects 2"));
+}
+
+/// A folder that went is named as the program that took it away typed its name,
+/// in another case or with its letters taken apart.
+#[test]
+fn a_folder_that_went_holds_its_files_however_it_is_spelled() {
+    let (_dir, db_path, notes) = fixture();
+    // As the watcher names it, which is as the disk does.
+    let notes = std::fs::canonicalize(notes).expect("the notes folder");
+    write(&notes, "Caf\u{e9}/2026/Plan.md", "# Plan\n");
+    write(
+        &notes,
+        "\u{623}\u{641}\u{643}\u{627}\u{631}/Plan.md",
+        "# Plan\n",
+    );
+    write(&notes, "Projects 2/Plan.md", "# Plan\n");
+    let index = NotesIndexStore::open(&db_path).expect("index");
+    walk(&index, &notes);
+    std::fs::rename(&notes, notes.with_file_name("trash")).expect("another program's move");
+    std::fs::create_dir(&notes).expect("the notes folder");
+
+    let holds = |name: &str| index.holds_files_in(&notes.join(name)).expect("read");
+    for name in [
+        "Cafe\u{301}",
+        "CAF\u{c9}",
+        "caf\u{e9}/2026",
+        "\u{627}\u{654}\u{641}\u{643}\u{627}\u{631}",
+        "projects 2",
+    ] {
+        assert!(holds(name), "{name}");
+    }
+    for name in ["Cafe", "projects", "Cafe\u{301}/2026/Plan.md", "2026"] {
+        assert!(!holds(name), "{name}");
+    }
+}
+
+/// A file that was renamed or deleted is named the same way, and its row is
+/// under the name it was indexed by.
+#[test]
+fn a_file_that_went_is_forgotten_however_it_is_spelled() {
+    let (_dir, db_path, notes) = fixture();
+    let stays = ["Caf\u{e9} 2.md", "Old/Caf\u{e9}.md", "Plan.md"];
+    for name in stays {
+        write(&notes, name, "# Stays\n");
+    }
+    let index = NotesIndexStore::open(&db_path).expect("index");
+    for typed in ["Cafe\u{301}.md", "CAF\u{c9}.md", "CAFE\u{301}.MD"] {
+        let gone = write(&notes, "Caf\u{e9}.md", "# Goes\n");
+        walk(&index, &notes);
+        assert!(index.note_paths().expect("paths").contains(&key(&gone)));
+        std::fs::remove_file(&gone).expect("another program's delete");
+
+        // The disk may have spelled it as it was typed.
+        let named = notes.join(typed);
+        index.forget_path(&named).expect("forget");
+        index.forget_other_spellings(&named).expect("forget");
+
+        let mut left = index.note_paths().expect("paths");
+        left.sort();
+        let mut expected = stays.map(|name| key(&notes.join(name)));
+        expected.sort();
+        assert_eq!(left, expected, "{typed}");
+    }
+}
+
+/// Another spelling says nothing about a file that is there under its own, on a
+/// disk that takes the two for one and on one that keeps them apart.
+#[test]
+fn a_file_that_is_there_is_kept_whatever_spelling_is_forgotten() {
+    let (_dir, db_path, notes) = fixture();
+    let plan = write(&notes, "Plan.md", "# Plan\n");
+    let folder = write(&notes, "Report.md/Inside.md", "# Inside\n");
+    let index = NotesIndexStore::open(&db_path).expect("index");
+    walk(&index, &notes);
+
+    for typed in ["plan.md", "PLAN.md", "Plan.md", "report.md"] {
+        index
+            .forget_other_spellings(&notes.join(typed))
+            .expect("forget");
+    }
+
+    let mut left = index.note_paths().expect("paths");
+    left.sort();
+    assert_eq!(left, [key(&plan), key(&folder)]);
+}
+
+/// A folder whose permissions changed for a moment, and one a sync client has
+/// locked, list nothing. Their files are still there.
+#[cfg(unix)]
+#[test]
+fn a_walk_keeps_the_files_of_a_folder_it_may_not_look_into() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let (_dir, db_path, notes) = fixture();
+    let kept = write(&notes, "Projects/Plan.md", "the plan\n");
+    let gone = write(&notes, "Gone.md", "gone\n");
+    let index = NotesIndexStore::open(&db_path).expect("index");
+    walk(&index, &notes);
+    std::fs::remove_file(&gone).expect("remove");
+
+    let projects = notes.join("Projects");
+    let set_mode = |mode: u32| {
+        std::fs::set_permissions(&projects, std::fs::Permissions::from_mode(mode)).expect("mode");
+    };
+    let mut held = Vec::new();
+    // 000 lists nothing. 600 lists the names and answers nothing about them.
+    for mode in [0o000, 0o600] {
+        set_mode(mode);
+        if std::fs::metadata(&kept).is_ok() {
+            // No mode closes a folder to root.
+            set_mode(0o755);
+            return;
+        }
+        walk(&index, &notes);
+        held.push(index.note_paths().expect("paths"));
+    }
+    set_mode(0o755);
+
+    assert_eq!(held, vec![vec![key(&kept)], vec![key(&kept)]]);
+}

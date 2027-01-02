@@ -84,10 +84,10 @@ fn sources(dir: &Path) -> Vec<PathBuf> {
 /// The file with its inline test module cut off.
 ///
 /// A test may name whatever it is testing. The convention the crate follows is
-/// one `#[cfg(test)]` module at the end of the file, so everything from the
-/// first one on is test code.
+/// one `#[cfg(test)]` module at the end of the file, so everything from that
+/// module on is test code. A line before it that only tests compile is read.
 fn outside_tests(text: &str) -> &str {
-    match text.find("#[cfg(test)]") {
+    match text.find("#[cfg(test)]\nmod ") {
         Some(at) => &text[..at],
         None => text,
     }
