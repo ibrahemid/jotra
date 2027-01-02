@@ -17,7 +17,7 @@
 //! paths with the full stack, by walking from the root down to them only.
 
 use std::collections::HashSet;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use ignore::WalkBuilder;
@@ -122,6 +122,13 @@ pub fn is_listed_path(root: &Path, path: &Path) -> bool {
     let Ok(rel) = path.strip_prefix(root) else {
         return false;
     };
+    // Windows takes the steps back out as the two are joined.
+    if !rel
+        .components()
+        .all(|step| matches!(step, Component::Normal(_)))
+    {
+        return false;
+    }
     match (root.canonicalize(), path.canonicalize()) {
         (Ok(root), Ok(resolved)) => resolved == root.join(rel),
         _ => false,
