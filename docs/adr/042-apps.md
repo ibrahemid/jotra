@@ -143,8 +143,10 @@ Activity (section 3).
 
 The notice, the waiting list, Program activity and the server's refusals show
 a known client by the name people know it by (`claude-code` as Claude Code,
-`writ_core::activity::PROGRAM_NAMES`). The Programs list and the gate keep the
-name as sent, so two names that read alike are still two programs.
+`writ_core::activity::PROGRAM_NAMES`). Any name that starts with
+`local-agent-mode-` shows as Claude Desktop, agent mode, apart from Claude
+Desktop's chat. The Programs list and the gate keep the name as sent, so two
+names that read alike are still two programs.
 
 Amended 2026-10-13. Until then the app kept its command, its per-program
 switches and Forget, and an Activity link; a waiting program could be approved

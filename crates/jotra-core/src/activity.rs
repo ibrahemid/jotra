@@ -65,9 +65,21 @@ pub const PROGRAM_NAMES: &[(&str, &str)] = &[
     ("lmstudio", "LM Studio"),
 ];
 
+/// What Claude Desktop's agent mode puts before the server's name to make the
+/// name it sends. `src/lib/program-names.ts` holds this and [`AGENT_MODE_NAME`].
+pub const AGENT_MODE_PREFIX: &str = "local-agent-mode-";
+
+/// The name to show for agent mode. It is not the chat's, because the two are
+/// approved apart.
+pub const AGENT_MODE_NAME: &str = "Claude Desktop, agent mode";
+
 /// The name to show a person for a client that sent `sent`: its entry in
-/// [`PROGRAM_NAMES`], or `sent` itself.
+/// [`PROGRAM_NAMES`], [`AGENT_MODE_NAME`] for a name that starts with
+/// [`AGENT_MODE_PREFIX`], or `sent` itself.
 pub fn display_program_name(sent: &str) -> &str {
+    if sent.starts_with(AGENT_MODE_PREFIX) {
+        return AGENT_MODE_NAME;
+    }
     PROGRAM_NAMES
         .iter()
         .find(|&&(name, _)| name == sent)
@@ -430,6 +442,18 @@ mod tests {
     }
 
     #[test]
+    fn claude_desktops_agent_mode_reads_apart_from_its_chat() {
+        for sent in [
+            "local-agent-mode-jotra",
+            "local-agent-mode-writ",
+            "local-agent-mode-My notes",
+        ] {
+            assert_eq!(display_program_name(sent), "Claude Desktop, agent mode");
+        }
+        assert_eq!(display_program_name("claude-ai"), "Claude Desktop");
+    }
+
+    #[test]
     fn any_other_name_reads_exactly_as_it_was_sent() {
         for sent in [
             "Zed",
@@ -438,6 +462,10 @@ mod tests {
             "cursor ",
             "",
             "Claude Code",
+            "local-agent-mode",
+            "Local-agent-mode-jotra",
+            " local-agent-mode-jotra",
+            "my-local-agent-mode-jotra",
         ] {
             assert_eq!(display_program_name(sent), sent);
         }

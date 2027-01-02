@@ -16,6 +16,10 @@ export const PROGRAM_NAMES: ReadonlyMap<string, string> = new Map([
   ["lmstudio", "LM Studio"],
 ]);
 
+export const AGENT_MODE_PREFIX = "local-agent-mode-";
+export const AGENT_MODE_NAME = "Claude Desktop, agent mode";
+
 export function displayProgramName(sent: string): string {
+  if (sent.startsWith(AGENT_MODE_PREFIX)) return AGENT_MODE_NAME;
   return PROGRAM_NAMES.get(sent) ?? sent;
 }
