@@ -205,6 +205,10 @@ describe("the overlays that take typed text at the top of the interface text ran
       declares(css, selector, "min-height", /\d+px/);
     }
   });
+
+  it("breaks a long file name in a question rather than drawing it outside", () => {
+    declares(CONFIRM, ".confirm-title", "overflow-wrap", /anywhere/);
+  });
 });
 
 describe("the rows and controls that borrow their box", () => {
@@ -220,10 +224,6 @@ describe("the rows and controls that borrow their box", () => {
       ["src/components/Sidebar/SearchResults.css", ".search-result"],
     ] as const) {
       const css = read(file);
-
-  it("breaks a long file name in a question rather than drawing it outside", () => {
-    declares(CONFIRM, ".confirm-title", "overflow-wrap", /anywhere/);
-  });
       const names = new RegExp(`\\${selector}(?![\\w-])`);
       const named = [...css.matchAll(/([^{}]+)\{([^}]*)\}/g)].filter(([, list]) =>
         names.test(list),
