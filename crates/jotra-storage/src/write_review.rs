@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use jotra_core::instance::is_wait_token;
 use jotra_core::write_review::{ReviewAnswer, WriteProposal};
 
-use crate::atomic::write_new;
+use crate::atomic::write_new_private;
 use crate::errors::StorageResult;
 
 /// The folder proposals wait in.
@@ -55,7 +55,7 @@ pub fn write_proposal(
 ) -> StorageResult<()> {
     let path = named(proposals_dir(jotra_dir), token).ok_or_else(not_a_token)?;
     std::fs::create_dir_all(proposals_dir(jotra_dir))?;
-    write_new(&path, &serde_json::to_vec(proposal)?)?;
+    write_new_private(&path, &serde_json::to_vec(proposal)?)?;
     Ok(())
 }
 
@@ -75,7 +75,7 @@ pub fn read_proposal(jotra_dir: &Path, token: &str) -> Option<WriteProposal> {
 pub fn write_answer(jotra_dir: &Path, token: &str, answer: ReviewAnswer) -> StorageResult<()> {
     let path = named(answers_dir(jotra_dir), token).ok_or_else(not_a_token)?;
     std::fs::create_dir_all(answers_dir(jotra_dir))?;
-    write_new(&path, &serde_json::to_vec(&answer)?)?;
+    write_new_private(&path, &serde_json::to_vec(&answer)?)?;
     Ok(())
 }
 
