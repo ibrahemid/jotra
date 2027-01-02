@@ -4,6 +4,7 @@ import Button from "../Button/Button";
 import Tooltip from "../Tooltip/Tooltip";
 import "./AiRewriteOverlay.css";
 import { isImeComposing } from "../../lib/ime";
+import { isContextMenuOpen } from "../../lib/context-menu-open";
 import { formatKeybinding } from "../../lib/keybinding-format";
 
 /** The chord that applies a finished rewrite and retries a failed one. */
@@ -26,7 +27,7 @@ export default function AiRewriteOverlay() {
   createEffect(() => {
     if (!store.isOpen()) return;
     function onKeyDown(e: KeyboardEvent) {
-      if (isImeComposing(e)) return;
+      if (isImeComposing(e) || isContextMenuOpen()) return;
       if (e.key === "Escape") {
         e.preventDefault();
         e.stopPropagation();
