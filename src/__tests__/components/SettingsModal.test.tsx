@@ -381,7 +381,7 @@ import {
 } from "../../stores/global/ai-providers";
 import { SETTINGS_INDEX, SECTION_ORDER, settingDescription, settingTitle } from "../../settings";
 import { setKeybindingOverrides } from "../../commands/effective-bindings";
-import { UNUSABLE_GLOBAL_KEY } from "../../lib/chord";
+import { unusableGlobalKey } from "../../lib/chord";
 import { formatKeybinding, spokenKeybinding } from "../../lib/keybinding-format";
 import { windowChordRule } from "../../components/ShortcutEditor/any-app-chord";
 import { detectPlatform } from "../../lib/platform";
@@ -1049,9 +1049,29 @@ describe("SettingsModal", () => {
         expect(
           container.querySelector("[data-setting-id='hotkey.toggle'] .settings-row-caution")
             ?.textContent,
-        ).toBe(UNUSABLE_GLOBAL_KEY),
+        ).toBe(unusableGlobalKey(detectPlatform())),
       );
       expect(mocks.save).not.toHaveBeenCalled();
+    });
+
+    it("offers a Mac no function key macOS cannot register", async () => {
+      expect(detectPlatform()).toBe("mac");
+      mocks.rebindHotkey.mockRejectedValue("unparseable");
+      const { container } = render(() => <SettingsModal />);
+      openSettings("general");
+      await waitFor(() =>
+        expect(container.querySelector("[data-action='record-global-chord']")).not.toBeNull(),
+      );
+      fireEvent.click(container.querySelector("[data-action='record-global-chord']")!);
+      fireEvent.keyDown(document.body, { key: "F21", code: "F21" });
+      await waitFor(() =>
+        expect(
+          container.querySelector("[data-setting-id='hotkey.toggle'] .settings-row-caution")
+            ?.textContent,
+        ).toBe(
+          "Jotra can't use that key. Pick a letter, number, punctuation, arrow, Space or F1–F20 key.",
+        ),
+      );
     });
 
     it("refuses a key with no Cmd, Ctrl or Alt, states the rule and keeps listening", async () => {

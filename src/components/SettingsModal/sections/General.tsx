@@ -5,7 +5,7 @@ import { loginItemStore } from "../../../stores/global/login-item";
 import { notesStore } from "../../../stores/global/notes";
 import type { NotesFallbackReason } from "../../../stores/global/notes";
 import { showToast } from "../../../stores/global/notifications";
-import { UNUSABLE_GLOBAL_KEY } from "../../../lib/chord";
+import { unusableGlobalKey } from "../../../lib/chord";
 import { joinAnd } from "../../../lib/join-and";
 import { userErrorText } from "../../../lib/error-text";
 import { logFailure } from "../../../lib/log";
@@ -154,7 +154,7 @@ function GlobalChordRow() {
     try {
       given = await hotkeyStore.rebind(next);
     } catch {
-      setProblem(UNUSABLE_GLOBAL_KEY);
+      setProblem(unusableGlobalKey(platform));
       return;
     }
     // Refused, the OS keeps the chord there was, which the config keeps too.
