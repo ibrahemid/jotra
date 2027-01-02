@@ -42,13 +42,13 @@ changed_files() {
 }
 
 quick_gate() {
-  local files pkgs ts
+  local files names crates ts
   files=$(changed_files)
   run_gate fmt cargo fmt --all --check
   run_gate clippy cargo clippy --workspace --all-targets --quiet -- -D warnings
   run_gate tsc npx tsc --noEmit
   if printf '%s\n' "$files" | grep -qE '^(Cargo\.(toml|lock)|rust-toolchain\.toml)$'; then
-    run_gate ctest cargo test --workspace --quiet
+    run_gate ctest test_gate
   else
     names=""
     while IFS= read -r f; do
@@ -57,11 +57,11 @@ quick_gate() {
         src-tauri/*) names="$names jotra-tauri" ;;
       esac
     done <<<"$files"
-    pkgs=""
-    for c in $(printf '%s\n' $names | sort -u); do pkgs="$pkgs -p $c"; done
-    if [ -n "$pkgs" ]; then
+    # shellcheck disable=SC2086
+    crates=$(printf '%s\n' $names | sort -u)
+    if [ -n "$crates" ]; then
       # shellcheck disable=SC2086
-      run_gate ctest cargo test --quiet $pkgs
+      run_gate ctest crates_gate $crates
     else
       printf 'SKIP ctest   no Rust crate changed\n'
     fi
@@ -91,6 +91,22 @@ test_gate() {
   cargo test --workspace --exclude jotra-cli --quiet || rc=1
   cargo test -p jotra-cli --quiet || rc=1
   return $rc
+}
+
+# The tests of the crates named, the command's apart as in test_gate.
+# shellcheck disable=SC2329
+crates_gate() {
+  local rc=0 cli="" others=() name
+  for name in "$@"; do
+    if [ "$name" = jotra-cli ]; then cli=1; else others+=(-p "$name"); fi
+  done
+  if [ ${#others[@]} -gt 0 ]; then
+    cargo test --quiet "${others[@]}" || rc=1
+  fi
+  if [ -n "$cli" ]; then
+    cargo test -p jotra-cli --quiet || rc=1
+  fi
+  return "$rc"
 }
 
 GATES=("$@")
