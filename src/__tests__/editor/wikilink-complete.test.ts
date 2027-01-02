@@ -3,11 +3,12 @@ import { Compartment, EditorState } from "@codemirror/state";
 import { EditorView, runScopeHandlers } from "@codemirror/view";
 import { markdown, markdownLanguage } from "@codemirror/lang-markdown";
 import {
+  acceptCompletion,
   closeBrackets,
+  CompletionContext,
   completionStatus,
   currentCompletions,
   type Completion,
-  type CompletionContext,
 } from "@codemirror/autocomplete";
 import {
   wikilinkQueryAt,
@@ -41,6 +42,13 @@ describe("wikilinkQueryAt", () => {
   // pairs, so the query is read from the text before the caret alone.
   it("reads a query with the closing pair already there", () => {
     expect(wikilinkQueryAt("[[Gro]]", 5)).toBe("Gro");
+  });
+
+  // A name ends at the first `#` or `|`, as it does for the index.
+  it("is null in the heading and in the label of a link", () => {
+    expect(wikilinkQueryAt("[[Note#Par]]", 10)).toBeNull();
+    expect(wikilinkQueryAt("[[Note|lab]]", 10)).toBeNull();
+    expect(wikilinkQueryAt("[[Note|lab]]", 6)).toBe("Note");
   });
 });
 
@@ -162,6 +170,79 @@ describe("accepting a name", () => {
   // link.
   it("closes a link that has no close of its own", async () => {
     expect(await accept("[[Gro", 5)).toBe("[[Grocery list]]");
+  });
+
+  /** `marked` after the first name offered at its `‸` is picked, with the caret marked the same way. */
+  async function pick(marked: string): Promise<string> {
+    const pos = marked.indexOf("‸");
+    const view = new EditorView({
+      state: EditorState.create({
+        doc: marked.replace("‸", ""),
+        selection: { anchor: pos },
+        extensions: [markdown({ base: markdownLanguage })],
+      }),
+      parent: document.body,
+    });
+    const source = wikilinkCompletionSource({ candidates: async () => notes });
+    const result = await source(new CompletionContext(view.state, pos, true));
+    const option = result!.options[0] as Completion & {
+      apply: (v: EditorView, c: Completion, f: number, t: number) => void;
+    };
+    option.apply(view, option, result!.from, result!.to ?? pos);
+    const { doc, selection } = view.state;
+    view.destroy();
+    return `${doc.sliceString(0, selection.main.head)}‸${doc.sliceString(selection.main.head)}`;
+  }
+
+  it.each([
+    ["See [[‸Old name]] now", "See [[Grocery list]]‸ now"],
+    ["See [[Old‸ name]] now", "See [[Grocery list]]‸ now"],
+    ["See [[Old‸ name|the label]] now", "See [[Grocery list‸|the label]] now"],
+    ["See [[Old‸|the label]] now", "See [[Grocery list‸|the label]] now"],
+    ["See [[Old‸ name#Part two]] now", "See [[Grocery list‸#Part two]] now"],
+    ["See [[Old‸ name#Part|label]] now", "See [[Grocery list‸#Part|label]] now"],
+    ["| [[Old‸ name\\|label]] | b |", "| [[Grocery list‸\\|label]] | b |"],
+  ])("replaces the whole name in %j", async (before, after) => {
+    expect(await pick(before)).toBe(after);
+  });
+
+  it.each([
+    ["See [[Gro‸ and bread", "See [[Grocery list]]‸ and bread"],
+    ["See [[Gro‸ and [[Other]]", "See [[Grocery list]]‸ and [[Other]]"],
+    ["| [[Gro‸| b |", "| [[Grocery list]]‸| b |"],
+    ["See [[Gro‸#work", "See [[Grocery list]]‸#work"],
+  ])("closes the link and leaves the text behind it in %j", async (before, after) => {
+    expect(await pick(before)).toBe(after);
+  });
+
+  it("changes the name of a link from the first letter typed to the name picked", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    const view = new EditorView({
+      state: EditorState.create({
+        doc: "See [[Old name|my list]] today.",
+        selection: { anchor: 6 },
+        extensions: [
+          markdown({ base: markdownLanguage }),
+          wikilinkCompletionForFile,
+          wikilinkCompletion({ candidates: async () => notes }),
+        ],
+      }),
+      parent: document.body,
+    });
+    for (const letter of "Gro") {
+      const { head } = view.state.selection.main;
+      view.dispatch({
+        changes: { from: head, insert: letter },
+        selection: { anchor: head + 1 },
+        userEvent: "input.type",
+      });
+      await vi.advanceTimersByTimeAsync(200);
+    }
+
+    expect(acceptCompletion(view)).toBe(true);
+    expect(view.state.doc.toString()).toBe("See [[Grocery list|my list]] today.");
+    view.destroy();
+    vi.useRealTimers();
   });
 });
 

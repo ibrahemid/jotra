@@ -27,20 +27,35 @@ export interface WikilinkCompleteDeps {
 
 /**
  * The text between an open `[[` and the cursor, or null when the cursor is
- * not inside one.
+ * not in the name of a link.
  *
  * Only the line the cursor is on is read: a wikilink does not span lines, and
  * a scan bounded by the line cannot be made expensive by a long document. A
- * `]]` between the brackets and the cursor closes the link, so a cursor after
- * a finished one completes nothing.
+ * `]]` between the brackets and the cursor closes the link, and a `#` or a `|`
+ * ends the name, so a cursor behind one completes nothing.
  */
 export function wikilinkQueryAt(line: string, column: number): string | null {
   const before = line.slice(0, column);
   const open = before.lastIndexOf("[[");
   if (open === -1) return null;
   const inner = before.slice(open + 2);
-  if (inner.includes("]]") || inner.includes("[")) return null;
+  if (inner.includes("]]") || /[[#|]/.test(inner)) return null;
   return inner;
+}
+
+/**
+ * Where the name the cursor at `column` is in ends, and whether its link is
+ * closed.
+ *
+ * The name runs on to its heading, its label or the close; in a table the bar
+ * of a label has a backslash in front. A link with no `]]` before the next `[[`
+ * is open, and what is behind the cursor is not a part of it.
+ */
+function restOfName(line: string, column: number): { end: number; isClosed: boolean } {
+  const rest = line.slice(column);
+  const close = rest.indexOf("]]");
+  if (close === -1 || rest.slice(0, close).includes("[[")) return { end: column, isClosed: false };
+  return { end: column + rest.search(/#|\\?\||\]\]/), isClosed: true };
 }
 
 /**
@@ -54,7 +69,8 @@ export function wikilinkCompletionSource(deps: WikilinkCompleteDeps) {
     const line = context.state.doc.lineAt(context.pos);
     // A line past the per-line limit is drawn without links, so it offers none.
     if (line.length > MAX_NORMAL_LINE_LENGTH) return null;
-    const query = wikilinkQueryAt(line.text, context.pos - line.from);
+    const column = context.pos - line.from;
+    const query = wikilinkQueryAt(line.text, column);
     if (query === null) return null;
     // A wikilink written inside code is an example of the syntax, and one in
     // frontmatter is a property value the index holds no link for. Offering
@@ -66,7 +82,7 @@ export function wikilinkCompletionSource(deps: WikilinkCompleteDeps) {
     if (hits.length === 0) return null;
     return {
       from: context.pos - query.length,
-      to: context.pos,
+      to: line.from + restOfName(line.text, column).end,
       options: hits.map((hit) => ({
         label: hit.name,
         detail: hit.path,
@@ -80,20 +96,22 @@ export function wikilinkCompletionSource(deps: WikilinkCompleteDeps) {
 }
 
 /**
- * Writes the chosen name and closes the link.
+ * Writes the chosen name in place of the one the link has, and closes the link.
  *
  * `closeBrackets` pairs a typed `[[` and leaves the `]]` already written, but a
  * pasted or re-opened `[[` has none, and a completion that inserted only the
  * name would leave the link unclosed. The close is written when it is not
- * already there, and the caret lands after it either way.
+ * already there, and the caret lands after it either way. A link that goes on
+ * with a heading or a label keeps it, and the caret stays in front of it.
  */
 function applyName(view: EditorView, completion: Completion, from: number, to: number): void {
-  const closed = view.state.doc.sliceString(to, Math.min(to + 2, view.state.doc.length)) === "]]";
-  const insert = closed ? completion.label : `${completion.label}]]`;
-  const caret = from + insert.length + (closed ? 2 : 0);
+  const line = view.state.doc.lineAt(to);
+  const { isClosed } = restOfName(line.text, to - line.from);
+  const isAtClose = isClosed && line.text.startsWith("]]", to - line.from);
+  const insert = isClosed ? completion.label : `${completion.label}]]`;
   view.dispatch({
     changes: { from, to, insert },
-    selection: { anchor: caret },
+    selection: { anchor: from + insert.length + (isAtClose ? 2 : 0) },
     userEvent: "input.complete",
   });
 }
