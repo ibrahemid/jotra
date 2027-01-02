@@ -390,17 +390,21 @@ export interface UnsavedText {
  * getter, so a caller reads the live document at the moment it asks.
  */
 export function peekUnsavedText(bufferId: string): UnsavedText | undefined {
+  return waitingText(bufferId) ?? lastFailedContent.get(bufferId);
+}
+
+/** The text queued or held for a note. No write of it carries newer text. */
+function waitingText(bufferId: string): UnsavedText | undefined {
   const queued = pendingContent.get(bufferId);
   const source = queued?.source ?? heldContent.get(bufferId);
-  if (source !== undefined) {
-    try {
-      return { content: materializeContent(source), generation: queued?.generation ?? null };
-    } catch {
-      // The live document is gone. Fall through to the failed text, which is
-      // a plain string and outlives the view.
-    }
+  if (source === undefined) return undefined;
+  try {
+    return { content: materializeContent(source), generation: queued?.generation ?? null };
+  } catch {
+    // The live document is gone. The failed text is a plain string and
+    // outlives the view.
+    return undefined;
   }
-  return lastFailedContent.get(bufferId);
 }
 
 /** [`peekUnsavedText`]'s text alone. */
@@ -426,7 +430,11 @@ export function collectUnsavedContent(): Array<{ id: string; content: string }> 
   ]);
   const notes: Array<{ id: string; content: string }> = [];
   for (const id of ids) {
-    const content = peekUnsavedContent(id) ?? inFlightContent.get(id)?.();
+    // A write still out carries newer text than one that failed before it.
+    const content =
+      waitingText(id)?.content ??
+      inFlightContent.get(id)?.() ??
+      lastFailedContent.get(id)?.content;
     if (content !== undefined) notes.push({ id, content });
   }
   return notes;

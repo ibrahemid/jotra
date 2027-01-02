@@ -90,4 +90,16 @@ describe("a write that never answers", () => {
 
     expect(collectUnsavedContent()).toEqual([{ id: "n-1", content: "text on a stalled share" }]);
   });
+
+  it("hands over its own text, not that of a write that failed before it", async () => {
+    mockedSave
+      .mockRejectedValueOnce(new Error("ERR_FILE_IN_USE: held"))
+      .mockImplementation(() => new Promise(() => {}));
+    debouncedSave("n-1", "typed", 0);
+    await vi.advanceTimersByTimeAsync(0);
+    debouncedSave("n-1", "typed since", 0);
+    void flushAutosave();
+
+    expect(collectUnsavedContent()).toEqual([{ id: "n-1", content: "typed since" }]);
+  });
 });
