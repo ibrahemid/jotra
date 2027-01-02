@@ -15,6 +15,10 @@ const MOUNT_TESTS = [
   "src/components/**/__tests__/**/*.{test,spec}.{ts,tsx}",
 ];
 
+// A release build serves the preview's diagrams this file, found by its name
+// (src-tauri/src/preview/mermaid_copies.rs).
+const MERMAID_RUNTIME = /\/mermaid\/dist\/mermaid\.min\.js$/;
+
 export default defineConfig({
   plugins: [solidPlugin()],
   clearScreen: false,
@@ -30,6 +34,12 @@ export default defineConfig({
       input: {
         main: fileURLToPath(new URL("./index.html", import.meta.url)),
         capture: fileURLToPath(new URL("./capture.html", import.meta.url)),
+      },
+      output: {
+        assetFileNames: ({ originalFileNames }) =>
+          originalFileNames.some((file) => MERMAID_RUNTIME.test(file))
+            ? "assets/mermaid.min.js"
+            : "assets/[name]-[hash].[ext]",
       },
     },
   },

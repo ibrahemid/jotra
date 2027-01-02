@@ -21,8 +21,15 @@
 //!    chrome-vs-document routing and traversal refusal. Those dispositions
 //!    are asserted via the debug-only request recorder against the real
 //!    `resolve()` pipeline.
+//!
+//! 4. **The Mermaid runtime is the app's own.** A release build serves the copy
+//!    in its embedded frontend and a dev build the vendored file
+//!    (`preview::mermaid_runtime`). A frontend that holds none serves nothing in
+//!    its place.
 
 use std::borrow::Cow;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 
 use jotra_core::preview::frames::disarm_frame_navigations;
 use jotra_core::preview::hints::neutralize_resource_hints;
@@ -30,10 +37,14 @@ use jotra_core::preview::{AssetScope, ContentRenderer, RenderRequest};
 use jotra_tauri_lib::preview::csp::build_document_csp;
 use jotra_tauri_lib::preview::embeds::IndexEmbeds;
 use jotra_tauri_lib::preview::handler::{chrome_asset, resolve, RenderedDoc};
+use jotra_tauri_lib::preview::mermaid_copies::BUNDLED;
+use jotra_tauri_lib::preview::mermaid_runtime::{for_app, for_build, read_bundled, vendored};
 use jotra_tauri_lib::preview::protocol::{
     clear_records, drain_records, Disposition, RefusalReason,
 };
 use jotra_tauri_lib::preview::renderers::{HtmlRenderer, MarkdownRenderer};
+use tauri::test::{mock_builder, mock_context, MockRuntime};
+use tauri::utils::assets::{AssetKey, AssetsIter, CspHash};
 
 // --- 1. What the document policy must always say --------------------------
 
@@ -392,4 +403,89 @@ fn a_note_embed_cannot_name_a_file_outside_the_notes_folder() {
     )
     .html;
     assert!(ok.contains("Note body."), "{ok}");
+}
+
+// --- The Mermaid runtime: the app's own copy, and nothing in its place -----
+
+const INDEX: &[u8] = b"<!doctype html><title>Jotra</title>";
+const RUNTIME: &[u8] = b"window.mermaid = {};";
+
+/// A frontend holding `files`, in place of the one a release build embeds.
+struct Frontend {
+    files: Vec<(&'static str, &'static [u8])>,
+    /// How many files were read out of it.
+    reads: Arc<AtomicUsize>,
+}
+
+impl tauri::Assets<MockRuntime> for Frontend {
+    fn get(&self, key: &AssetKey) -> Option<Cow<'_, [u8]>> {
+        let (_, bytes) = self.files.iter().find(|(path, _)| *path == key.as_ref())?;
+        self.reads.fetch_add(1, Ordering::SeqCst);
+        Some(Cow::Borrowed(bytes))
+    }
+
+    fn iter(&self) -> Box<AssetsIter<'_>> {
+        Box::new(
+            self.files
+                .iter()
+                .map(|(path, bytes)| (Cow::Borrowed(*path), Cow::Borrowed(*bytes))),
+        )
+    }
+
+    fn csp_hashes(&self, _html: &AssetKey) -> Box<dyn Iterator<Item = CspHash<'_>> + '_> {
+        Box::new(std::iter::empty())
+    }
+}
+
+/// An app whose frontend holds `files`, and the count of its reads.
+fn app_with_frontend(
+    files: &[(&'static str, &'static [u8])],
+) -> (tauri::App<MockRuntime>, Arc<AtomicUsize>) {
+    let reads = Arc::new(AtomicUsize::new(0));
+    let frontend = Frontend {
+        files: files.to_vec(),
+        reads: Arc::clone(&reads),
+    };
+    let app = mock_builder()
+        .build(mock_context(frontend))
+        .expect("mock app");
+    (app, reads)
+}
+
+/// What each kind of build serves. Both are asked for in one test, since the
+/// runtime read out of a frontend is kept for the life of the process.
+#[test]
+fn a_release_build_serves_its_own_frontends_runtime_and_a_dev_build_the_vendored_one() {
+    let (app, reads) = app_with_frontend(&[("/index.html", INDEX), (BUNDLED, RUNTIME)]);
+    let reads = || reads.load(Ordering::SeqCst);
+
+    let dev = for_build(true, app.handle());
+    assert!(dev == vendored(), "a dev build serves another runtime");
+    assert_eq!(reads(), 0, "a dev build read its frontend");
+
+    let release = for_build(false, app.handle()).expect("the frontend holds the runtime");
+    let again = for_build(false, app.handle()).expect("the frontend holds the runtime");
+    assert!(release == RUNTIME, "a release build serves another runtime");
+    assert!(std::ptr::eq(release, again), "a request copied the runtime");
+    assert_eq!(reads(), 1);
+
+    let own = if cfg!(dev) { dev } else { Some(release) };
+    assert!(
+        for_app(app.handle()) == own,
+        "the app serves the other kind of build's runtime"
+    );
+}
+
+/// Tauri answers a path the frontend does not hold with its index page, which
+/// must never be served as the runtime.
+#[test]
+fn a_frontend_without_the_runtime_answers_nothing_in_its_place() {
+    let (app, _) = app_with_frontend(&[("/index.html", INDEX)]);
+    let fallback = app
+        .asset_resolver()
+        .get(BUNDLED.to_string())
+        .expect("the index page");
+    assert_eq!(fallback.bytes, INDEX);
+
+    assert_eq!(read_bundled(app.handle()), None);
 }

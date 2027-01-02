@@ -41,6 +41,7 @@ use tauri::{Manager, Runtime, UriSchemeContext, UriSchemeResponder};
 use tracing::{error, warn};
 
 use super::csp::{build_chrome_csp, build_document_csp};
+use super::mermaid_runtime;
 use super::protocol::{parse, record, Disposition, PreviewScope, RefusalReason, RequestRecord};
 use crate::poison::recover_poison;
 use crate::state::AppState;
@@ -261,9 +262,10 @@ pub type Header = (&'static str, String);
 pub struct ResolvedResponse {
     /// HTTP status code.
     pub status: u16,
-    /// Body bytes. Static assets (the chrome / `_assets` runtimes) borrow
-    /// straight from the binary so a multi-MB runtime is served without a
-    /// per-request copy on the live-render path; rendered documents own theirs.
+    /// Body bytes. Static assets (the chrome / `_assets` runtimes) are
+    /// borrowed for the life of the process, so a multi-MB runtime is served
+    /// without a per-request copy on the live-render path; rendered documents
+    /// own theirs.
     pub body: Cow<'static, [u8]>,
     /// Headers, including Content-Type, the CSP, and nosniff.
     pub headers: Vec<Header>,
@@ -303,8 +305,8 @@ impl ResolvedResponse {
 ///
 /// The route is split out from [`resolve`] because it is the one response
 /// that reads a file off disk: everything else is served from the render
-/// cache or from bytes compiled into the binary. `is_dataless` is injected
-/// so the no-read rule for a provider placeholder is testable without one.
+/// cache or the bundled asset table. `is_dataless` is injected so the no-read
+/// rule for a provider placeholder is testable without one.
 pub fn resolve_with_assets(
     url: &str,
     scripts_enabled: bool,
@@ -641,9 +643,24 @@ pub fn chrome_mime(path: &str) -> &'static str {
     }
 }
 
-/// The bundled chrome asset table. Phase 2 ships the fallback stylesheet;
-/// later phases add the Mermaid / KaTeX / PDF.js runtimes.
+/// Answers the Mermaid runtime's bytes, `None` when there are none to serve
+/// ([`mermaid_runtime`]).
+pub type MermaidReader<'a> = &'a dyn Fn() -> Option<&'static [u8]>;
+
+/// The bundled chrome asset table: the fallback stylesheet and its tokens, the
+/// preview bridge, and the Mermaid and KaTeX runtimes. For a caller with no
+/// app, such as a test or the engine probe; [`serve`] reads the Mermaid
+/// runtime out of the app.
 pub fn chrome_asset(path: &str) -> Option<(&'static [u8], &'static str)> {
+    chrome_asset_with(path, &mermaid_runtime::vendored)
+}
+
+/// [`chrome_asset`] with the Mermaid runtime read by `mermaid`, which is called
+/// for that runtime's own route alone.
+fn chrome_asset_with(
+    path: &str,
+    mermaid: MermaidReader<'_>,
+) -> Option<(&'static [u8], &'static str)> {
     match path {
         "preview-base.css" => Some((
             include_bytes!("../../assets/preview-base.css"),
@@ -666,10 +683,7 @@ pub fn chrome_asset(path: &str) -> Option<(&'static [u8], &'static str)> {
             chrome_mime("bridge.js"),
         )),
         // L5 — bundled offline Mermaid runtime (single-file IIFE).
-        "mermaid/mermaid.min.js" => Some((
-            include_bytes!("../../assets/mermaid/mermaid.min.js"),
-            chrome_mime("mermaid.min.js"),
-        )),
+        "mermaid/mermaid.min.js" => mermaid().map(|bytes| (bytes, chrome_mime("mermaid.min.js"))),
         // First-party Mermaid init, served same-origin so it runs under
         // script-src 'self' when the document is not opted in to run scripts.
         "mermaid/init.js" => Some((
@@ -715,10 +729,11 @@ pub fn serve<R: Runtime>(
     tauri::async_runtime::spawn_blocking(move || {
         responder.respond(respond_contained(|| {
             let state = app.state::<AppState>();
-            let resolved = resolve_cached(
+            let resolved = resolve_cached_with(
                 &url,
                 &state.preview_render_cache,
                 &jotra_storage::notes_index::is_dataless,
+                &|| mermaid_runtime::for_app(&app),
             );
             record(record_for(&url, &resolved));
             resolved
@@ -746,6 +761,16 @@ pub fn resolve_cached(
     cache: &RenderCache,
     is_dataless: &dyn Fn(&Path) -> bool,
 ) -> ResolvedResponse {
+    resolve_cached_with(url, cache, is_dataless, &mermaid_runtime::vendored)
+}
+
+/// [`resolve_cached`] with the Mermaid runtime read by `mermaid`.
+fn resolve_cached_with(
+    url: &str,
+    cache: &RenderCache,
+    is_dataless: &dyn Fn(&Path) -> bool,
+    mermaid: MermaidReader<'_>,
+) -> ResolvedResponse {
     let scripts_enabled = document_scripts_enabled(url, cache);
     resolve_with_scopes(
         url,
@@ -753,7 +778,7 @@ pub fn resolve_cached(
         &|id| cache.get(id),
         &|id| cache.scope(id),
         &|key, id| cache.remote_image(key, id),
-        chrome_asset,
+        |path| chrome_asset_with(path, mermaid),
         is_dataless,
     )
 }
@@ -1310,6 +1335,66 @@ mod tests {
         assert!(!cache.scripts_enabled("on"));
         assert_eq!(csp_of(&served), build_document_csp(false));
         assert_eq!(served.body.as_ref(), b"<p>on</p>");
+    }
+
+    const MERMAID_ROUTE: &str = "jotra-preview://document/_assets/mermaid/mermaid.min.js";
+
+    #[test]
+    fn the_mermaid_route_serves_the_bytes_its_reader_gives() {
+        let served = resolve_cached_with(
+            MERMAID_ROUTE,
+            &RenderCache::new(),
+            &|_: &Path| false,
+            &|| Some(b"window.mermaid = {};"),
+        );
+        assert_eq!(served.status, 200);
+        assert_eq!(served.body.as_ref(), b"window.mermaid = {};");
+        assert!(
+            matches!(served.body, Cow::Borrowed(_)),
+            "a request copied the runtime"
+        );
+        assert!(served
+            .headers
+            .iter()
+            .any(|(k, v)| *k == "Content-Type" && v.starts_with("application/javascript")));
+    }
+
+    #[test]
+    fn a_build_that_holds_no_mermaid_runtime_answers_404() {
+        let served = resolve_cached_with(
+            MERMAID_ROUTE,
+            &RenderCache::new(),
+            &|_: &Path| false,
+            &|| None,
+        );
+        assert_eq!(served.status, 404);
+        assert_eq!(served.body.as_ref(), b"not found");
+    }
+
+    #[test]
+    fn only_the_mermaid_route_reads_the_runtime() {
+        let cache = RenderCache::new();
+        cache.put("buf-1", doc("<p>x</p>"));
+        let reads = std::cell::Cell::new(0);
+        let status = |url: &str| {
+            resolve_cached_with(url, &cache, &|_: &Path| false, &|| {
+                reads.set(reads.get() + 1);
+                None
+            })
+            .status
+        };
+        for url in [
+            "jotra-preview://document/buf-1",
+            "jotra-preview://document/_assets/mermaid/init.js",
+            "jotra-preview://document/_assets/preview/bridge.js",
+            "jotra-preview://document/_assets/katex/katex.min.js",
+            "jotra-preview://chrome/preview-base.css",
+        ] {
+            assert_eq!(status(url), 200, "{url}");
+        }
+        assert_eq!(reads.get(), 0);
+        assert_eq!(status(MERMAID_ROUTE), 404);
+        assert_eq!(reads.get(), 1);
     }
 
     #[test]
