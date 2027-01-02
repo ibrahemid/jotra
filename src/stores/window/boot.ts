@@ -340,7 +340,10 @@ export function createBootPlan(win: WindowState, shell: BootShell): BootPlan {
       // Only the Windows and Linux titlebars read maximized(); on macOS this
       // would be an IPC round-trip per resize feeding a signal nothing renders.
       if (!IS_MAC) off.push(await osWindowStore.installMaximizeSync());
-      off.push(await osWindowStore.installGeometryPersistence());
+      // The config file's absence is what has the next launch ask its question
+      // again (ADR-041 section 3), so a window moved or closed under the
+      // question writes nothing.
+      off.push(await osWindowStore.installGeometryPersistence(firstRunStore.isAnswered));
       const lastWrites = [
         () => osWindowStore.flushGeometry(),
         () => configStore.flushPending(),

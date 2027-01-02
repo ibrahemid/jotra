@@ -19,6 +19,7 @@ const mocks = vi.hoisted(() => ({
 
 vi.mock("../../services/tauri", () => ({
   firstRunState: mocks.firstRunState,
+  finishFirstRun: vi.fn().mockResolvedValue(null),
   dismissFirstRunHint: mocks.dismissFirstRunHint,
   autoRetitleNote: mocks.autoRetitleNote,
   listActiveBuffers: mocks.listActiveBuffers,
@@ -113,6 +114,8 @@ describe("the first launch's one line", () => {
 
   it("shows the line once, takes it away on the first keystroke, and does not bring it back", async () => {
     await firstRunStore.load();
+    firstRunStore.continueFormat();
+    await firstRunStore.continueApps();
     const first = mount();
     await waitFor(() =>
       expect(first.container.querySelector(".first-run-hint")?.textContent).toBe(

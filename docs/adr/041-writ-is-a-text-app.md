@@ -97,7 +97,8 @@ choice as `[files] default_extension`, writes the config, and opens the first
 file, an untitled file in the chosen format. Nothing is written until Continue,
 so a person who quits on the screen is asked again next launch, and a person
 whose config exists is never asked. The line under the cursor from ADR-039
-section 4 stays and is dismissed the same way.
+section 4 stays and is dismissed the same way. A key pressed on the screen does
+not count, and the first save takes the line away when no key did.
 
 Today's File is no longer the first file. It stays in the File menu and mints
 its dated name in the chosen format. Settings, Files, carries the same choice

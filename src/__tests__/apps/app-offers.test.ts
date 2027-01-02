@@ -54,6 +54,7 @@ vi.mock("../../stores/global/index-cache", () => ({
 
 import { configStore } from "../../stores/global/config";
 import { offerAppsInContext } from "../../commands/app-offers";
+import { firstRunStore } from "../../stores/global/first-run";
 import { dismissToast, runToastAction, toasts } from "../../stores/global/notifications";
 
 const NONE: Facts = { links: [], tags: [], headings: [], properties: [] };
@@ -150,6 +151,21 @@ describe("an offer", () => {
     watch();
     open("/notes/a.md", TAGGED);
     expect(lines()).toEqual([]);
+  });
+});
+
+// The setup screen lists the apps itself, and the record an offer writes would
+// end a first launch before its question is answered.
+describe("while the setup screen is up", () => {
+  it("waits, and is made once the screen is gone", () => {
+    firstRunStore.showSetup();
+    watch();
+    open("/notes/a.md", TAGGED);
+    expect(lines()).toEqual([]);
+    expect(h.updateConfig).not.toHaveBeenCalled();
+
+    firstRunStore.cancelApps();
+    expect(lines()).toEqual(["This file has tags. Tags lists them in the sidebar."]);
   });
 });
 

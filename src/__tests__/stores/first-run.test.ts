@@ -19,6 +19,7 @@ vi.mock("../../services/tauri", () => ({
   renameNote: vi.fn(),
   renameNoteWithLinks: vi.fn(),
   getBuffer: vi.fn(),
+  saveBufferContent: vi.fn().mockResolvedValue(undefined),
   previewClose: vi.fn().mockResolvedValue(undefined),
   getConfig: vi.fn(),
   updateConfig: vi.fn().mockResolvedValue(undefined),
@@ -134,6 +135,38 @@ describe("what the first launch asks", () => {
     );
   });
 
+  // The settings are saved before the first file is made, so a file that could
+  // not be made says so about Jotra's own folder.
+  it("names Jotra's folder when the first file could not be made", async () => {
+    const said = async (error: unknown) => {
+      const first = store();
+      await first.load();
+      first.continueFormat();
+      mocks.finishFirstRun.mockRejectedValueOnce(error);
+      await first.continueApps();
+      return first.failure();
+    };
+    const folder =
+      "Could not finish the setup. Jotra cannot write to its folder. Press Continue to try again.";
+
+    for (const code of ["ERR_PERMISSION_DENIED", "ERR_FOLDER_NOT_WRITABLE", "ERR_READ_ONLY_DESTINATION"]) {
+      expect(await said(`ERR_FIRST_FILE: ${code}: the folder is not writable`), code).toBe(folder);
+    }
+    expect(await said(new Error("ERR_FIRST_FILE: ERR_FOLDER_NOT_WRITABLE"))).toBe(folder);
+    expect(await said("ERR_FIRST_FILE: ERR_DISK_FULL: No space left on device (os error 28)")).toBe(
+      "Could not finish the setup. The disk is full. Press Continue to try again.",
+    );
+    expect(await said("ERR_FIRST_FILE: ERR_WRITE_TIMED_OUT: no answer in 10s")).toBe(
+      "Could not finish the setup. The disk stopped responding. Press Continue to try again.",
+    );
+    expect(await said("ERR_FIRST_FILE: There is already a file called Untitled.md.")).toBe(
+      "Could not finish the setup. There is already a file called Untitled.md. Press Continue to try again.",
+    );
+    expect(await said("ERR_FIRST_FILE: database error: locked")).toBe(
+      "Could not finish the setup. Press Continue to try again.",
+    );
+  });
+
   it("clears the failure line once a later Continue lands", async () => {
     const first = store();
     await first.load();
@@ -148,6 +181,97 @@ describe("what the first launch asks", () => {
 
     expect(first.failure()).toBeNull();
     expect(first.step()).toBeNull();
+  });
+});
+
+// The config file's absence is what has the next launch ask again, so a person
+// who quits on the setup screen must leave none behind.
+describe("the config file while the first launch asks", () => {
+  beforeEach(() => {
+    mocks.firstRunState.mockReset().mockResolvedValue({
+      first_run: true,
+      hint_dismissed: false,
+      file_manager: "Finder",
+    });
+    mocks.finishFirstRun.mockReset().mockResolvedValue(null);
+    mocks.dismissFirstRunHint.mockReset().mockResolvedValue(undefined);
+    mocks.autoRetitleNote.mockReset().mockResolvedValue({ kind: "skipped" });
+  });
+
+  it("takes no key pressed on the setup screen for the line behind it", async () => {
+    const first = store();
+    await first.load();
+
+    first.dismissHint();
+    first.continueFormat();
+    first.dismissHint();
+    expect(first.showHint()).toBe(true);
+    expect(mocks.dismissFirstRunHint).not.toHaveBeenCalled();
+    expect(configStore.config().first_run.hint_dismissed).toBe(false);
+
+    await first.continueApps();
+    first.dismissHint();
+    expect(first.showHint()).toBe(false);
+    expect(mocks.dismissFirstRunHint).toHaveBeenCalledTimes(1);
+    expect(configStore.config().first_run.hint_dismissed).toBe(true);
+  });
+
+  // Text can come without a key the app sees: pasted with the mouse, dictated.
+  it("takes the line away with the first save when no key did", async () => {
+    vi.resetModules();
+    const { firstRunStore, watchSavesForRetitle } = await import("../../stores/global/first-run");
+    const { saveNow } = await import("../../services/autosave");
+    const stop = watchSavesForRetitle();
+    await firstRunStore.load();
+    firstRunStore.dismissHint();
+    firstRunStore.continueFormat();
+    await firstRunStore.continueApps();
+    expect(firstRunStore.showHint()).toBe(true);
+
+    await saveNow(DOC.id, "typed");
+    expect(firstRunStore.showHint()).toBe(false);
+    expect(mocks.dismissFirstRunHint).toHaveBeenCalledTimes(1);
+    stop();
+  });
+
+  it("may not be written before the launch is read, nor until the answer is", async () => {
+    const first = store();
+    expect(first.isAnswered(), "not read yet").toBe(false);
+    await first.load();
+    expect(first.isAnswered(), "the format step").toBe(false);
+    first.continueFormat();
+    expect(first.isAnswered(), "the Apps step").toBe(false);
+
+    let land!: (doc: BufferDocument | null) => void;
+    mocks.finishFirstRun.mockReturnValueOnce(
+      new Promise<BufferDocument | null>((resolve) => (land = resolve)),
+    );
+    const finishing = first.continueApps();
+    expect(first.isAnswered(), "the answer is on its way").toBe(false);
+    land(null);
+    await finishing;
+    expect(first.isAnswered(), "answered").toBe(true);
+
+    first.showSetup();
+    expect(first.step()).toBe("format");
+    expect(first.isAnswered(), "a setup opened again").toBe(true);
+  });
+
+  it("may be written on a launch that asks nothing", async () => {
+    mocks.firstRunState.mockResolvedValue({
+      first_run: false,
+      hint_dismissed: false,
+      file_manager: "Finder",
+    });
+    const later = store();
+    await later.load();
+    expect(later.isAnswered()).toBe(true);
+
+    mocks.firstRunState.mockRejectedValue(new Error("no IPC"));
+    const unread = store();
+    await unread.load();
+    expect(unread.step()).toBeNull();
+    expect(unread.isAnswered()).toBe(true);
   });
 });
 

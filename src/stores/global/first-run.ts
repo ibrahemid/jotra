@@ -29,24 +29,37 @@ export function offerText(title: string): string {
   return `Rename this file to "${title}"?`;
 }
 
-// Why the settings could not be written, by the code the write failed with
+// Why the setup could not be written, by the code the write failed with
 // (src-tauri/src/commands/buffer.rs).
-const SETUP_REASONS: Record<string, string> = {
-  ERR_PERMISSION_DENIED: "Jotra cannot write to its settings folder.",
-  ERR_FOLDER_NOT_WRITABLE: "Jotra cannot write to its settings folder.",
-  ERR_READ_ONLY_DESTINATION: "Jotra cannot write to its settings folder.",
+const UNWRITABLE_FOLDER: ReadonlySet<string> = new Set([
+  "ERR_PERMISSION_DENIED",
+  "ERR_FOLDER_NOT_WRITABLE",
+  "ERR_READ_ONLY_DESTINATION",
+]);
+const DISK_REASONS: Record<string, string> = {
   ERR_DISK_FULL: "The disk is full.",
   ERR_WRITE_TIMED_OUT: "The disk stopped responding.",
 };
 
 const LEADING_CODE = /^(ERR_[A-Z_]+)(?::|$)/;
 
+/** What a failure carries in front of its own message when the settings were
+ * saved and the first file could not be made (src-tauri/src/first_run.rs). */
+const FIRST_FILE = /^ERR_FIRST_FILE:\s*/;
+
+function setupReason(text: string, folder: string): string | null {
+  const code = LEADING_CODE.exec(text)?.[1];
+  if (code === undefined) return userErrorText(text);
+  if (UNWRITABLE_FOLDER.has(code)) return `Jotra cannot write to ${folder}.`;
+  return DISK_REASONS[code] ?? null;
+}
+
 /** The line under Continue when a first launch could not finish. The reason
  * is the one its code names, or the one Rust wrote for a person. */
 function setupFailureText(error: unknown): string {
   const raw = (error instanceof Error ? error.message : String(error ?? "")).trim();
-  const code = LEADING_CODE.exec(raw)?.[1];
-  const reason = code === undefined ? userErrorText(error) : (SETUP_REASONS[code] ?? null);
+  const text = raw.replace(FIRST_FILE, "");
+  const reason = setupReason(text, text === raw ? "its settings folder" : "its folder");
   const said = reason === null ? "" : ` ${reason}`;
   return `Could not finish the setup.${said} Press Continue to try again.`;
 }
@@ -71,6 +84,7 @@ export function createFirstRunStore() {
   // its last Continue writes the format too. A revisit of the Apps step alone
   // never touches the format.
   const [revisitingFormat, setRevisitingFormat] = createSignal(false);
+  const [isRead, setIsRead] = createSignal(false);
   let loaded = false;
   const asked = new Set<string>();
 
@@ -86,7 +100,19 @@ export function createFirstRunStore() {
       if (state.first_run) setStep("format");
     } catch {
       setShowHint(false);
+    } finally {
+      setIsRead(true);
     }
+  }
+
+  /**
+   * Whether the launch has been read and its question, if it asks one, is
+   * answered. The config file's absence is what has the next launch ask again
+   * (ADR-041 section 3), so nothing may write the file before then. A setup
+   * opened again asks over a file that is there.
+   */
+  function isAnswered(): boolean {
+    return isRead() && (step() === null || revisiting());
   }
 
   /** The format step's Continue: on to the Apps step, writing nothing yet, so
@@ -237,9 +263,10 @@ export function createFirstRunStore() {
 
   // The line goes on the first keystroke and stays gone. The signal drops
   // first: a line still on screen while Jotra writes the config reads as a
-  // keystroke that did nothing.
+  // keystroke that did nothing. A key pressed on the setup screen is not about
+  // the line behind it, and recording it would write the config too early.
   function dismissHint(): void {
-    if (!showHint()) return;
+    if (!showHint() || !isAnswered()) return;
     setShowHint(false);
     configStore.noteFirstRunHintDismissed();
     api.dismissFirstRunHint().catch(() => logFailure("the first-run line could not be recorded"));
@@ -311,6 +338,7 @@ export function createFirstRunStore() {
     fileManager,
     offer,
     load,
+    isAnswered,
     dismissHint,
     offerRetitle,
     acceptOffer,
@@ -321,7 +349,8 @@ export function createFirstRunStore() {
 export const firstRunStore = createRoot(createFirstRunStore);
 
 /**
- * Asks about the note's name each time a save lands.
+ * Asks about the note's name each time a save lands, and takes the first
+ * launch's line away with the first one when no key did.
  *
  * A save is the moment the first line has stopped moving, which is when the
  * name it would mint is worth acting on; a keystroke is not. Rust answers
@@ -330,6 +359,7 @@ export const firstRunStore = createRoot(createFirstRunStore);
  */
 export function watchSavesForRetitle(): () => void {
   return onAutosaveSuccess((id) => {
+    firstRunStore.dismissHint();
     firstRunStore.offerRetitle(id).catch(() => logFailure("the note could not be renamed"));
   });
 }
