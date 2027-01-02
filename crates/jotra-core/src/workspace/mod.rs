@@ -19,6 +19,9 @@ pub struct WorkspaceEntry {
     pub path: String,
     /// Whether this entry is a directory.
     pub is_dir: bool,
+    /// Whether this entry is a symbolic link, or a junction on Windows. `path`
+    /// is then the link's own and `is_dir` says what it points at.
+    pub is_link: bool,
     /// Set when the name says a sync client, or Jotra itself, kept a second
     /// copy of another file here. Such a file is listed like any other and
     /// carries the flag with it; hiding it would hide the only copy of text
@@ -39,7 +42,16 @@ impl WorkspaceEntry {
             name,
             path,
             is_dir,
+            is_link: false,
             conflict_copy,
+        }
+    }
+
+    /// The same entry, listed as a link ([`WorkspaceEntry::is_link`]).
+    pub fn as_link(self) -> Self {
+        Self {
+            is_link: true,
+            ..self
         }
     }
 }
@@ -52,6 +64,9 @@ impl WorkspaceEntry {
 /// that something is missing.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct DirListing {
+    /// The folder listed, resolved and spelled as the paths of its entries are.
+    /// A folder asked for through a link is the one the link points at.
+    pub dir: String,
     /// The entries, in [`sort_entries`] order.
     pub entries: Vec<WorkspaceEntry>,
     /// Entries left out because they could not be read.
@@ -67,11 +82,12 @@ pub struct DirListing {
 pub const MAX_UNREADABLE_NAMES: usize = 50;
 
 impl DirListing {
-    /// A listing of `entries` with `unreadable` entries left out, sorted for
-    /// display.
-    pub fn new(mut entries: Vec<WorkspaceEntry>, unreadable: u32) -> Self {
+    /// A listing of `dir`: its `entries`, sorted for display, with `unreadable`
+    /// entries left out.
+    pub fn new(dir: String, mut entries: Vec<WorkspaceEntry>, unreadable: u32) -> Self {
         sort_entries(&mut entries);
         Self {
+            dir,
             entries,
             unreadable,
             unreadable_names: Vec::new(),
@@ -135,9 +151,10 @@ const DEFAULT_IGNORES: &[&str] = &[
 ///
 /// Every entry is a file nobody wrote on purpose: a half-downloaded browser
 /// file, a placeholder standing in for a file the provider has not fetched, an
-/// editor swap or backup file, or the temp file `write_atomic` renames into
-/// place. A conflict copy is deliberately not here: it holds text somebody
-/// wrote, so it is listed and flagged instead ([`is_conflict_copy`]).
+/// editor swap or backup file, the attributes a Mac keeps beside a file, or the
+/// temp file `write_atomic` renames into place. A conflict copy is deliberately
+/// not here: it holds text somebody wrote, so it is listed and flagged instead
+/// ([`is_conflict_copy`]).
 const IGNORE_GLOBS: &[&str] = &[
     // Obsidian's key map, which sits beside the notes rather than in
     // `.obsidian`.
@@ -156,6 +173,8 @@ const IGNORE_GLOBS: &[&str] = &[
     ".*.sw?",
     // Emacs and friends: a backup of the file next to it.
     "*~",
+    // What a Mac writes beside a file on exFAT or FAT32 to keep its attributes.
+    "._*",
     // The temp file `write_atomic` creates beside its target. The first is
     // Jotra's own, named from `TEMP_FILE_PREFIX`; the other two are the shapes
     // other tools leave behind.
@@ -190,15 +209,74 @@ const NOTES_IGNORED_NAMES: &[&str] = &[
     ".DS_Store",
 ];
 
-/// Returns `true` if `name` is in the default ignore set and should be
-/// excluded from workspace directory listings.
+/// Returns `true` when `name` is the folder an operating system keeps trashed
+/// files in at the root of a drive: `.Trashes` on a Mac, `.Trash` and
+/// `.Trash-<uid>` on Linux, `$RECYCLE.BIN` on Windows. ASCII case is folded, as
+/// those drives mostly do.
+///
+/// A drive opened as the folder holds one, and what is in it was thrown away.
+pub fn is_system_trash_name(name: &str) -> bool {
+    const SHARED_NAMES: [&str; 3] = [".Trash", ".Trashes", "$RECYCLE.BIN"];
+    const PER_USER_PREFIX: &str = ".Trash-";
+
+    let is_per_user = starts_with_folding_case(name, PER_USER_PREFIX)
+        && name.len() > PER_USER_PREFIX.len()
+        && name
+            .bytes()
+            .skip(PER_USER_PREFIX.len())
+            .all(|byte| byte.is_ascii_digit());
+    is_per_user
+        || SHARED_NAMES
+            .iter()
+            .any(|known| name.eq_ignore_ascii_case(known))
+}
+
+/// Returns `true` when `name` is one a folder opened as the workspace leaves out
+/// whatever any git ignore says: a [`DEFAULT_IGNORES`] name, or the folder a
+/// system keeps trashed files in ([`is_system_trash_name`]).
+///
+/// The workspace search walk in `jotra-storage` asks this of every entry beside
+/// the git ignore sources, so the file-name index and the text search apply one
+/// union of the two (ADR-026). Other hidden names, `.env` among them, are
+/// searched unless git ignores them.
+///
+/// The set also carries the folders a notes folder imported from another tool
+/// or synced by another client leaves behind: `.obsidian`, `.trash`,
+/// `.stfolder` and `.stversions`. The notes folder has its own, shorter list
+/// ([`is_notes_ignored_name`]).
 pub fn is_ignored(name: &str) -> bool {
-    DEFAULT_IGNORES.contains(&name)
+    DEFAULT_IGNORES.contains(&name) || is_system_trash_name(name)
+}
+
+/// The folders a file put there was thrown away in, beside a system's own trash
+/// ([`is_system_trash_name`]): Obsidian's, and the one Syncthing keeps a file in
+/// that another computer deleted.
+const TRASH_FOLDER_NAMES: [&str; 2] = [".trash", ".stversions"];
+
+/// Returns `true` when a file that left `from` was thrown away where `to` is: a
+/// folder on the way to `to`, below the one both paths share, is a trash. A
+/// file that was in the trash already only moved about in it.
+pub fn is_thrown_away(from: &Path, to: &Path) -> bool {
+    let shared = from
+        .components()
+        .zip(to.components())
+        .take_while(|(left, right)| left == right)
+        .count();
+    let Some(folder) = to.parent() else {
+        return false;
+    };
+    folder.components().skip(shared).any(|component| {
+        let name = component.as_os_str().to_string_lossy();
+        is_system_trash_name(&name)
+            || TRASH_FOLDER_NAMES
+                .iter()
+                .any(|known| name.eq_ignore_ascii_case(known))
+    })
 }
 
 /// Returns `true` when a file or directory called `name` is one the workspace
-/// tree and the watched inbox never list: a [`DEFAULT_IGNORES`] name, or a
-/// temp-file name ([`is_temp_file_name`]).
+/// tree and the watched inbox never list: an ignored name ([`is_ignored`]), or
+/// a temp-file name ([`is_temp_file_name`]).
 ///
 /// The notes folder asks [`is_notes_ignored_name`] instead, which leaves the
 /// build-directory names out.
@@ -207,6 +285,17 @@ pub fn is_ignored(name: &str) -> bool {
 /// and a `.CRDOWNLOAD` is the same file as a `.crdownload`.
 pub fn is_ignored_name(name: &str) -> bool {
     is_ignored(name) || is_temp_file_name(name)
+}
+
+/// The start of the name of the file a Mac writes beside another on exFAT or
+/// FAT32 to keep its attributes.
+const MAC_ATTRIBUTES_PREFIX: &str = "._";
+
+/// Returns `true` when a file called `name` holds the attributes a Mac keeps
+/// beside another file: bytes under that file's own name, which a search by
+/// name would list twice.
+pub fn is_mac_attributes_name(name: &str) -> bool {
+    name.starts_with(MAC_ATTRIBUTES_PREFIX)
 }
 
 /// Returns `true` when `name` matches one of [`IGNORE_GLOBS`]: a file nobody
@@ -228,13 +317,14 @@ fn starts_with_folding_case(name: &str, prefix: &str) -> bool {
 
 /// Returns `true` when a file or directory called `name` inside the notes
 /// folder is one Jotra never lists, indexes or reports a change for: one of
-/// [`NOTES_IGNORED_NAMES`], or a temp-file name ([`is_temp_file_name`]).
+/// [`NOTES_IGNORED_NAMES`], the folder a system keeps trashed files in
+/// ([`is_system_trash_name`]), or a temp-file name ([`is_temp_file_name`]).
 ///
 /// This is the one answer the notes index walk, the notes watcher and the
 /// listing a connected program reads share, so a note that is visible in one
 /// is visible in all of them (ADR-028 sections 6 and 7).
 pub fn is_notes_ignored_name(name: &str) -> bool {
-    NOTES_IGNORED_NAMES.contains(&name) || is_temp_file_name(name)
+    NOTES_IGNORED_NAMES.contains(&name) || is_system_trash_name(name) || is_temp_file_name(name)
 }
 
 /// Returns `true` when any component of `path` below `root` is a name
@@ -316,9 +406,9 @@ fn glob_matches(pattern: &str, name: &str) -> bool {
 /// Two producers are recognised: a sync client's
 /// `<stem>.sync-conflict-<date>-<time>-<device>.<ext>`, and Jotra's own
 /// `<stem> (conflict YYYY-MM-DD HH.MM.SS).<ext>` from
-/// [`crate::notes::conflict_file_name`]. Both are matched on the timestamp that
-/// follows the marker, so a note somebody named `merge (conflict notes).md`
-/// stays an ordinary note.
+/// [`crate::notes::conflict_file_name`], counted when two were made in one
+/// second. Both are matched on the timestamp that follows the marker, so a note
+/// somebody named `merge (conflict notes).md` stays an ordinary note.
 pub fn is_conflict_copy(name: &str) -> Option<ConflictCopyKind> {
     if let Some(rest) = name.split_once(".sync-conflict-").map(|(_, rest)| rest) {
         if has_sync_client_stamp(rest) {
@@ -327,6 +417,7 @@ pub fn is_conflict_copy(name: &str) -> Option<ConflictCopyKind> {
     }
     if let Some((_, rest)) = name.rsplit_once(" (conflict ") {
         if let Some((stamp, after)) = rest.split_once(')') {
+            let after = without_counter(after);
             if is_jotra_stamp(stamp) && (after.is_empty() || after.starts_with('.')) {
                 return Some(ConflictCopyKind::Jotra);
             }
@@ -357,20 +448,18 @@ fn is_jotra_stamp(stamp: &str) -> bool {
             })
 }
 
-/// The directory names Jotra ignores by default, independent of any git ignore
-/// configuration. The workspace search walker (in `jotra-storage`) hands these
-/// to a `filter_entry` closure on the walk builder, so the name index and the
-/// content grep apply the same union of Jotra ignores and gitignore (ADR-026).
-/// `.git` is part of the set and is therefore always excluded even though
-/// hidden files are otherwise included in search.
-///
-/// The set also carries the folders a note folder imported from another tool
-/// or synced by another client leaves behind — `.obsidian`, `.trash`,
-/// `.stfolder`, `.stversions` — so the workspace tree and the workspace walk
-/// skip them too. The notes folder has its own, shorter list
-/// ([`is_notes_ignored_name`]).
-pub fn default_ignored_dirs() -> &'static [&'static str] {
-    DEFAULT_IGNORES
+/// What follows the stamp in a copy's name, without the `-2` that
+/// [`crate::notes::dedupe_file_name`] puts after the stamp of a second one.
+fn without_counter(after: &str) -> &str {
+    let Some(counted) = after.strip_prefix('-') else {
+        return after;
+    };
+    let rest = counted.trim_start_matches(|c: char| c.is_ascii_digit());
+    if rest.len() == counted.len() {
+        after
+    } else {
+        rest
+    }
 }
 
 /// Returns `true` when any component of `path` below `root` matches the
@@ -438,16 +527,14 @@ mod tests {
     }
 
     #[test]
-    fn default_ignored_dirs_carries_the_jotra_side_of_the_union() {
-        let dirs = default_ignored_dirs();
+    fn is_ignored_carries_the_jotra_side_of_the_union() {
         // `.git` is always excluded; the common heavy build/dep dirs too.
-        assert!(dirs.contains(&".git"));
-        assert!(dirs.contains(&"node_modules"));
-        assert!(dirs.contains(&"target"));
+        assert!(is_ignored(".git"));
+        assert!(is_ignored("node_modules"));
+        assert!(is_ignored("target"));
         // Dotfiles are included in search (ADR-026): a plain `.env` is not a
         // Jotra default ignore, so only gitignore can exclude it. This is the
         // seam where the union's git half does the work.
-        assert!(!dirs.contains(&".env"));
         assert!(!is_ignored(".env"));
         assert!(!is_ignored(".github"));
     }
@@ -480,7 +567,6 @@ mod tests {
         // A folder imported from another editor carries its settings folder.
         // Both policies skip it: the workspace one and the notes one.
         assert!(is_ignored(".obsidian"));
-        assert!(default_ignored_dirs().contains(&".obsidian"));
         assert!(path_has_ignored_component(
             Path::new("/notes"),
             Path::new("/notes/.obsidian/workspace.json")
@@ -507,6 +593,23 @@ mod tests {
             "note.md.tmp",
         ] {
             assert!(is_ignored_name(name), "{name} should be ignored");
+        }
+    }
+
+    #[test]
+    fn the_file_a_mac_writes_beside_another_on_exfat_is_ignored() {
+        let root = Path::new("/Volumes/STICK/Jotra");
+        for name in &["._Name.md", "._Projects", "._ملاحظة.md"] {
+            assert!(is_mac_attributes_name(name), "{name} holds attributes");
+            assert!(is_temp_file_name(name), "{name} is a leftover");
+            assert!(is_ignored_name(name), "{name} should be ignored");
+            assert!(is_notes_ignored_name(name), "{name} should be ignored");
+            assert!(path_has_notes_ignored_name(root, &root.join(name)));
+        }
+        for name in &[".name.md", "_name.md", "Name._md", "Name.md"] {
+            assert!(!is_mac_attributes_name(name), "{name} is a file");
+            assert!(!is_ignored_name(name), "{name} should be listed");
+            assert!(!is_notes_ignored_name(name), "{name} should be listed");
         }
     }
 
@@ -711,11 +814,34 @@ mod tests {
     }
 
     #[test]
+    fn every_copy_made_in_one_second_is_recognised() {
+        let now = chrono::Utc::now();
+        for extension in ["md", ""] {
+            let stem = crate::notes::conflict_file_name("plan", "", now);
+            let mut folder = std::collections::HashSet::new();
+            for _ in 0..3 {
+                let name = crate::notes::dedupe_file_name(&stem, extension, &folder);
+                assert_eq!(
+                    is_conflict_copy(&name),
+                    Some(ConflictCopyKind::Jotra),
+                    "{name}"
+                );
+                folder.insert(name);
+            }
+            assert_eq!(folder.len(), 3, "the second and the third are counted");
+        }
+    }
+
+    #[test]
     fn a_note_that_only_reads_like_a_copy_is_an_ordinary_note() {
         assert_eq!(is_conflict_copy("note.md"), None);
         assert_eq!(is_conflict_copy("merge (conflict notes).md"), None);
         assert_eq!(is_conflict_copy("note.sync-conflict-notes.md"), None);
         assert_eq!(is_conflict_copy("note (conflict 2026-08-22).md"), None);
+        for after in ["-.md", "-notes.md", "-2 notes.md", "-2-3.md"] {
+            let name = format!("note (conflict 2026-08-22 12.00.00){after}");
+            assert_eq!(is_conflict_copy(&name), None, "{name}");
+        }
     }
 
     #[test]
@@ -856,6 +982,7 @@ mod tests {
     #[test]
     fn a_listing_sorts_its_entries_and_keeps_the_unreadable_count() {
         let listing = DirListing::new(
+            "/p".into(),
             vec![
                 WorkspaceEntry::new("b.md".into(), "/p/b.md".into(), false),
                 WorkspaceEntry::new("src".into(), "/p/src".into(), true),
@@ -874,7 +1001,7 @@ mod tests {
             .rev()
             .map(|n| format!("{n:03}.md"))
             .collect();
-        let listing = DirListing::new(Vec::new(), 60).with_unreadable_names(names);
+        let listing = DirListing::new("/p".into(), Vec::new(), 60).with_unreadable_names(names);
         assert_eq!(listing.unreadable, 60);
         assert_eq!(listing.unreadable_names.len(), MAX_UNREADABLE_NAMES);
         assert_eq!(listing.unreadable_names[0], "000.md");
@@ -883,6 +1010,7 @@ mod tests {
     #[test]
     fn a_listing_crosses_ipc_as_entries_and_an_unreadable_count() {
         let listing = DirListing::new(
+            "/p".into(),
             vec![WorkspaceEntry::new("a.md".into(), "/p/a.md".into(), false)],
             1,
         );
@@ -890,5 +1018,106 @@ mod tests {
         assert_eq!(json["unreadable"], 1);
         assert_eq!(json["entries"][0]["name"], "a.md");
         assert_eq!(json["entries"][0]["is_dir"], false);
+    }
+
+    #[test]
+    fn a_listing_says_which_folder_it_is_of_and_which_entries_are_links() {
+        let listing = DirListing::new(
+            "/p".into(),
+            vec![
+                WorkspaceEntry::new("a.md".into(), "/p/a.md".into(), false),
+                WorkspaceEntry::new("b.md".into(), "/p/b.md".into(), false).as_link(),
+                WorkspaceEntry::new("src".into(), "/p/src".into(), true).as_link(),
+            ],
+            0,
+        );
+
+        let json = serde_json::to_value(&listing).expect("serialise");
+
+        assert_eq!(json["dir"], "/p");
+        let links: Vec<(&str, bool)> = json["entries"]
+            .as_array()
+            .expect("entries")
+            .iter()
+            .map(|entry| {
+                (
+                    entry["name"].as_str().expect("a name"),
+                    entry["is_link"].as_bool().expect("a flag"),
+                )
+            })
+            .collect();
+        assert_eq!(links, [("src", true), ("a.md", false), ("b.md", true)]);
+        assert!(
+            listing.entries[0].is_dir,
+            "a link to a folder is a folder row"
+        );
+    }
+
+    #[test]
+    fn a_file_is_thrown_away_when_it_went_into_a_trash() {
+        let away = |from: &str, to: &str| is_thrown_away(Path::new(from), Path::new(to));
+
+        assert!(away("/n/Plan.md", "/n/.trash/Plan.md"));
+        assert!(away("/n/Work/Plan.md", "/n/.trash/Work/Plan.md"));
+        assert!(away(
+            "/n/Work/Plan.md",
+            "/n/.stversions/Work/Plan~20270102.md"
+        ));
+        assert!(away(
+            "/Volumes/USB/Plan.md",
+            "/Volumes/USB/.Trashes/501/Plan.md"
+        ));
+        assert!(away("/home/me/Plan.md", "/home/me/.Trash/Plan.md"));
+
+        assert!(!away("/n/Plan.md", "/n/Archive/Plan.md"));
+        assert!(!away("/n/Plan.md", "/n/.trash"));
+        assert!(!away("/n/.trash/Plan.md", "/n/.trash/Old plan.md"));
+        assert!(!away("/n/.trash/Plan.md", "/n/Plan.md"));
+        assert!(!away("/n/hook.sh", "/n/.git/hooks/hook.sh"));
+    }
+
+    #[test]
+    fn the_folder_a_system_keeps_trashed_files_in_is_known_by_name() {
+        for name in [
+            ".Trash",
+            ".Trashes",
+            ".trashes",
+            "$RECYCLE.BIN",
+            "$Recycle.Bin",
+            ".Trash-1000",
+            ".trash-0",
+        ] {
+            assert!(is_system_trash_name(name), "{name}");
+            assert!(is_ignored(name), "{name} is listed in an opened folder");
+            assert!(
+                is_notes_ignored_name(name),
+                "{name} is listed in the notes folder"
+            );
+        }
+        for name in [
+            "Trash",
+            ".Trash-",
+            ".Trash-old",
+            ".Trash-10a",
+            ".Trash-١٠",
+            "RECYCLE.BIN",
+            ".Trashed",
+            "سلة-.Trash",
+        ] {
+            assert!(!is_system_trash_name(name), "{name}");
+            assert!(!is_ignored(name), "{name} is missing from an opened folder");
+            assert!(
+                !is_notes_ignored_name(name),
+                "{name} is missing from the notes folder"
+            );
+        }
+        assert!(path_has_notes_ignored_name(
+            Path::new("/drive"),
+            Path::new("/drive/.Trash-1000/files/todo.txt")
+        ));
+        assert!(path_has_ignored_component(
+            Path::new("/drive"),
+            Path::new("/drive/$RECYCLE.BIN/S-1-5-21/$R1.txt")
+        ));
     }
 }

@@ -8,6 +8,8 @@
 
 use std::path::{Path, PathBuf};
 
+pub mod lookup;
+
 /// Resolves `path` against the filesystem as far as it exists, then appends the
 /// components that do not exist yet.
 ///
@@ -25,6 +27,10 @@ use std::path::{Path, PathBuf};
 /// `..` or empty (`Path::file_name` yields nothing for either, so such a tail
 /// can never be appended), and for any resolution error other than a missing
 /// file.
+///
+/// # Panics
+///
+/// As [`lookup::about_to_ask`].
 pub fn resolve_for_containment(path: &Path) -> Option<PathBuf> {
     if !path.is_absolute() {
         return None;
@@ -33,7 +39,7 @@ pub fn resolve_for_containment(path: &Path) -> Option<PathBuf> {
     let mut unresolved: Vec<std::ffi::OsString> = Vec::new();
     let mut cursor = path.to_path_buf();
     loop {
-        match std::fs::canonicalize(&cursor) {
+        match lookup::canonicalize(&cursor) {
             Ok(base) => {
                 let mut resolved = base;
                 for name in unresolved.iter().rev() {

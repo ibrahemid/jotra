@@ -30,6 +30,8 @@
 pub mod capability;
 /// Why a call produced no answer.
 pub mod error;
+/// The spellings one name can have on a disk.
+pub mod spelling;
 /// What the surface answers with.
 pub mod types;
 
@@ -68,14 +70,24 @@ pub enum LastKnown {
 
 /// The notes folder, as a program is allowed to see it.
 pub trait NoteHost {
-    /// Every note in the folder, path-ordered, truncated to `limit`.
+    /// Up to `limit` notes of the folder, in the order their paths relative to
+    /// it sort as text with `/` between the parts.
     ///
-    /// `prefix` is matched against the path relative to the folder and against
-    /// the path this method hands back, so both spellings of a folder list it
-    /// and nothing else. Answers from the folder, not the index: the file is
-    /// the only copy (ADR-028 section 1).
-    fn list_notes(&self, prefix: Option<&str>, limit: usize)
-        -> Result<Vec<NoteSummary>, HostError>;
+    /// `after` is a path in that spelling and the answer starts after it,
+    /// whether or not a note is there: the last path of one page asks for the
+    /// next. A page reads only the folders it passes through, and the length
+    /// of the notes it answers with.
+    ///
+    /// `prefix` is matched against the path this method hands back, that path
+    /// relative to the folder, and the relative path as the disk lists it
+    /// ([`spelling`]). Answers from the folder, not the index: the file is the
+    /// only copy (ADR-028 section 1).
+    fn list_notes(
+        &self,
+        prefix: Option<&str>,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<NoteSummary>, HostError>;
 
     /// The whole file at `path`, frontmatter included.
     fn read_note(&self, path: &str) -> Result<NoteContent, HostError>;

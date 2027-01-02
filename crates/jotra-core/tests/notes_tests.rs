@@ -2,10 +2,12 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use jotra_core::notes::{
-    conflict_file_name, date_stem, dedupe_file_name, display_path, is_minted_title, minted_stem,
-    note_file_stem, note_stem_for, recovered_file_name, refuse_notes_root, requested_note_name,
-    resolve_notes_root, resolve_notes_root_from, sanitize_title, sanitize_title_or,
-    DataFolderGuard, NotesRootError, NotesRootRefusal, NotesRootSources, DEFAULT_NOTES_FOLDER,
+    conflict_file_name, copy_name_parts, date_stem, dedupe_file_name, display_path,
+    first_line_file_name, first_line_of, is_minted_stem, is_minted_title, minted_stem,
+    note_file_stem, note_stem_for, recorded_root, recovered_file_name, refuse_notes_root,
+    requested_note_name, resolve_notes_root, resolve_notes_root_from, sanitize_title,
+    sanitize_title_or, DataFolderGuard, FirstLine, NotesRootError, NotesRootRefusal,
+    NotesRootSources, DEFAULT_NOTES_FOLDER,
 };
 
 /// Absolute paths in these fixtures are spelled the Unix way; on Windows an
@@ -167,6 +169,40 @@ fn resolve_notes_root_keeps_an_absolute_configured_path() {
 }
 
 #[test]
+fn a_folder_is_recorded_only_when_its_text_names_it_again() {
+    for kept in [
+        "/home/tester/Jotra",
+        "/home/tester/My Notes",
+        "/home/tester/مجلد ملاحظات",
+    ] {
+        let folder = abs(kept);
+        assert_eq!(
+            recorded_root(Path::new(&folder)),
+            Some(folder.clone()),
+            "{folder}"
+        );
+    }
+    for lost in [
+        "/home/tester/My Notes ",
+        "/home/tester/Notes\n",
+        "/home/tester/Notes\u{a0}",
+        "/home/tester/Notes\u{3000}",
+    ] {
+        assert_eq!(recorded_root(Path::new(&abs(lost))), None, "{lost:?}");
+    }
+    assert_eq!(recorded_root(Path::new("Notes")), None);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_folder_whose_name_is_not_text_is_not_recorded() {
+    use std::os::unix::ffi::OsStrExt;
+
+    let folder = Path::new("/home/tester").join(std::ffi::OsStr::from_bytes(b"caf\xe9"));
+    assert_eq!(recorded_root(&folder), None);
+}
+
+#[test]
 fn display_path_collapses_home_to_tilde() {
     let shown = display_path(Path::new(&abs("/home/tester/Jotra")), Some(&home()));
     assert_eq!(shown, Path::new("~").join("Jotra").to_string_lossy());
@@ -225,12 +261,126 @@ fn minted_stem_agrees_with_the_dated_stem_about_the_day() {
 }
 
 #[test]
-fn a_minted_stem_is_not_a_title_and_falls_back_to_the_date() {
-    // The retitle watch turns on what `is_minted_title` answers, so a file
-    // still under its minted name must never mint that name a second time as
-    // if a person had typed it.
+fn a_file_nobody_named_keeps_its_minted_name_and_never_gets_the_date() {
     let now = chrono::Utc::now();
-    assert_eq!(note_file_stem(&minted_stem(now), now), date_stem(now));
+    let stem = minted_stem(now);
+    for name in [
+        stem.clone(),
+        format!("{stem}-2"),
+        "jotra-260921-0748-12".to_string(),
+        format!("{}260921-0748", jotra_core::legacy_names::MINTED_PREFIX),
+    ] {
+        assert!(is_minted_stem(&name), "{name}");
+        assert_eq!(note_file_stem(&name, now), name);
+    }
+}
+
+#[test]
+fn a_title_from_before_minted_names_still_gives_way_to_the_date() {
+    let now = chrono::Utc::now();
+    let old_title = format!("{}1756000000000", jotra_core::legacy_names::MINTED_PREFIX);
+    for title in [
+        "jotra-1756000000000",
+        old_title.as_str(),
+        "jotra-4",
+        "",
+        "  ",
+    ] {
+        assert!(!is_minted_stem(title), "{title:?}");
+        assert_eq!(note_file_stem(title, now), date_stem(now), "{title:?}");
+    }
+}
+
+#[test]
+fn a_name_a_person_typed_is_no_minted_stem() {
+    for title in [
+        "jotra-260921",
+        "jotra-260921-074",
+        "jotra-260921-07488",
+        "jotra-260921-0748-",
+        "jotra-260921-0748-2-3",
+        "jotra-260921-0748-two",
+        "jotra-260921-0748 notes",
+        "260921-0748",
+        "Groceries",
+    ] {
+        assert!(!is_minted_stem(title), "{title}");
+    }
+}
+
+#[test]
+fn a_first_line_names_the_file_once_a_line_break_ends_it() {
+    assert_eq!(first_line_of("Budget", false), FirstLine::Unfinished);
+    for finished in ["Budget plan\n", "Budget plan\r\n", "# Budget plan\n\nfair"] {
+        assert_eq!(
+            first_line_of(finished, false),
+            FirstLine::Title("Budget plan"),
+            "{finished:?}"
+        );
+    }
+}
+
+#[test]
+fn a_first_line_somebody_left_names_the_file_as_it_stands() {
+    assert_eq!(
+        first_line_of("Buy milk", true),
+        FirstLine::Title("Buy milk")
+    );
+    assert_eq!(
+        first_line_of("Buy milk\nand eggs", true),
+        FirstLine::Title("Buy milk")
+    );
+}
+
+#[test]
+fn a_line_with_no_title_in_it_yet_is_settled_only_by_its_line_break() {
+    for content in ["", "  ", "\nBudget", "#", "- ", "---", "[[Budget]]"] {
+        for has_left in [false, true] {
+            assert_eq!(
+                first_line_of(content, has_left),
+                FirstLine::Unfinished,
+                "{content:?}, left: {has_left}"
+            );
+        }
+    }
+    for content in ["# \nBudget", "- \n", "---\ntitle: Budget", "[[Budget]]\n"] {
+        for has_left in [false, true] {
+            assert_eq!(
+                first_line_of(content, has_left),
+                FirstLine::NamesNothing,
+                "{content:?}, left: {has_left}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_first_line_gives_a_cleaned_name_in_the_files_own_format() {
+    let (text, markdown) = (
+        "/notes/jotra-260921-0748.txt",
+        "/notes/jotra-260921-0748.md",
+    );
+    for (current, line, name) in [
+        (text, "Groceries", Some("Groceries.txt")),
+        (markdown, "Groceries", Some("Groceries.md")),
+        (text, "Call the bank.", Some("Call the bank.txt")),
+        (text, "Milk/eggs", Some("Milk eggs.txt")),
+        (text, ".env", Some("env.txt")),
+        (text, "Read README.md", Some("Read README.md.txt")),
+        (markdown, "Read notes.txt", Some("Read notes.txt.md")),
+        (text, "Groceries.TXT", Some("Groceries.txt")),
+        (text, "C# notes", Some("C# notes.txt")),
+        (markdown, "C# notes", Some("C notes.md")),
+        (text, "مصاريف البيت.", Some("مصاريف البيت.txt")),
+        (text, "???", None),
+        (text, "...", None),
+    ] {
+        assert_eq!(
+            first_line_file_name(Path::new(current), line).as_deref(),
+            name,
+            "{line:?} in {current}"
+        );
+    }
 }
 
 #[test]
@@ -414,6 +564,52 @@ fn conflict_file_name_without_an_extension_has_no_trailing_dot() {
     let name = conflict_file_name("Makefile", "", now);
     assert!(name.starts_with("Makefile (conflict "), "{name}");
     assert!(name.ends_with(')'), "{name}");
+}
+
+#[test]
+fn a_copy_keeps_the_name_of_a_file_whose_name_leaves_room() {
+    for (name, stem, extension) in [
+        ("Plan.txt", "Plan", "txt"),
+        ("archive.tar.gz", "archive.tar", "gz"),
+        ("Makefile", "Makefile", ""),
+        (".gitignore", ".gitignore", ""),
+        (
+            "v1. the plan as it stood before the meeting",
+            "v1. the plan as it stood before the meeting",
+            "",
+        ),
+    ] {
+        assert_eq!(copy_name_parts(name), (stem, extension), "{name}");
+    }
+}
+
+/// Every copy has to fit what a file system takes, with the date, a counter and
+/// the extension, whatever script the name is in.
+#[test]
+fn a_copy_of_a_file_with_a_very_long_name_fits_in_a_file_name() {
+    let now = chrono::Utc::now();
+    let family = "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}";
+    for name in [
+        format!("{}.txt", "a".repeat(251)),
+        format!("{}.markdown", "\u{645}".repeat(120)),
+        format!("{}.md", family.repeat(13)),
+        format!("v1. {}", "b".repeat(250)),
+        "c".repeat(255),
+    ] {
+        let (stem, extension) = copy_name_parts(&name);
+        assert!(!stem.is_empty() && name.starts_with(stem), "{name}");
+        if name.starts_with(family) {
+            assert_eq!(stem.len() % family.len(), 0, "a character was cut in two");
+        }
+        for dated in [
+            recovered_file_name(stem, "", now),
+            conflict_file_name(stem, "", now),
+        ] {
+            let taken = HashSet::from([dated.clone(), format!("{dated}.{extension}")]);
+            let copy = dedupe_file_name(&dated, extension, &taken);
+            assert!(copy.len() <= 255, "{} bytes: {copy}", copy.len());
+        }
+    }
 }
 
 #[test]
