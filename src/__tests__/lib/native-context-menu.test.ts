@@ -181,6 +181,38 @@ describe("native context menu suppression", () => {
     }
   });
 
+  /** Picks Paste in a field, and has the clipboard answer after `meanwhile`. */
+  async function pasteLate(field: HTMLInputElement, meanwhile: () => void): Promise<void> {
+    let answer!: (text: string) => void;
+    mocks.readClipboardText.mockReturnValueOnce(new Promise((resolve) => (answer = resolve)));
+    rightClick(field);
+    const items = mocks.showContextMenu.mock.lastCall?.[2] as { label: string; action: () => void }[];
+    items.find((item) => item.label === "Paste")?.action();
+    meanwhile();
+    answer("new");
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  }
+
+  it("keeps what is typed before the clipboard answers", async () => {
+    dispose = installNativeContextMenuSuppressor();
+    const field = document.body.appendChild(document.createElement("input"));
+    field.value = "hello wide world";
+    field.setSelectionRange(6, 10);
+
+    await pasteLate(field, () => field.setRangeText("narrow ", 6, 10, "end"));
+    expect(field.value).toBe("hello narrow new world");
+  });
+
+  it("leaves the keyboard where it went before the clipboard answered", async () => {
+    dispose = installNativeContextMenuSuppressor();
+    const field = document.body.appendChild(document.createElement("input"));
+    const elsewhere = document.body.appendChild(document.createElement("textarea"));
+
+    await pasteLate(field, () => elsewhere.focus());
+    expect(document.activeElement).toBe(elsewhere);
+    expect(field.value).toBe("");
+  });
+
   it("omits cut and copy in a field with no selection", () => {
     dispose = installNativeContextMenuSuppressor();
     const input = document.createElement("input");

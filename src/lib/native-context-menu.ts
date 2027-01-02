@@ -32,23 +32,24 @@ function fieldMenuItems(field: HTMLInputElement | HTMLTextAreaElement): MenuItem
   const selected = field.value.slice(start, end);
   const editable = !field.readOnly && !field.disabled;
 
-  /**
-   * Types over what the menu was opened on: undo takes it back, and a field saved
-   * on leaving counts it. The clipboard answers later. By then the field can be
-   * gone, and the command types wherever the keyboard is.
-   */
-  function replaceSelection(text: string) {
-    if (!field.isConnected) return;
+  /** Puts the keyboard back in the field, over what the menu was opened on. */
+  function returnToField() {
     field.focus();
     if (field.selectionStart !== null) field.setSelectionRange(start, end);
-    if (document.activeElement === field && document.execCommand?.("insertText", false, text)) {
-      return;
-    }
+  }
+
+  /**
+   * Types over the selection: undo takes it back, and a field saved on leaving
+   * counts it. The clipboard answers later, and the command types wherever the
+   * keyboard is, so a field that was left by then takes nothing.
+   */
+  function replaceSelection(text: string) {
+    if (document.activeElement !== field) return;
+    if (document.execCommand?.("insertText", false, text)) return;
     const from = field.selectionStart ?? field.value.length;
     const to = field.selectionEnd ?? from;
     field.setRangeText(text, from, to, "end");
     field.dispatchEvent(new Event("input", { bubbles: true }));
-    field.focus();
   }
 
   const items: MenuItem[] = [];
@@ -58,6 +59,7 @@ function fieldMenuItems(field: HTMLInputElement | HTMLTextAreaElement): MenuItem
       kbd: `${MOD}X`,
       disabled: !editable,
       action: () => {
+        returnToField();
         void clipboardStore.copyText(selected).then(() => replaceSelection(""));
       },
     });
@@ -72,6 +74,7 @@ function fieldMenuItems(field: HTMLInputElement | HTMLTextAreaElement): MenuItem
     kbd: `${MOD}V`,
     disabled: !editable,
     action: () => {
+      returnToField();
       void clipboardStore.readText().then((text) => {
         if (text) replaceSelection(text);
       });
