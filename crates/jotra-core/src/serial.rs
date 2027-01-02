@@ -13,6 +13,7 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 
 /// One queue per key.
 ///
@@ -64,6 +65,12 @@ impl KeyedQueue {
         self.ticket(key).wait()
     }
 
+    /// [`Self::turn`] for a caller that will not wait past `limit`: `None` when
+    /// the turn has not come by then, and the place is given up.
+    pub fn turn_within(&self, key: &str, limit: Duration) -> Option<Turn> {
+        self.ticket(key).wait_within(limit)
+    }
+
     /// How many tickets under `key` have not finished, the running one
     /// included.
     pub fn outstanding(&self, key: &str) -> u64 {
@@ -93,12 +100,9 @@ impl Ticket {
 
     /// Blocks until every ticket taken before this one under the same key has
     /// finished or been given up.
-    pub fn wait(mut self) -> Turn {
+    pub fn wait(self) -> Turn {
         let mut lanes = lock(&self.shared.lanes);
-        while lanes
-            .get(&self.key)
-            .is_some_and(|lane| lane.serving != self.place)
-        {
+        while self.is_behind(&lanes) {
             lanes = self
                 .shared
                 .turned
@@ -106,6 +110,39 @@ impl Ticket {
                 .unwrap_or_else(PoisonError::into_inner);
         }
         drop(lanes);
+        self.begin()
+    }
+
+    /// [`Self::wait`] until `limit` has passed.
+    fn wait_within(self, limit: Duration) -> Option<Turn> {
+        let started = Instant::now();
+        let mut lanes = lock(&self.shared.lanes);
+        while self.is_behind(&lanes) {
+            let left = limit.saturating_sub(started.elapsed());
+            if left.is_zero() {
+                // Dropping the ticket takes this lock again.
+                drop(lanes);
+                return None;
+            }
+            (lanes, _) = self
+                .shared
+                .turned
+                .wait_timeout(lanes, left)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+        drop(lanes);
+        Some(self.begin())
+    }
+
+    /// Whether a ticket taken before this one still has its turn to finish.
+    fn is_behind(&self, lanes: &HashMap<String, Lane>) -> bool {
+        lanes
+            .get(&self.key)
+            .is_some_and(|lane| lane.serving != self.place)
+    }
+
+    /// The turn this ticket waited for.
+    fn begin(mut self) -> Turn {
         self.done = true;
         Turn {
             shared: Arc::clone(&self.shared),
