@@ -2,6 +2,8 @@ import { createSignal } from "solid-js";
 import * as api from "../../services/tauri";
 import { onEvent, type UnlistenFn } from "../../services/events";
 import { userErrorText } from "../../lib/error-text";
+import { logFailure } from "../../lib/log";
+import type { OpenOutcome } from "../global/buffer-registry";
 
 export type DownloadStore = ReturnType<typeof createDownloadStore>;
 
@@ -30,6 +32,8 @@ export interface PendingDownload {
   message: string | null;
 }
 
+type Opener = (path: string, options?: { activate?: boolean }) => Promise<OpenOutcome>;
+
 // Per-window state for notes whose bytes are not on this machine yet. A file
 // like that opens no buffer, so it cannot live in the buffer registry: it has
 // a tab and a pane of its own until it either arrives or stops.
@@ -40,15 +44,12 @@ export function createDownloadStore() {
   // Never rejects: a download that nothing is listening for has to be said
   // rather than thrown, or the tab waits for a state that cannot arrive.
   let listening: Promise<boolean> | null = null;
-  let reopen: (path: string, options?: { activate?: boolean }) => Promise<unknown> = async () =>
-    undefined;
+  let reopen: Opener | null = null;
 
   // The store asks for the note again once the bytes land, and opening a note
   // is the tab store's job. Attached after both stores exist rather than
   // injected, because each needs the other.
-  function attachOpener(
-    open: (path: string, options?: { activate?: boolean }) => Promise<unknown>,
-  ): void {
+  function attachOpener(open: Opener): void {
     reopen = open;
   }
 
@@ -91,6 +92,18 @@ export function createDownloadStore() {
   // back only when the entry itself goes.
   async function handBackOpenPermission(path: string): Promise<void> {
     await api.cancelMaterialiseNote(path).catch(() => undefined);
+  }
+
+  // Answers a `jotra --wait` on a file that will not be opened after all: no
+  // tab was made for it, so no close will. A file asked for again in the
+  // meantime has a download, and later a tab, of its own to answer for it.
+  async function answerWait(path: string): Promise<void> {
+    if (find(path)) return;
+    try {
+      await api.filesNotOpened([path]);
+    } catch {
+      logFailure("a waiting jotra command was not told a download ended");
+    }
   }
 
   function drop(path: string): void {
@@ -140,11 +153,12 @@ export function createDownloadStore() {
 
   // The person is done with this note. One gesture whether the download is
   // still running or ended a while ago: the entry goes, the wait behind it
-  // stops if there is one, and the permission the entry was holding for a
-  // second attempt goes back.
+  // stops if there is one, the permission the entry was holding for a second
+  // attempt goes back, and a command waiting on the file returns.
   async function dismiss(path: string): Promise<void> {
     drop(path);
     await handBackOpenPermission(path);
+    await answerWait(path);
   }
 
   async function handle(payload: {
@@ -163,18 +177,22 @@ export function createDownloadStore() {
         const watching = selectedPath() === path;
         const entry = find(path);
         drop(path);
+        let outcome: OpenOutcome | undefined;
         try {
-          await reopen(path, { activate: watching });
+          outcome = await reopen?.(path, { activate: watching });
         } catch {
           // The bytes arrived and the note still did not open. Keeping the tab
           // is what stops the note the person asked for disappearing without a
           // word; a second open is theirs to ask for.
           if (entry) restoreAsFailed(entry, "open", watching);
+          return;
         }
+        if (outcome?.kind === "declined") await answerWait(path);
         return;
       }
       case "cancelled":
         drop(payload.path);
+        await answerWait(payload.path);
         return;
       case "failed":
         update(payload.path, {

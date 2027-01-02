@@ -185,7 +185,6 @@ export default function SettingsModal() {
             class="settings-modal"
             onClick={(e) => e.stopPropagation()}
             role="dialog"
-            aria-modal="true"
             aria-labelledby={titleId}
           >
             <div class="settings-header">

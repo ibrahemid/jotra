@@ -34,7 +34,12 @@ export function createLoginItemStore() {
         setEnabled(on);
         showToast("Could not save your settings", "error");
       } else {
-        showToast(on ? "Couldn't add Jotra to your login items" : "Couldn't remove Jotra from your login items", "error");
+        showToast(
+          on
+            ? "Could not add Jotra to your login items"
+            : "Could not remove Jotra from your login items",
+          "error",
+        );
       }
     } finally {
       setBusy(false);

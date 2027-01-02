@@ -457,7 +457,6 @@ export interface ZTokens {
   palette: number;
   modal: number;
   toast: number;
-  drag: number;
 }
 
 export interface ShadowTokens {
@@ -515,7 +514,6 @@ export const Z: Readonly<ZTokens> = {
   palette: ${Number(get("base.z.palette"))},
   modal: ${Number(get("base.z.modal"))},
   toast: ${Number(get("base.z.toast"))},
-  drag: ${Number(get("base.z.drag"))},
 };
 
 export const ICON: Readonly<{

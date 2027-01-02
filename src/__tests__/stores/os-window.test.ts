@@ -17,6 +17,7 @@ const mocks = vi.hoisted(() => ({
     isWindowFullscreen: vi.fn(),
     toggleFullscreenWindow: vi.fn(),
     startDraggingWindow: vi.fn(),
+    quitApp: vi.fn(),
     onWindowFocusChange: vi.fn(),
     getLogicalWindowSize: vi.fn(),
     setLogicalWindowSize: vi.fn(),
@@ -70,6 +71,7 @@ beforeEach(() => {
   apiMock.isWindowFullscreen.mockResolvedValue(false);
   apiMock.toggleFullscreenWindow.mockResolvedValue(undefined);
   apiMock.startDraggingWindow.mockResolvedValue(undefined);
+  apiMock.quitApp.mockResolvedValue(undefined);
   apiMock.setLogicalWindowSize.mockResolvedValue(undefined);
   apiMock.setLogicalWindowPosition.mockResolvedValue(undefined);
   apiMock.centerWindow.mockResolvedValue(undefined);
@@ -123,6 +125,13 @@ describe("osWindowStore actions", () => {
     const store = await freshStore();
     await store.startDragging();
     expect(apiMock.startDraggingWindow).toHaveBeenCalledTimes(1);
+  });
+
+  it("quit delegates to api.quitApp exactly once, and hides nothing", async () => {
+    const store = await freshStore();
+    await store.quit();
+    expect(apiMock.quitApp).toHaveBeenCalledTimes(1);
+    expect(apiMock.hideWindow).not.toHaveBeenCalled();
   });
 });
 

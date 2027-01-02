@@ -65,6 +65,7 @@ vi.mock("../../services/tauri", () => ({
   previewClose: vi.fn().mockResolvedValue(undefined),
   materialiseNote: vi.fn().mockResolvedValue(undefined),
   cancelMaterialiseNote: vi.fn().mockResolvedValue(undefined),
+  filesNotOpened: vi.fn().mockResolvedValue(undefined),
   recordUnsavedNotes: vi.fn().mockResolvedValue(undefined),
 }));
 

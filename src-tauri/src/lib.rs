@@ -17,6 +17,7 @@ pub mod links;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 mod linux_rename;
 pub mod logging;
+pub mod login_relaunch;
 pub mod menu;
 pub mod navigation;
 pub mod notes;
@@ -652,6 +653,7 @@ pub fn run() {
             commands::window::compute_window_placement,
             commands::window::set_caption_button_metrics,
             commands::window::title_bar_double_click,
+            commands::window::quit_app,
             commands::transforms::list_transforms,
             commands::transforms::apply_transform,
             commands::prompt::prompt_estimate_tokens,
@@ -1298,6 +1300,15 @@ pub fn run() {
         } = &event
         {
             dictation::window::stop_when_out_of_sight(app_handle, label, window_event);
+            if capture::ends_the_app(label, window_event) {
+                // The page that would answer a flush went with the window, and
+                // its close handler wrote what it held.
+                app_handle
+                    .state::<AppState>()
+                    .frontend_ready
+                    .store(false, std::sync::atomic::Ordering::SeqCst);
+                app_handle.exit(0);
+            }
         }
 
         if let tauri::RunEvent::WindowEvent {

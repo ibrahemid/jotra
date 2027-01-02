@@ -2,6 +2,7 @@
   { "id": "app.thirdPartyNotices", "label": "Third-Party Licenses", "menu": "app", "group": 0, "platforms": ["mac", "win", "linux"] },
   { "id": "settings.open", "label": "Settings…", "accelerator": "CmdOrCtrl+,", "menu": "app", "group": 1, "platforms": ["mac", "win", "linux"] },
   { "id": "app.check_updates", "label": "Check for Updates…", "menu": "app", "group": 2, "platforms": ["mac", "win", "linux"] },
+  { "id": "app.quit", "label": "Quit Jotra", "accelerator": "CmdOrCtrl+Q", "menu": "app", "group": 3, "platforms": ["win", "linux"] },
 
   { "id": "note.new", "label": "New File", "accelerator": "CmdOrCtrl+N", "menu": "file", "group": 0, "platforms": ["mac", "win", "linux"] },
   { "id": "note.today", "label": "Today's File", "menu": "file", "group": 0, "platforms": ["mac", "win", "linux"] },

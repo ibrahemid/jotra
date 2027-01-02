@@ -2,10 +2,12 @@ import { describe, it, expect } from "vitest";
 import {
   canonicalChord,
   chordForRecording,
+  osShortcut,
   sameChord,
   chordFromKey,
   chordFromPosition,
   chordParts,
+  unusableGlobalKey,
   worksFromAnyApp,
 } from "../../lib/chord";
 
@@ -90,6 +92,32 @@ describe("chordFromPosition", () => {
     ).toBe("CmdOrCtrl+Shift+.");
   });
 
+  it("reads the punctuation key under a letter of another script, whatever is held", () => {
+    for (const [key, code, name] of [
+      ["و", "Comma", ","],
+      ["ج", "BracketLeft", "["],
+      ["ъ", "BracketRight", "]"],
+      ["ת", "Comma", ","],
+      ["ฝ", "Slash", "/"],
+      ["،", "Comma", ","],
+    ]) {
+      expect(chordFromPosition({ key, code, ctrlKey: true }, "win"), key).toBe(`CmdOrCtrl+${name}`);
+    }
+  });
+
+  it("adds nothing for a mark a Latin layout prints at a punctuation position", () => {
+    for (const [key, code] of [
+      ["ü", "BracketLeft"],
+      ["ů", "Semicolon"],
+      ["µ", "Backslash"],
+      ["§", "Backquote"],
+      [";", "Comma"],
+      ["Dead", "BracketLeft"],
+    ]) {
+      expect(chordFromPosition({ key, code, ctrlKey: true }, "win"), key).toBeNull();
+    }
+  });
+
   it("adds nothing for a Latin letter, so AZERTY and Dvorak keep the printed letter", () => {
     expect(chordFromPosition({ key: "a", code: "KeyQ", metaKey: true }, "mac")).toBeNull();
   });
@@ -113,6 +141,15 @@ describe("chordForRecording", () => {
     expect(chordForRecording({ key: "ى", code: "KeyN", ctrlKey: true }, "win")).toBe(
       "CmdOrCtrl+N",
     );
+  });
+
+  it("records the punctuation key a letter of another script sits on", () => {
+    expect(chordForRecording({ key: "و", code: "Comma", ctrlKey: true }, "win")).toBe(
+      "CmdOrCtrl+,",
+    );
+    expect(
+      chordForRecording({ key: "Х", code: "BracketLeft", ctrlKey: true, shiftKey: true }, "linux"),
+    ).toBe("CmdOrCtrl+Shift+[");
   });
 
   it("records the digit for a shifted digit key", () => {
@@ -225,5 +262,26 @@ describe("worksFromAnyApp", () => {
       expect(worksFromAnyApp(binding), binding).toBe(true);
     }
     expect(worksFromAnyApp("F12")).toBe(false);
+  });
+});
+
+describe("unusableGlobalKey", () => {
+  it("offers the function keys the platform can register, and no others", () => {
+    expect(unusableGlobalKey("mac")).toBe(
+      "Jotra can't use that key. Pick a letter, number, punctuation, arrow, Space or F1–F20 key.",
+    );
+    for (const platform of ["win", "linux"] as const) {
+      expect(unusableGlobalKey(platform), platform).toBe(
+        "Jotra can't use that key. Pick a letter, number, punctuation, arrow, Space or F1–F24 key.",
+      );
+    }
+  });
+
+  it("names a last key the OS takes, with the next one refused", () => {
+    for (const platform of ["mac", "win", "linux"] as const) {
+      const last = Number(/F1–F(\d+)/.exec(unusableGlobalKey(platform))![1]);
+      expect(osShortcut(`CmdOrCtrl+F${last}`, platform), platform).not.toBeNull();
+      expect(osShortcut(`CmdOrCtrl+F${last + 1}`, platform), platform).toBeNull();
+    }
   });
 });

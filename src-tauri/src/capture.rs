@@ -12,6 +12,7 @@ use std::time::Duration;
 use jotra_storage::capture_draft;
 use tauri::{
     AppHandle, Manager, PhysicalPosition, Runtime, WebviewUrl, WebviewWindow, WebviewWindowBuilder,
+    WindowEvent,
 };
 use tracing::{info, warn};
 
@@ -284,6 +285,14 @@ pub fn on_chord(app: &AppHandle) {
             warn!(%error, "the capture window could not be shown");
         }
     });
+}
+
+/// Whether `event` on the window `label` ends the app: its main window is
+/// gone. The capture window, built and hidden, would otherwise keep the process
+/// running with no window a chord, a second launch or the Dock can bring back.
+#[must_use]
+pub fn ends_the_app(label: &str, event: &WindowEvent) -> bool {
+    label == "main" && matches!(event, WindowEvent::Destroyed)
 }
 
 /// Hides the note, from its own page (Escape, or the click elsewhere that took
@@ -618,6 +627,29 @@ mod tests {
         desktop.in_front = true;
         press(&desktop, &slot);
         assert_eq!(desktop.asks(), ["activate 9", "hide"]);
+    }
+
+    #[test]
+    fn the_main_window_going_ends_the_app_and_the_note_does_not() {
+        assert!(ends_the_app("main", &WindowEvent::Destroyed));
+        assert!(!ends_the_app(CAPTURE_LABEL, &WindowEvent::Destroyed));
+        for event in [WindowEvent::Focused(false), WindowEvent::Focused(true)] {
+            assert!(!ends_the_app("main", &event), "{event:?}");
+        }
+    }
+
+    #[test]
+    fn the_run_loop_exits_without_asking_a_page_that_is_gone() {
+        const LIB_RS: &str = include_str!("lib.rs");
+        let (_, after) = LIB_RS
+            .split_once("capture::ends_the_app(label, window_event)")
+            .expect("the run loop asks");
+        let taken = &after[..after
+            .find("\n            }\n")
+            .expect("the end of the branch")];
+        let forgets = taken.find("frontend_ready").expect("no page to ask");
+        let exits = taken.find("app_handle.exit(0);").expect("the exit");
+        assert!(forgets < exits);
     }
 
     #[test]

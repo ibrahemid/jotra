@@ -1,5 +1,5 @@
 import { describe, it, expect, afterEach, beforeEach, vi } from "vitest";
-import { installFocusTrap } from "../../lib/focus-trap";
+import { FOCUS_TRAP_EXEMPT, installFocusTrap } from "../../lib/focus-trap";
 
 const TEXT_ENTRY_TYPES = new Set(["text", "search", "email", "url", "tel", "password", "number"]);
 
@@ -111,6 +111,27 @@ describe("installFocusTrap", () => {
     installFocusTrap(container, { onEscape: () => { called = true; } });
     press(a, "Escape");
     expect(called).toBe(true);
+  });
+
+  it("leaves the keys an input method is composing with to it", () => {
+    const container = document.createElement("div");
+    const a = btn("a");
+    const b = btn("b");
+    container.append(a, b);
+    document.body.appendChild(container);
+    const onEscape = vi.fn();
+    installFocusTrap(container, { onEscape });
+    a.focus();
+
+    for (const held of [{ isComposing: true }, { keyCode: 229 }]) {
+      for (const key of ["Escape", "Tab"]) {
+        const e = new KeyboardEvent("keydown", { key, ...held, bubbles: true, cancelable: true });
+        a.dispatchEvent(e);
+        expect(e.defaultPrevented).toBe(false);
+      }
+    }
+    expect(onEscape).not.toHaveBeenCalled();
+    expect(document.activeElement).toBe(a);
   });
 
   it("does not preventDefault on arrow keys", () => {
@@ -340,5 +361,52 @@ describe("installFocusTrap", () => {
     active = true;
     press(a, "Escape");
     expect(escapeCount).toBe(1);
+  });
+});
+
+describe("the page behind a trap", () => {
+  const proto = HTMLElement.prototype as unknown as Record<string, unknown>;
+
+  afterEach(() => {
+    delete proto.inert;
+    while (document.body.firstChild) document.body.removeChild(document.body.firstChild);
+  });
+
+  function pageWithTrap() {
+    const peer = document.createElement("div");
+    const decoration = document.createElement("div");
+    decoration.setAttribute("aria-hidden", "true");
+    const live = document.createElement("div");
+    live.setAttribute(FOCUS_TRAP_EXEMPT, "");
+    const container = document.createElement("div");
+    container.appendChild(btn("inside"));
+    document.body.append(peer, decoration, live, container);
+    return { peer, decoration, live, container };
+  }
+
+  it("is hidden from a screen reader by name where the engine has no inert", () => {
+    const { peer, decoration, live, container } = pageWithTrap();
+    const teardown = installFocusTrap(container);
+    expect(peer.getAttribute("aria-hidden")).toBe("true");
+    expect(live.hasAttribute("aria-hidden")).toBe(false);
+    expect(live.hasAttribute("inert")).toBe(false);
+    expect(container.hasAttribute("aria-modal")).toBe(false);
+
+    teardown();
+    expect(peer.hasAttribute("aria-hidden")).toBe(false);
+    expect(decoration.getAttribute("aria-hidden")).toBe("true");
+  });
+
+  it("needs only inert where the engine has it", () => {
+    proto.inert = false;
+    const { peer, live, container } = pageWithTrap();
+    const teardown = installFocusTrap(container);
+    expect(peer.hasAttribute("inert")).toBe(true);
+    expect(peer.hasAttribute("aria-hidden")).toBe(false);
+    expect(live.hasAttribute("inert")).toBe(false);
+    expect(container.hasAttribute("aria-modal")).toBe(false);
+
+    teardown();
+    expect(peer.hasAttribute("inert")).toBe(false);
   });
 });

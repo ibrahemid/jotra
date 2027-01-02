@@ -180,6 +180,40 @@ describe("macOS lights", () => {
     expect(declarations(TITLEBAR, ".maclight").get("width")).toBe("12px");
   });
 
+  // Without its glyph a light is told from the other two by colour alone, and
+  // the ring a keyboard puts round it says only that it is focused.
+  it("names all three lights for the keyboard as for the pointer", () => {
+    for (const reached of [":hover", ":not(.is-blurred):has(.maclight:focus-visible)"]) {
+      const glyphs = declarations(TITLEBAR, `.window-lights${reached} .maclight svg`);
+      expect(glyphs.get("opacity"), reached).toBe("1");
+    }
+  });
+
+  // The focused light still matches `:focus-visible` here, as it does in WebKit
+  // at the moment the lights turn grey.
+  it("takes the glyphs off the lights of an unfocused window", () => {
+    const style = document.head.appendChild(document.createElement("style"));
+    style.textContent = TITLEBAR;
+    const row = document.body.appendChild(document.createElement("div"));
+    row.className = "window-lights";
+    row.innerHTML = '<button class="maclight"><svg></svg></button>'.repeat(3);
+    const glyphs = () =>
+      [...row.querySelectorAll("svg")].map((svg) => getComputedStyle(svg).opacity);
+    try {
+      expect(glyphs()).toEqual(["0", "0", "0"]);
+      for (const light of row.querySelectorAll("button")) {
+        light.focus();
+        expect(glyphs()).toEqual(["1", "1", "1"]);
+        row.classList.add("is-blurred");
+        expect(glyphs()).toEqual(["0", "0", "0"]);
+        row.classList.remove("is-blurred");
+      }
+    } finally {
+      row.remove();
+      style.remove();
+    }
+  });
+
   // The lights used to change parent with the sidebar state, so the first
   // frame of the width animation moved them. The layer is parented to neither
   // pane and positioned against the window, which is what holds them still.

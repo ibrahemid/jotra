@@ -41,7 +41,6 @@ export default function ConfirmDialog() {
             classList={{ "has-diff": (req().hunks?.length ?? 0) > 0 }}
             onClick={(e) => e.stopPropagation()}
             role="alertdialog"
-            aria-modal="true"
             aria-labelledby="confirm-title"
             aria-describedby={req().message ? "confirm-message" : undefined}
           >

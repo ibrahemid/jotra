@@ -37,6 +37,7 @@ vi.mock("../../stores/global/ai-rewrite", () => ({
 }));
 
 import AiRewriteOverlay from "../../components/AiRewrite/AiRewriteOverlay";
+import { setContextMenuOpen } from "../../lib/context-menu-open";
 
 beforeEach(() => {
   for (const mock of Object.values(h)) mock.mockReset();
@@ -44,7 +45,10 @@ beforeEach(() => {
   setChanges(null);
 });
 
-afterEach(() => cleanup());
+afterEach(() => {
+  setContextMenuOpen(false);
+  cleanup();
+});
 
 function pressRun(): void {
   fireEvent.keyDown(window, { key: "Enter", metaKey: true });
@@ -59,6 +63,19 @@ describe("the rewrite preview's chords", () => {
       cleanup();
     }
     expect(h.discard).toHaveBeenCalledTimes(4);
+  });
+
+  it("leaves the keys to a context menu open over it", () => {
+    render(() => <AiRewriteOverlay />);
+    setContextMenuOpen(true);
+    fireEvent.keyDown(window, { key: "Escape" });
+    pressRun();
+    expect(h.discard).not.toHaveBeenCalled();
+    expect(h.apply).not.toHaveBeenCalled();
+
+    setContextMenuOpen(false);
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(h.discard).toHaveBeenCalledTimes(1);
   });
 
   it("the run chord applies only a finished result", () => {

@@ -284,6 +284,23 @@ function endOfStatement(masked: string, from: number): number {
 }
 
 /**
+ * The end of the first argument of the call whose parenthesis opens just before
+ * `from`: its top-level comma, or the call's own closing parenthesis.
+ */
+function endOfFirstArgument(masked: string, from: number): number {
+  let depth = 0;
+  for (let i = from; i < masked.length; i++) {
+    const ch = masked[i];
+    if ("([{".includes(ch)) depth++;
+    else if (")]}".includes(ch)) {
+      if (depth === 0) return i;
+      depth--;
+    } else if (ch === "," && depth === 0) return i;
+  }
+  return masked.length;
+}
+
+/**
  * A literal a user reads rather than a class name, a kind tag or a key: it
  * either holds a space or opens with a capital.
  */
@@ -401,12 +418,18 @@ function domStrings(file: string, text: string): Candidate[] {
     if (isSentence(literal.value)) candidates.push({ index: literal.start, text: literal.value });
   }
 
+  // A bare literal is the line whatever it looks like. Inside a choice or an
+  // options object the other literals are tags and ids, so those read only as
+  // prose.
   for (const match of masked.matchAll(/\bshowToast\s*\(/g)) {
     const argsAt = match.index + match[0].length;
-    const first = literals.find((literal) => literal.start >= argsAt);
-    if (!first) continue;
-    if (masked.slice(argsAt, first.start).trim() !== "") continue;
-    candidates.push({ index: first.start, text: first.value });
+    const end = endOfFirstArgument(masked, argsAt);
+    for (const literal of literals) {
+      if (literal.start < argsAt || literal.start >= end) continue;
+      const bare = masked.slice(argsAt, literal.start).trim() === "";
+      if (!bare && !isProse(literal.value)) continue;
+      candidates.push({ index: literal.start, text: literal.value });
+    }
   }
 
   for (const match of masked.matchAll(/(?:^|[^\w$.])return\b/g)) {
@@ -493,6 +516,20 @@ describe("the strings the guard reads", () => {
     expect(read("const line = `${n} notes are now in ${where}.`;")).toContain(
       "\u0000 notes are now in \u0000.",
     );
+  });
+
+  it("reads both branches of a choice a toast makes, and none of its tags", () => {
+    expect(
+      read(
+        'showToast(on ? "Couldn\'t add it" : "Couldn\'t remove it", kind === "buffer" ? "error" : "info");',
+      ),
+    ).toEqual(["Couldn't add it", "Couldn't remove it"]);
+    expect(
+      read('showToast(n === "note" ? `Saved as ${name}` : left ?? "Nothing moved", "success", 8000);'),
+    ).toEqual(["Saved as \u0000", "Nothing moved"]);
+    expect(
+      read('showToast({ text: open ? "Opened" : "Closed 2 tabs", type: "info", action: { label: "Undo", run: () => run("buffer.restore") } });').sort(),
+    ).toEqual(["Closed 2 tabs", "Opened", "Undo", "Undo"]);
   });
 
   it("leaves log lines, ids and class names alone", () => {

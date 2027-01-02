@@ -216,6 +216,7 @@ function createOsWindowStore() {
     titleBarDoubleClick,
     toggleFullscreen: () => api.toggleFullscreenWindow(),
     startDragging: () => api.startDraggingWindow(),
+    quit: () => api.quitApp(),
   };
 }
 

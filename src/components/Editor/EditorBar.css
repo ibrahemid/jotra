@@ -1,8 +1,6 @@
 /* The bar the editor puts between the tab strip and the note when the file
    under it needs an answer. One sheet for all four: they differ only in the
-   colour of the rail on their leading edge, which is what --editor-bar-rail
-   carries. The default is the neutral border, so a bar that is a question
-   rather than a fault does not spend the accent on it (ADR-030 §6). */
+   StatusIcon that leads them. */
 .editor-bar {
   display: flex;
   align-items: center;
@@ -10,20 +8,10 @@
   padding: var(--jotra-space-2) var(--jotra-space-4);
   background: var(--jotra-bg-selected);
   border-bottom: 1px solid var(--jotra-border);
-  border-left: 2px solid var(--editor-bar-rail, var(--jotra-border));
   box-shadow: var(--jotra-shadow-popover);
   font-size: var(--jotra-ui-sm);
   color: var(--jotra-fg);
   flex-shrink: 0;
-}
-
-.removed-on-disk-bar,
-.rename-skipped-bar {
-  --editor-bar-rail: var(--jotra-status-warning);
-}
-
-.save-failure-bar {
-  --editor-bar-rail: var(--jotra-status-error);
 }
 
 /* A bar whose text is a list stands its actions at the top of it. */

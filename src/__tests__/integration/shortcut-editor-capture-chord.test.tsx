@@ -107,6 +107,30 @@ describe("the capture chord's row", () => {
     expect(captureRow(container).textContent).toContain("Press a key");
   });
 
+  it("offers a Mac no function key macOS cannot register, on either row", async () => {
+    Object.defineProperty(window.navigator, "platform", { value: "MacIntel", configurable: true });
+    try {
+      h.setGlobalHotkey.mockRejectedValue(new Error("hotkey chord parse failed"));
+      h.setCaptureHotkey.mockRejectedValue(new Error("hotkey chord parse failed"));
+      const { container } = render(() => <ShortcutEditor />);
+      const windowRow = container.querySelector<HTMLElement>('[data-shortcut="global-toggle"]')!;
+      fireEvent.click(windowRow.querySelector('[data-action="record-global-shortcut"]')!);
+      fireEvent.keyDown(document, { key: "F21" });
+      fireEvent.click(captureRow(container).querySelector('[data-action="record-capture-shortcut"]')!);
+      fireEvent.keyDown(document, { key: "F22" });
+      fireEvent.click(container.querySelector('[data-action="save-shortcuts"]')!);
+      await settle();
+
+      for (const row of [windowRow, captureRow(container)]) {
+        expect(row.querySelector('[data-state="unusable"]')?.textContent).toBe(
+          "Jotra can't use that key. Pick a letter, number, punctuation, arrow, Space or F1–F20 key.",
+        );
+      }
+    } finally {
+      delete (window.navigator as unknown as Record<string, unknown>).platform;
+    }
+  });
+
   it("refuses the window's chord, which the OS can give to only one of them", async () => {
     const { container } = render(() => <ShortcutEditor />);
     fireEvent.click(captureRow(container).querySelector('[data-action="record-capture-shortcut"]')!);

@@ -81,11 +81,19 @@ function registerEveryMenuCommand(ran: string[]): void {
 }
 
 describe("the shared menu command list", () => {
-  it("offers every command on every platform, so nothing is macOS-only", () => {
+  it("offers every command on Windows and Linux, so nothing is macOS-only", () => {
+    const every = MENU_COMMANDS.map((entry) => entry.id);
+    expect(menuCommandsFor("win").map((entry) => entry.id)).toEqual(every);
+    expect(menuCommandsFor("linux").map((entry) => entry.id)).toEqual(every);
+  });
+
+  it("leaves only Quit out on macOS, whose bar draws its own", () => {
     const mac = menuCommandsFor("mac").map((entry) => entry.id);
-    expect(menuCommandsFor("win").map((entry) => entry.id)).toEqual(mac);
-    expect(menuCommandsFor("linux").map((entry) => entry.id)).toEqual(mac);
-    expect(mac.length).toBe(MENU_COMMANDS.length);
+    expect(MENU_COMMANDS.map((entry) => entry.id).filter((id) => !mac.includes(id))).toEqual([
+      "app.quit",
+    ]);
+    const quit = MENU_COMMANDS.find((entry) => entry.id === "app.quit")!;
+    expect(fixedMenuChords("mac")).toContainEqual({ chord: quit.accelerator, label: quit.label });
   });
 
   it("names a menu every entry can hang under", () => {
@@ -189,7 +197,7 @@ describe("the shared menu command list", () => {
 });
 
 describe("AppMenu", () => {
-  it("renders the same command set as the macOS menu, in the list's order", () => {
+  it("renders the shared list's commands, in the list's order", () => {
     const ran: string[] = [];
     registerEveryMenuCommand(ran);
 
@@ -297,15 +305,18 @@ describe("the macOS menu bar's own chords", () => {
     expect(fixedMenuChords("linux")).toEqual([]);
   });
 
-  it("are claimed by no command, editor chord or menu item", () => {
+  it("are claimed by no command, editor chord or menu item macOS has", () => {
     const native = new Set(NATIVE_MENU_CHORDS.map((item) => item.chord));
+    const mac = menuCommandsFor("mac");
+    const notOnMac = new Set(
+      MENU_COMMANDS.filter((entry) => !mac.includes(entry)).map((entry) => entry.id),
+    );
     const claimed = [
-      ...[...APP_REGISTRATIONS.values(), ...DICTATION_REGISTRATIONS.values()].flatMap((r) => [
-        r.keybinding,
-        ...r.aliases,
-      ]),
+      ...[...APP_REGISTRATIONS, ...DICTATION_REGISTRATIONS]
+        .filter(([id]) => !notOnMac.has(id))
+        .flatMap(([, r]) => [r.keybinding, ...r.aliases]),
       ...EDITOR_COMMAND_KEYS.flatMap((key) => [key.keybinding, ...(key.aliases ?? [])]),
-      ...MENU_COMMANDS.map((entry) => entry.accelerator ?? ""),
+      ...mac.map((entry) => entry.accelerator ?? ""),
     ].filter((chord) => native.has(chord));
     expect(claimed).toEqual([]);
   });

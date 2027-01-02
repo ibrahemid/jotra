@@ -315,7 +315,10 @@
 .maclight-min svg path   { stroke: var(--jotra-traffic-minimize-glyph); }
 .maclight-max svg path   { fill: var(--jotra-traffic-maximize-glyph); }
 
-.window-lights:hover .maclight svg {
+/* `:has()` outranks the unfocused window's rule below, and WebKit does not take
+   its style back when the window loses the keyboard. */
+.window-lights:hover .maclight svg,
+.window-lights:not(.is-blurred):has(.maclight:focus-visible) .maclight svg {
   opacity: 1;
 }
 

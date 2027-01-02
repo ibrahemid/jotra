@@ -28,25 +28,6 @@
   max-width: 400px;
 }
 
-/* The rail is the status carrier: it is the one place the tone is spent. */
-.toast-info::before,
-.toast-error::before,
-.toast-warning::before,
-.toast-success::before {
-  content: '';
-  position: absolute;
-  top: var(--jotra-space-3);
-  bottom: var(--jotra-space-3);
-  left: var(--jotra-space-2-5);
-  width: 3px;
-  border-radius: var(--jotra-r-pill);
-  background: var(--jotra-accent);
-}
-
-.toast-error::before { background: var(--jotra-status-error); }
-.toast-warning::before { background: var(--jotra-status-warning); }
-.toast-success::before { background: var(--jotra-status-success); }
-
 .toast-text {
   flex: 1;
   min-width: 0;

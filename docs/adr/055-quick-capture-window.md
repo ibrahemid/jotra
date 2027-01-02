@@ -2,7 +2,7 @@
 
 ## Status
 
-Accepted, 2026-10-15.
+Accepted, 2026-10-15. Amended 2027-01-02: closing the main window quits (below).
 
 ## Context
 
@@ -23,3 +23,8 @@ Adding one line to Today's File took the summon chord, the full window with its 
 - The resident app holds a second web view.
 - On Linux the window manager decides where focus goes when the note hides.
 - Capture works only where a global chord does: a Wayland session reports both chords as unsupported.
+
+## Amendment, 2027-01-02: closing the main window quits
+
+- Alt+F4 and the taskbar's Close destroy the main window once its close handler has written what it holds. Tauri ends the process with its last window, and the capture window, hidden, is one. So the run loop asks for the exit itself when `main` is destroyed (`capture::ends_the_app`), after clearing `frontend_ready`: no page is left to answer the quit flush, and Rust writes what it holds and goes.
+- The title bar's close button still hides the window.

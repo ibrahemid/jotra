@@ -1,14 +1,62 @@
 /* The window, on the background the note will stand on. Nothing behind it is
-   worth looking through to, so there is no scrim. The panel centres itself
-   with auto margins, so a panel taller than the window scrolls from its top. */
+   worth looking through to, so there is no scrim. */
 .first-run-setup {
   position: fixed;
   inset: 0;
   z-index: var(--jotra-z-modal);
   display: flex;
-  padding: var(--jotra-space-7);
+  flex-direction: column;
   background: var(--jotra-bg-canvas);
   font-family: var(--jotra-font-ui);
+}
+
+/* GNOME's window sits inside the shadow it draws, and the screen fills the
+   window rather than the shadow. */
+:root[data-platform="linux"] .app-container:not(.is-maximized) .first-run-setup {
+  inset: var(--jotra-frame-shadow-inset);
+  border-radius: var(--jotra-r-window);
+  overflow: hidden;
+}
+
+/* The height and the insets of the chrome row under it, the frame's 1px edge on
+   macOS with them, so the controls stay put when the screen leaves. */
+.first-run-setup-bar {
+  flex: none;
+  display: flex;
+  align-items: center;
+  height: 45px;
+  padding: 1px 0 0 21px;
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+:root[data-platform="win"] .first-run-setup-bar {
+  justify-content: flex-end;
+  height: 32px;
+  padding: 0;
+}
+
+:root[data-platform="linux"] .first-run-setup-bar {
+  justify-content: flex-end;
+  height: 47px;
+  padding: var(--jotra-space-2-5) 7px 7px;
+}
+
+:root[data-platform="win"] .first-run-setup-bar.is-blurred .winctrl {
+  opacity: 0.5;
+}
+
+:root[data-platform="linux"] .first-run-setup-bar.is-blurred .gnomectrl {
+  filter: opacity(0.5);
+}
+
+/* The panel centres itself with auto margins, so a panel taller than the
+   window scrolls from its top, under the bar. */
+.first-run-setup-body {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  padding: var(--jotra-space-5) var(--jotra-space-7) var(--jotra-space-7);
   overflow-y: auto;
 }
 
@@ -69,7 +117,7 @@
 }
 
 @media (max-width: 600px) {
-  .first-run-setup {
+  .first-run-setup-body {
     padding: var(--jotra-space-5);
   }
 

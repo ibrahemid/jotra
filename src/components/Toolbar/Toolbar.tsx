@@ -82,7 +82,7 @@ export default function Toolbar() {
       class="jotra-toolbar"
       classList={{ "leads-lights": leadsLights() }}
       role="toolbar"
-      aria-label="File actions"
+      aria-label="Main"
       data-platform={platform}
       onMouseDown={region?.onMouseDown}
       onDblClick={region?.onDblClick}

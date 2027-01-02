@@ -87,7 +87,6 @@ export default function ContextPackModal() {
           class="context-pack-dialog"
           onClick={(e) => e.stopPropagation()}
           role="dialog"
-          aria-modal="true"
           aria-labelledby="context-pack-title"
         >
           <div id="context-pack-title" class="context-pack-title">

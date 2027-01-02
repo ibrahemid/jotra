@@ -90,7 +90,6 @@ export default function PromptFillModal() {
             class="placeholders-dialog"
             onClick={(e) => e.stopPropagation()}
             role="dialog"
-            aria-modal="true"
             aria-labelledby="placeholders-title"
           >
             <div id="placeholders-title" class="placeholders-title">

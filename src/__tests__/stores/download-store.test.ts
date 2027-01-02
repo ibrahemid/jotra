@@ -1,13 +1,17 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import { createDownloadStore } from "../../stores/window/download-store";
+import type { OpenOutcome } from "../../stores/global/buffer-registry";
+import type { BufferDocument } from "../../types/buffer";
 import { saveStatusStore } from "../../stores/global/save-status";
 
 const materialiseNote = vi.hoisted(() => vi.fn().mockResolvedValue(undefined));
 const cancelMaterialiseNote = vi.hoisted(() => vi.fn().mockResolvedValue(undefined));
+const filesNotOpened = vi.hoisted(() => vi.fn().mockResolvedValue(undefined));
 
 vi.mock("../../services/tauri", () => ({
   materialiseNote,
   cancelMaterialiseNote,
+  filesNotOpened,
 }));
 
 const onEvent = vi.hoisted(() => vi.fn().mockResolvedValue(() => undefined));
@@ -20,10 +24,18 @@ const NOTE = {
   provider: "iCloud Drive",
 };
 
+const OPENED: OpenOutcome = {
+  kind: "opened",
+  doc: { id: "away", title: NOTE.title } as unknown as BufferDocument,
+  existed: false,
+  mode: { kind: "Normal" },
+};
+
 describe("download store", () => {
   beforeEach(() => {
     materialiseNote.mockClear();
     cancelMaterialiseNote.mockClear();
+    filesNotOpened.mockClear();
     onEvent.mockClear();
     onEvent.mockResolvedValue(() => undefined);
   });
@@ -58,7 +70,7 @@ describe("download store", () => {
 
   it("opens the note once and drops the entry when the bytes arrive", async () => {
     const downloads = createDownloadStore();
-    const reopen = vi.fn().mockResolvedValue(undefined);
+    const reopen = vi.fn().mockResolvedValue(OPENED);
     downloads.attachOpener(reopen);
 
     await downloads.start(NOTE);
@@ -74,7 +86,7 @@ describe("download store", () => {
 
   it("opens a note that finished behind another one without taking the screen", async () => {
     const downloads = createDownloadStore();
-    const reopen = vi.fn().mockResolvedValue(undefined);
+    const reopen = vi.fn().mockResolvedValue(OPENED);
     downloads.attachOpener(reopen);
 
     await downloads.start(NOTE);
@@ -97,7 +109,7 @@ describe("download store", () => {
 
   it("cancelling calls the cancel command and opens nothing", async () => {
     const downloads = createDownloadStore();
-    const reopen = vi.fn().mockResolvedValue(undefined);
+    const reopen = vi.fn().mockResolvedValue(OPENED);
     downloads.attachOpener(reopen);
 
     await downloads.start(NOTE);
@@ -111,7 +123,7 @@ describe("download store", () => {
 
   it("a done event for a note that was cancelled opens nothing", async () => {
     const downloads = createDownloadStore();
-    const reopen = vi.fn().mockResolvedValue(undefined);
+    const reopen = vi.fn().mockResolvedValue(OPENED);
     downloads.attachOpener(reopen);
 
     await downloads.start(NOTE);
@@ -231,7 +243,7 @@ describe("download store", () => {
 
   it("opens the note once when a second attempt gets the bytes", async () => {
     const downloads = createDownloadStore();
-    const reopen = vi.fn().mockResolvedValue(undefined);
+    const reopen = vi.fn().mockResolvedValue(OPENED);
     downloads.attachOpener(reopen);
 
     await downloads.start(NOTE);
@@ -316,7 +328,7 @@ describe("download store", () => {
 
   it("ignores an event for a note it is not waiting on", async () => {
     const downloads = createDownloadStore();
-    const reopen = vi.fn().mockResolvedValue(undefined);
+    const reopen = vi.fn().mockResolvedValue(OPENED);
     downloads.attachOpener(reopen);
 
     await downloads.handle({ path: "/home/user/Jotra/other.md", state: "done" });
@@ -330,5 +342,111 @@ describe("download store", () => {
     await downloads.start({ ...NOTE, provider: null });
 
     expect(downloads.pending()[0].provider).toBeNull();
+  });
+});
+
+// A `jotra --wait` on a file still downloading has no tab whose close would
+// answer it, so the download's own end does.
+describe("a jotra command waiting on a download", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    onEvent.mockResolvedValue(() => undefined);
+  });
+
+  it("returns when the person cancels the download, once the permission is back", async () => {
+    const order: string[] = [];
+    cancelMaterialiseNote.mockImplementationOnce(async () => void order.push("permission back"));
+    filesNotOpened.mockImplementationOnce(async () => void order.push("answered"));
+    const downloads = createDownloadStore();
+    await downloads.start(NOTE);
+    expect(filesNotOpened).not.toHaveBeenCalled();
+
+    await downloads.dismiss(NOTE.path);
+
+    expect(filesNotOpened).toHaveBeenCalledExactlyOnceWith([NOTE.path]);
+    expect(order).toEqual(["permission back", "answered"]);
+
+    // The cancel comes back as an event for an entry that is already gone.
+    await downloads.handle({ path: NOTE.path, state: "cancelled" });
+    expect(filesNotOpened).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps waiting on a download that stopped, until its tab is closed", async () => {
+    const downloads = createDownloadStore();
+    downloads.attachOpener(vi.fn().mockRejectedValue(new Error("EACCES: permission denied")));
+    await downloads.start(NOTE);
+
+    for (const state of ["failed", "timed_out", "done"] as const) {
+      await downloads.handle({ path: NOTE.path, state });
+      expect(downloads.pending(), state).toHaveLength(1);
+      expect(filesNotOpened, state).not.toHaveBeenCalled();
+      await downloads.retry(NOTE.path);
+    }
+
+    await downloads.handle({ path: NOTE.path, state: "failed", message: "offline" });
+    await downloads.dismiss(NOTE.path);
+    expect(filesNotOpened).toHaveBeenCalledExactlyOnceWith([NOTE.path]);
+  });
+
+  it("returns when a download is called off from outside the window", async () => {
+    const downloads = createDownloadStore();
+    await downloads.start(NOTE);
+    await downloads.handle({ path: NOTE.path, state: "cancelled" });
+
+    expect(downloads.pending()).toEqual([]);
+    expect(filesNotOpened).toHaveBeenCalledExactlyOnceWith([NOTE.path]);
+  });
+
+  it("returns when the file landed and the person declined to open it", async () => {
+    const downloads = createDownloadStore();
+    downloads.attachOpener(async (path) => ({ kind: "declined", path }));
+    await downloads.start(NOTE);
+    await downloads.handle({ path: NOTE.path, state: "done" });
+
+    expect(filesNotOpened).toHaveBeenCalledExactlyOnceWith([NOTE.path]);
+  });
+
+  it("keeps waiting on a file that opened, or that is downloading again", async () => {
+    for (const outcome of [
+      OPENED,
+      { kind: "not-downloaded", path: NOTE.path, provider: null } as const,
+    ]) {
+      const downloads = createDownloadStore();
+      downloads.attachOpener(async () => outcome);
+      await downloads.start(NOTE);
+      await downloads.handle({ path: NOTE.path, state: "done" });
+    }
+    expect(filesNotOpened).not.toHaveBeenCalled();
+  });
+
+  it("keeps waiting when the file was asked for again while the cancel was out", async () => {
+    let handedBack: () => void = () => undefined;
+    cancelMaterialiseNote.mockReturnValueOnce(
+      new Promise<void>((resolve) => {
+        handedBack = resolve;
+      }),
+    );
+    const downloads = createDownloadStore();
+    await downloads.start(NOTE);
+    const dismissed = downloads.dismiss(NOTE.path);
+    await downloads.start(NOTE);
+    handedBack();
+    await dismissed;
+
+    expect(downloads.pending()).toHaveLength(1);
+    expect(filesNotOpened).not.toHaveBeenCalled();
+  });
+
+  it("lets the tab go when the answer could not be given", async () => {
+    filesNotOpened.mockRejectedValueOnce(new Error("no ipc bridge"));
+    const logged = vi.spyOn(console, "error").mockImplementation(() => {});
+    const downloads = createDownloadStore();
+    await downloads.start(NOTE);
+
+    await expect(downloads.dismiss(NOTE.path)).resolves.toBeUndefined();
+
+    expect(downloads.pending()).toEqual([]);
+    expect(logged).toHaveBeenCalled();
+    logged.mockRestore();
   });
 });

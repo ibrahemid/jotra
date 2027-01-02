@@ -8,6 +8,10 @@ import type { BufferDocument } from "../../types/buffer";
 const mocks = vi.hoisted(() => ({
   firstRunState: vi.fn(),
   finishFirstRun: vi.fn(),
+  hideWindow: vi.fn().mockResolvedValue(undefined),
+  startDraggingWindow: vi.fn().mockResolvedValue(undefined),
+  performTitleBarDoubleClick: vi.fn().mockResolvedValue(undefined),
+  isWindowMaximized: vi.fn().mockResolvedValue(false),
 }));
 
 vi.mock("../../services/tauri", () => ({
@@ -26,6 +30,10 @@ vi.mock("../../services/tauri", () => ({
   previewSetLayout: vi.fn().mockResolvedValue(undefined),
   getConfig: vi.fn(),
   updateConfig: vi.fn().mockResolvedValue(undefined),
+  hideWindow: mocks.hideWindow,
+  startDraggingWindow: mocks.startDraggingWindow,
+  performTitleBarDoubleClick: mocks.performTitleBarDoubleClick,
+  isWindowMaximized: mocks.isWindowMaximized,
 }));
 
 // The store is the app's singleton and reads the launch once, and the Apps
@@ -233,7 +241,7 @@ describe("the format the first launch asks about", () => {
 
     const panel = container.querySelector<HTMLElement>(".first-run-setup-panel");
     expect(panel?.getAttribute("role")).toBe("dialog");
-    expect(panel?.getAttribute("aria-modal")).toBe("true");
+    expect(panel?.hasAttribute("aria-modal")).toBe(false);
     const heading = panel?.getAttribute("aria-labelledby");
     expect(heading).not.toBeNull();
     expect(container.querySelector(`#${heading}`)?.textContent).toBe("Default format");
@@ -324,5 +332,89 @@ describe("the format the first launch asks about", () => {
     expect(configStore.config().files.default_extension).toBe("md");
     expect(bufferRegistry.activeTabs().map((b) => b.id)).toContain(DOC.id);
     expect(win!.tabs.activeTabId()).toBe(DOC.id);
+  });
+});
+
+describe("the window under the first launch's question", () => {
+  const hosts = [
+    { platform: "MacIntel", controls: ["Hide", "Minimize", "Full screen"] },
+    { platform: "Win32", controls: ["Minimize", "Maximize", "Hide"] },
+    { platform: "Linux x86_64", controls: ["Hide"] },
+  ];
+
+  beforeEach(() => {
+    mocks.firstRunState.mockReset().mockResolvedValue({
+      first_run: true,
+      hint_dismissed: false,
+      file_manager: "Finder",
+    });
+    mocks.finishFirstRun.mockReset().mockResolvedValue(null);
+    mocks.hideWindow.mockClear();
+    mocks.startDraggingWindow.mockClear();
+    mocks.performTitleBarDoubleClick.mockClear();
+    renewFirstRunStore();
+  });
+
+  afterEach(() => {
+    cleanup();
+    delete (window.navigator as unknown as Record<string, unknown>).platform;
+  });
+
+  async function mountOn(platform: string) {
+    Object.defineProperty(window.navigator, "platform", { value: platform, configurable: true });
+    await firstRunStore.load();
+    const { container } = mount();
+    return { container, bar: container.querySelector<HTMLElement>(".first-run-setup-bar")! };
+  }
+
+  function control(bar: HTMLElement, name: string): HTMLButtonElement {
+    return bar.querySelector<HTMLButtonElement>(`button[aria-label="${name}"]`)!;
+  }
+
+  for (const { platform, controls } of hosts) {
+    it(`is hidden and moved from its own bar on ${platform}`, async () => {
+      const { container, bar } = await mountOn(platform);
+      expect(
+        [...bar.querySelectorAll("button")].map((button) => button.getAttribute("aria-label")),
+      ).toEqual(controls);
+
+      const hide = control(bar, "Hide");
+      expect(hide.closest("[inert], [aria-hidden='true']")).toBeNull();
+      fireEvent.click(hide);
+      expect(mocks.hideWindow).toHaveBeenCalledTimes(1);
+      expect(mocks.startDraggingWindow).not.toHaveBeenCalled();
+
+      fireEvent.mouseDown(bar, { button: 0, detail: 1 });
+      expect(mocks.startDraggingWindow).toHaveBeenCalledTimes(1);
+
+      // The bar outlives the step, so the controls stay under the pointer.
+      await continueToApps(container);
+      expect(container.querySelector(".first-run-setup-bar")).toBe(bar);
+      expect(control(bar, "Hide").closest("[inert], [aria-hidden='true']")).toBeNull();
+    });
+  }
+
+  it("answers a double-click on the bar as the title bar does", async () => {
+    const { bar } = await mountOn("MacIntel");
+    fireEvent.mouseDown(bar, { button: 0, detail: 2, clientX: 200, clientY: 10 });
+    fireEvent.dblClick(bar, { clientX: 200, clientY: 10 });
+    expect(mocks.performTitleBarDoubleClick).toHaveBeenCalledTimes(1);
+  });
+
+  it("leaves the keyboard on the chosen format when the bar is pressed", async () => {
+    const { container, bar } = await mountOn("Win32");
+    const chosen = option(container, "txt");
+    expect(document.activeElement).toBe(chosen);
+
+    // A press the page did not cancel moves the focus to what was pressed.
+    for (const target of [control(bar, "Maximize"), bar]) {
+      expect(fireEvent.mouseDown(target, { button: 0, detail: 1 })).toBe(false);
+    }
+    expect(document.activeElement).toBe(chosen);
+
+    fireEvent.keyDown(chosen, { key: "Tab" });
+    expect(document.activeElement).toBe(continueButton(container));
+    fireEvent.keyDown(continueButton(container), { key: "Tab" });
+    expect(document.activeElement).toBe(chosen);
   });
 });

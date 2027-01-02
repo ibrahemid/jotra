@@ -6,7 +6,9 @@
 //! phase machine and mirrored to the frontend as a `jotra://update-status`
 //! event carrying the full [`UpdatePhase`].
 
+use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use jotra_core::update::auto_check::{
@@ -15,9 +17,9 @@ use jotra_core::update::auto_check::{
 use jotra_core::update::install::{
     is_managed, InstallFacts, MARKER_SEARCH_LEVELS, PACKAGE_MANAGER_MARKER,
 };
-use jotra_core::update::{UpdateEvent, UpdatePhase};
+use jotra_core::update::{Start, UpdateEvent, UpdatePhase};
 use tauri::{AppHandle, Manager};
-use tauri_plugin_updater::UpdaterExt;
+use tauri_plugin_updater::{Update, UpdaterExt};
 
 /// File under the Jotra data dir holding the epoch-ms of the last silent
 /// update check. Kept out of `config.toml` so interval bookkeeping never
@@ -58,6 +60,15 @@ const PROGRESS_EMIT_INTERVAL: Duration = Duration::from_millis(100);
 
 /// Delay before the first silent check after launch.
 const FIRST_SILENT_CHECK_DELAY: Duration = Duration::from_secs(5);
+
+/// How long a check waits for the update server before it ends as failed.
+const CHECK_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// What the person reads when [`CHECK_TIMEOUT`] passes with no answer.
+const NO_ANSWER: &str = "The update server did not answer.";
+
+/// What the person reads when there is no better reason to give.
+const UPDATE_FAILED: &str = "Update failed.";
 
 /// The facts [`is_managed`] decides on, read from the disk and the
 /// environment.
@@ -156,7 +167,11 @@ pub fn run_silent_checks(app: AppHandle) {
         let last_ms = last_known_check(read_last_check_ms(&jotra_dir), last_run_ms);
         match next_silent_check_step(auto_check, last_ms, now_ms) {
             SilentCheckStep::CheckNow => {
-                if tauri::async_runtime::block_on(run_update_check(app.clone(), false)) {
+                let ran = tauri::async_runtime::block_on(check_silently(
+                    Phases::of(&app),
+                    ask_server(&app),
+                ));
+                if ran {
                     last_run_ms = Some(now_ms);
                     write_last_check_ms(&jotra_dir, now_ms);
                 } else {
@@ -168,115 +183,35 @@ pub fn run_silent_checks(app: AppHandle) {
     }
 }
 
-/// Checks for an update and notifies the frontend.
+/// Checks for an update the person asked for, and shows them every outcome.
 ///
-/// `user_initiated` controls visibility: a manual check surfaces every
-/// outcome (checking, up-to-date, failed). The silent startup check stays
-/// quiet on "no update" and on failure — pre-launch the endpoint 404s by
-/// design, and a missing update server must never spam logs or flash a
-/// banner. Only a genuinely available update is surfaced from the silent
-/// path.
+/// A silent check already under way answers for this one, so the server is
+/// asked once.
 #[tauri::command]
 pub async fn check_for_update(app: AppHandle) -> Result<(), String> {
-    run_update_check(app, true).await;
+    check(Phases::of(&app), ask_server(&app)).await;
     Ok(())
 }
 
-/// Downloads and installs the available update, streaming throttled progress
+/// Downloads and installs the update on offer, streaming throttled progress
 /// to the frontend, then stages the app for restart.
+///
+/// Runs from an offered update only, so a second click finds the phase the
+/// first one left and downloads nothing.
 #[tauri::command]
 pub async fn download_and_install_update(app: AppHandle) -> Result<(), String> {
-    let updater = build_updater(&app).map_err(|e| sanitize_update_error(&e.to_string()))?;
-
-    advance(&app, UpdateEvent::CheckStarted);
-    let update = match updater.check().await {
-        Ok(Some(update)) => {
-            let managed = running_install_is_managed();
-            let phase = advance(
-                &app,
-                UpdateEvent::UpdateFound {
-                    version: update.version.clone(),
-                    managed,
-                },
-            );
-            if managed {
-                emit_phase(&app, &phase);
-                return Ok(());
-            }
-            update
-        }
-        Ok(None) => {
-            let phase = advance(&app, UpdateEvent::NoUpdate);
-            emit_phase(&app, &phase);
-            return Ok(());
-        }
-        Err(e) => {
-            let phase = advance(
-                &app,
-                UpdateEvent::Errored {
-                    message: sanitize_update_error(&e.to_string()),
-                },
-            );
-            emit_phase(&app, &phase);
-            return Ok(());
-        }
-    };
-
-    let downloading = advance(&app, UpdateEvent::DownloadStarted { total: None });
-    emit_phase(&app, &downloading);
-
-    let progress_app = app.clone();
-    let mut downloaded: u64 = 0;
-    let mut last_emit = Instant::now();
-
-    let result = update
-        .download_and_install(
-            |chunk_len, content_length| {
-                downloaded += chunk_len as u64;
-                if last_emit.elapsed() >= PROGRESS_EMIT_INTERVAL {
-                    last_emit = Instant::now();
-                    let phase = advance(
-                        &progress_app,
-                        UpdateEvent::DownloadProgressed {
-                            downloaded,
-                            total: content_length,
-                        },
-                    );
-                    emit_phase(&progress_app, &phase);
-                }
-            },
-            || {
-                let phase = advance(&progress_app, UpdateEvent::DownloadCompleted);
-                emit_phase(&progress_app, &phase);
-            },
-        )
-        .await;
-
-    match result {
-        Ok(()) => {
-            let phase = advance(&app, UpdateEvent::InstallCompleted);
-            emit_phase(&app, &phase);
-            tracing::info!("update installed; awaiting restart");
-        }
-        Err(e) => {
-            let phase = advance(
-                &app,
-                UpdateEvent::Errored {
-                    message: sanitize_update_error(&e.to_string()),
-                },
-            );
-            emit_phase(&app, &phase);
-            tracing::warn!("update install failed");
-        }
-    }
+    let phases = Phases::of(&app);
+    install(phases, ask_server(&app), |update| download(phases, update)).await;
     Ok(())
 }
 
 /// Dismisses the update surface, returning the phase to idle.
+///
+/// Async so it waits for the phase off the main thread, which delivers what
+/// the holder of the phase is telling the window.
 #[tauri::command]
-pub fn dismiss_update(app: AppHandle) {
-    let phase = advance(&app, UpdateEvent::Dismissed);
-    emit_phase(&app, &phase);
+pub async fn dismiss_update(app: AppHandle) {
+    Phases::of(&app).advance([UpdateEvent::Dismissed]);
 }
 
 /// Relaunches the app to apply a staged update.
@@ -305,127 +240,245 @@ pub async fn restart_app(app: AppHandle) {
     }
 }
 
-/// The outcome a check reaches, for the visibility decision.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum CheckOutcome {
-    Started,
-    UpdateFound,
-    NoUpdate,
-    Errored,
+/// The window that mirrors the update phase. A trait so the steps of a check
+/// and an install can be tested without one.
+trait PhaseWindow: Sync {
+    fn show_phase(&self, phase: &UpdatePhase);
 }
 
-/// Whether a check outcome is surfaced to the user. A user-initiated check
-/// surfaces every phase; the silent startup check stays invisible unless a
-/// genuine update is found — otherwise a quick launch-and-quit would spam a
-/// toast on every boot (the release endpoint 404s pre-launch). This is the
-/// single source of the visibility policy, shared by `run_update_check` and
-/// `finish_check_failure`.
-fn surfaces_to_user(user_initiated: bool, outcome: CheckOutcome) -> bool {
-    user_initiated || outcome == CheckOutcome::UpdateFound
+impl PhaseWindow for AppHandle {
+    fn show_phase(&self, phase: &UpdatePhase) {
+        if let Err(e) = emit_event(self, JotraFrontendEvent::UpdateStatus(phase.clone())) {
+            tracing::warn!(error = %e, "failed to emit update status");
+        }
+    }
 }
 
-/// Runs a check, advancing the phase machine and emitting status per the
-/// `user_initiated` visibility policy. Shared by the IPC command and
-/// [`run_silent_checks`].
+/// The update phase the commands share, and the window that mirrors it.
 ///
-/// A silent check starts only while no update phase is showing or in flight
-/// ([`UpdatePhase::start_silent_check`]); it returns `false` then, and `true`
-/// once it has run.
-pub async fn run_update_check(app: AppHandle, user_initiated: bool) -> bool {
-    let checking = if user_initiated {
-        advance(&app, UpdateEvent::CheckStarted)
-    } else {
-        match try_start_silent_check(&app) {
-            Some(phase) => phase,
-            None => {
-                tracing::debug!("silent update check skipped: an update phase is showing");
-                return false;
-            }
+/// A move and the showing of it share one hold of the lock, so the window
+/// hears the phases in the order they were reached, whichever thread reached
+/// them.
+#[derive(Clone, Copy)]
+struct Phases<'a> {
+    held: &'a Mutex<UpdatePhase>,
+    window: &'a dyn PhaseWindow,
+}
+
+impl<'a> Phases<'a> {
+    fn of(app: &'a AppHandle) -> Self {
+        Self {
+            held: &app.state::<AppState>().inner().update_phase,
+            window: app,
         }
-    };
-    if surfaces_to_user(user_initiated, CheckOutcome::Started) {
-        emit_phase(&app, &checking);
     }
 
-    let updater = match build_updater(&app) {
-        Ok(updater) => updater,
-        Err(e) => {
-            finish_check_failure(&app, user_initiated, &e.to_string());
-            return true;
-        }
-    };
-
-    match updater.check().await {
-        Ok(Some(update)) => {
-            tracing::info!(version = %update.version, "update available");
-            let phase = advance(
-                &app,
-                UpdateEvent::UpdateFound {
-                    version: update.version,
-                    managed: running_install_is_managed(),
-                },
-            );
-            if surfaces_to_user(user_initiated, CheckOutcome::UpdateFound) {
-                emit_phase(&app, &phase);
-            }
-        }
-        Ok(None) => {
-            tracing::debug!("no update available");
-            let phase = advance(&app, UpdateEvent::NoUpdate);
-            if surfaces_to_user(user_initiated, CheckOutcome::NoUpdate) {
-                emit_phase(&app, &phase);
-            } else {
-                advance(&app, UpdateEvent::Dismissed);
-            }
-        }
-        Err(e) => finish_check_failure(&app, user_initiated, &e.to_string()),
+    /// Starts what the person asked for, when the phase lets it run. Either
+    /// way the window is shown the phase that leaves.
+    fn start(self, ask: impl FnOnce(&UpdatePhase) -> Start) -> Option<Run<'a>> {
+        let mut held = recover_poison(self.held.lock(), "commands::update::start");
+        let start = ask(&held);
+        self.move_to(&mut held, start.phase);
+        start.runs.then(|| Run {
+            phases: self,
+            ended: false,
+        })
     }
+
+    /// Starts a check nobody asked for, when the phase lets it run.
+    fn start_silently(self) -> Option<Run<'a>> {
+        let mut held = recover_poison(self.held.lock(), "commands::update::start_silently");
+        let checking = held.start_silent_check()?;
+        self.move_to(&mut held, checking);
+        Some(Run {
+            phases: self,
+            ended: false,
+        })
+    }
+
+    /// Feeds `events` to the phase machine, shows the phase they lead to and
+    /// answers it. An event the phase refuses is logged and left out.
+    fn advance(&self, events: impl IntoIterator<Item = UpdateEvent>) -> UpdatePhase {
+        let mut held = recover_poison(self.held.lock(), "commands::update::advance");
+        let mut reached = held.clone();
+        for event in events {
+            match reached.apply(event) {
+                Ok(next) => reached = next,
+                Err(illegal) => tracing::warn!(%illegal, "ignored illegal update transition"),
+            }
+        }
+        self.move_to(&mut held, reached);
+        held.clone()
+    }
+
+    fn move_to(&self, held: &mut UpdatePhase, next: UpdatePhase) {
+        if next.is_shown_after(held) {
+            self.window.show_phase(&next);
+        }
+        *held = next;
+    }
+}
+
+/// A check or an install under way. The phase refuses every other start until
+/// it ends, so one dropped before that, by a panic, ends as failed.
+struct Run<'a> {
+    phases: Phases<'a>,
+    ended: bool,
+}
+
+impl Run<'_> {
+    /// Ends the run with `event`, and answers the phase that leaves.
+    fn end(mut self, event: UpdateEvent) -> UpdatePhase {
+        self.ended = true;
+        self.phases.advance([event])
+    }
+}
+
+impl Drop for Run<'_> {
+    fn drop(&mut self) {
+        if self.ended {
+            return;
+        }
+        tracing::warn!("an update check or install stopped before it ended");
+        self.phases.advance([UpdateEvent::Errored {
+            message: UPDATE_FAILED.to_string(),
+        }]);
+    }
+}
+
+/// An update the server offers this install.
+struct Offer<P> {
+    version: String,
+    /// The package manager that installed Jotra delivers it ([`is_managed`]).
+    managed: bool,
+    /// What an install downloads.
+    package: P,
+}
+
+/// What a check came back with: an offer, no newer version, or why it failed
+/// in words the person can be shown.
+type Answer<P> = Result<Option<Offer<P>>, String>;
+
+/// Runs a check the person asked for. `ask` is awaited only when the phase
+/// lets the check run ([`UpdatePhase::start_check`]).
+async fn check<P>(phases: Phases<'_>, ask: impl Future<Output = Answer<P>>) {
+    if let Some(run) = phases.start(UpdatePhase::start_check) {
+        end_check(run, ask.await);
+    }
+}
+
+/// Runs a check nobody asked for, and says whether it ran: one starts only
+/// while no update phase is showing or in flight
+/// ([`UpdatePhase::start_silent_check`]).
+async fn check_silently<P>(phases: Phases<'_>, ask: impl Future<Output = Answer<P>>) -> bool {
+    let Some(run) = phases.start_silently() else {
+        tracing::debug!("silent update check skipped: an update phase is showing");
+        return false;
+    };
+    end_check(run, ask.await);
     true
 }
 
-fn finish_check_failure(app: &AppHandle, user_initiated: bool, raw: &str) {
-    let message = sanitize_update_error(raw);
-    let phase = advance(app, UpdateEvent::Errored { message });
-    if surfaces_to_user(user_initiated, CheckOutcome::Errored) {
-        emit_phase(app, &phase);
-        tracing::warn!("update check failed");
-    } else {
-        advance(app, UpdateEvent::Dismissed);
-        tracing::debug!("silent update check failed");
+/// Ends a check with the server's answer. A silent check that failed is logged
+/// at debug level: before a release there is no feed to answer it, and every
+/// launch would warn.
+fn end_check<P>(run: Run<'_>, answer: Answer<P>) {
+    match answer {
+        Ok(Some(offer)) => {
+            tracing::info!(version = %offer.version, "update available");
+            run.end(UpdateEvent::UpdateFound {
+                version: offer.version,
+                managed: offer.managed,
+            });
+        }
+        Ok(None) => {
+            tracing::debug!("no update available");
+            run.end(UpdateEvent::NoUpdate);
+        }
+        Err(message) => match run.end(UpdateEvent::Errored { message }) {
+            UpdatePhase::Idle => tracing::debug!("silent update check failed"),
+            _ => tracing::warn!("update check failed"),
+        },
     }
 }
 
-fn advance(app: &AppHandle, event: UpdateEvent) -> UpdatePhase {
-    let state = app.state::<AppState>();
-    let mut guard = recover_poison(state.update_phase.lock(), "commands::update::advance");
-    match guard.apply(event) {
-        Ok(next) => {
-            *guard = next.clone();
-            next
+/// Installs the update on offer: asks the server for it again, then hands the
+/// package to `download`. Nothing is asked unless the phase lets the install
+/// run ([`UpdatePhase::start_install`]).
+async fn install<P, D>(
+    phases: Phases<'_>,
+    ask: impl Future<Output = Answer<P>>,
+    download: impl FnOnce(P) -> D,
+) where
+    D: Future<Output = Result<(), String>>,
+{
+    let Some(run) = phases.start(UpdatePhase::start_install) else {
+        return;
+    };
+    let offer = match ask.await {
+        Ok(Some(offer)) if !offer.managed => offer,
+        answer => return end_check(run, answer),
+    };
+    phases.advance([
+        UpdateEvent::UpdateFound {
+            version: offer.version,
+            managed: false,
+        },
+        UpdateEvent::DownloadStarted { total: None },
+    ]);
+    match download(offer.package).await {
+        Ok(()) => {
+            run.end(UpdateEvent::InstallCompleted);
+            tracing::info!("update installed; awaiting restart");
         }
-        Err(illegal) => {
-            tracing::warn!(%illegal, "ignored illegal update transition");
-            guard.clone()
+        Err(message) => {
+            run.end(UpdateEvent::Errored { message });
+            tracing::warn!("update install failed");
         }
     }
 }
 
-/// Starts a silent check in one hold of the lock. Returns the new phase, or
-/// `None` when the phase refused it ([`UpdatePhase::start_silent_check`]).
-fn try_start_silent_check(app: &AppHandle) -> Option<UpdatePhase> {
-    let state = app.state::<AppState>();
-    let mut guard = recover_poison(
-        state.update_phase.lock(),
-        "commands::update::try_start_silent_check",
-    );
-    let next = guard.start_silent_check()?;
-    *guard = next.clone();
-    Some(next)
+/// Downloads `update` and installs it, moving the phase as it goes.
+async fn download(phases: Phases<'_>, update: Update) -> Result<(), String> {
+    let mut downloaded: u64 = 0;
+    let mut last_emit = Instant::now();
+    update
+        .download_and_install(
+            |chunk_len, total| {
+                downloaded += chunk_len as u64;
+                if last_emit.elapsed() >= PROGRESS_EMIT_INTERVAL {
+                    last_emit = Instant::now();
+                    phases.advance([UpdateEvent::DownloadProgressed { downloaded, total }]);
+                }
+            },
+            || {
+                phases.advance([UpdateEvent::DownloadCompleted]);
+            },
+        )
+        .await
+        .map_err(|e| sanitize_update_error(&e.to_string()))
 }
 
-fn emit_phase(app: &AppHandle, phase: &UpdatePhase) {
-    if let Err(e) = emit_event(app, JotraFrontendEvent::UpdateStatus(phase.clone())) {
-        tracing::warn!(error = %e, "failed to emit update status");
+/// Asks the update server what it offers this install.
+async fn ask_server(app: &AppHandle) -> Answer<Update> {
+    let updater = build_updater(app).map_err(|e| sanitize_update_error(&e.to_string()))?;
+    let found = answer_within(CHECK_TIMEOUT, updater.check()).await?;
+    Ok(found.map(|package| Offer {
+        version: package.version.clone(),
+        managed: running_install_is_managed(),
+        package,
+    }))
+}
+
+/// The server's answer, or why the check ended without one: what it failed
+/// with, or `limit` passing first.
+async fn answer_within<T>(
+    limit: Duration,
+    check: impl Future<Output = tauri_plugin_updater::Result<T>>,
+) -> Result<T, String> {
+    match tokio::time::timeout(limit, check).await {
+        Ok(answer) => answer.map_err(|e| sanitize_update_error(&e.to_string())),
+        Err(_) => Err(NO_ANSWER.to_string()),
     }
 }
 
@@ -505,7 +558,7 @@ pub fn sanitize_update_error(raw: &str) -> String {
 
     let collapsed = out.split_whitespace().collect::<Vec<_>>().join(" ");
     if collapsed.is_empty() {
-        "Update failed.".to_string()
+        UPDATE_FAILED.to_string()
     } else {
         collapsed
     }
@@ -514,6 +567,99 @@ pub fn sanitize_update_error(raw: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tauri::async_runtime::block_on;
+
+    const CHECKING: UpdatePhase = UpdatePhase::Checking { silent: false };
+
+    fn available() -> UpdatePhase {
+        UpdatePhase::Available {
+            version: "1.2.0".to_string(),
+        }
+    }
+
+    fn failed(message: &str) -> UpdatePhase {
+        UpdatePhase::Failed {
+            message: message.to_string(),
+        }
+    }
+
+    fn offer() -> Offer<()> {
+        Offer {
+            version: "1.2.0".to_string(),
+            managed: false,
+            package: (),
+        }
+    }
+
+    /// A window that keeps every phase it is shown.
+    #[derive(Default)]
+    struct Shown(Mutex<Vec<UpdatePhase>>);
+
+    impl PhaseWindow for Shown {
+        fn show_phase(&self, phase: &UpdatePhase) {
+            self.0.lock().unwrap().push(phase.clone());
+        }
+    }
+
+    /// The phase the commands share, the window over it, and how often the
+    /// server was asked and a package downloaded.
+    struct Desk {
+        held: Mutex<UpdatePhase>,
+        window: Shown,
+        requests: AtomicUsize,
+        downloads: AtomicUsize,
+    }
+
+    impl Desk {
+        fn at(phase: UpdatePhase) -> Self {
+            Self {
+                held: Mutex::new(phase),
+                window: Shown::default(),
+                requests: AtomicUsize::new(0),
+                downloads: AtomicUsize::new(0),
+            }
+        }
+
+        fn phases(&self) -> Phases<'_> {
+            Phases {
+                held: &self.held,
+                window: &self.window,
+            }
+        }
+
+        fn phase(&self) -> UpdatePhase {
+            self.held.lock().unwrap().clone()
+        }
+
+        fn shown(&self) -> Vec<UpdatePhase> {
+            self.window.0.lock().unwrap().clone()
+        }
+
+        fn requests(&self) -> usize {
+            self.requests.load(Ordering::SeqCst)
+        }
+
+        async fn ask(&self, answer: Answer<()>) -> Answer<()> {
+            self.requests.fetch_add(1, Ordering::SeqCst);
+            answer
+        }
+
+        /// The Install button, with a server that answers and a package that
+        /// installs.
+        async fn click_install(&self) {
+            install(self.phases(), self.ask(Ok(Some(offer()))), |()| {
+                self.download()
+            })
+            .await;
+        }
+
+        async fn download(&self) -> Result<(), String> {
+            self.downloads.fetch_add(1, Ordering::SeqCst);
+            self.phases().advance([UpdateEvent::DownloadCompleted]);
+            Ok(())
+        }
+    }
 
     #[test]
     fn redacts_https_endpoint_but_keeps_status() {
@@ -546,25 +692,165 @@ mod tests {
 
     #[test]
     fn visibility_policy_covers_every_outcome() {
-        use CheckOutcome::*;
-        // (user_initiated, outcome, expected surfaced)
-        let cases = [
-            (true, Started, true),
-            (true, UpdateFound, true),
-            (true, NoUpdate, true),
-            (true, Errored, true),
-            (false, Started, false),
-            (false, UpdateFound, true),
-            (false, NoUpdate, false),
-            (false, Errored, false),
+        // (answer, shown at the end of a check nobody asked for)
+        type Case = (fn() -> Answer<()>, bool);
+        let cases: [Case; 3] = [
+            (|| Ok(Some(offer())), true),
+            (|| Ok(None), false),
+            (|| Err("network down".to_string()), false),
         ];
-        for (user_initiated, outcome, expected) in cases {
-            assert_eq!(
-                surfaces_to_user(user_initiated, outcome),
-                expected,
-                "user_initiated={user_initiated}, outcome={outcome:?}",
-            );
+        for (answer, shown_when_silent) in cases {
+            let asked_for = Desk::at(UpdatePhase::Idle);
+            block_on(check(asked_for.phases(), async { answer() }));
+            assert_eq!(asked_for.shown(), [CHECKING, asked_for.phase()]);
+
+            let silent = Desk::at(UpdatePhase::Idle);
+            block_on(check_silently(silent.phases(), async { answer() }));
+            assert_eq!(silent.shown().len(), usize::from(shown_when_silent));
         }
+    }
+
+    #[test]
+    fn a_second_click_on_install_asks_for_nothing_and_downloads_nothing() {
+        let desk = Desk::at(available());
+        block_on(install(
+            desk.phases(),
+            async {
+                assert_eq!(desk.shown(), [CHECKING], "the button goes at the click");
+                desk.click_install().await;
+                desk.ask(Ok(Some(offer()))).await
+            },
+            |()| async {
+                desk.click_install().await;
+                desk.download().await
+            },
+        ));
+
+        assert_eq!(desk.requests(), 1);
+        assert_eq!(desk.downloads.load(Ordering::SeqCst), 1);
+        assert_eq!(desk.phase(), UpdatePhase::Ready);
+    }
+
+    #[test]
+    fn a_click_the_phase_refuses_is_answered_with_the_phase_as_it_is() {
+        for phase in [
+            CHECKING,
+            UpdatePhase::Downloading {
+                downloaded: 10,
+                total: Some(20),
+            },
+            UpdatePhase::Installing,
+            UpdatePhase::Ready,
+        ] {
+            let desk = Desk::at(phase.clone());
+            block_on(async {
+                desk.click_install().await;
+                check(desk.phases(), desk.ask(Ok(None))).await;
+            });
+            assert_eq!(desk.requests(), 0, "{phase:?}");
+            assert_eq!(desk.shown(), [phase.clone(), phase.clone()]);
+            assert_eq!(desk.phase(), phase);
+        }
+    }
+
+    #[test]
+    fn a_check_while_an_update_downloads_does_not_fail_the_download() {
+        let desk = Desk::at(available());
+        block_on(install(
+            desk.phases(),
+            desk.ask(Ok(Some(offer()))),
+            |()| async {
+                check(desk.phases(), desk.ask(Err("network down".to_string()))).await;
+                assert!(matches!(desk.phase(), UpdatePhase::Downloading { .. }));
+                desk.download().await
+            },
+        ));
+
+        assert_eq!(desk.requests(), 1);
+        assert_eq!(desk.phase(), UpdatePhase::Ready);
+    }
+
+    #[test]
+    fn a_check_over_a_silent_one_asks_once_and_is_answered_by_its_end() {
+        let cases: [(Answer<()>, UpdatePhase); 3] = [
+            (Ok(None), UpdatePhase::UpToDate),
+            (Err("network down".to_string()), failed("network down")),
+            (Ok(Some(offer())), available()),
+        ];
+        for (answer, ended) in cases {
+            let desk = Desk::at(UpdatePhase::Idle);
+            let ran = block_on(check_silently(desk.phases(), async {
+                assert!(desk.shown().is_empty(), "nobody is told of a silent check");
+                check(desk.phases(), desk.ask(Ok(None))).await;
+                desk.ask(answer).await
+            }));
+
+            assert!(ran);
+            assert_eq!(desk.requests(), 1);
+            assert_eq!(desk.shown(), [CHECKING, ended]);
+        }
+    }
+
+    #[test]
+    fn an_install_that_finds_a_managed_update_downloads_nothing() {
+        let desk = Desk::at(available());
+        let managed = Offer {
+            managed: true,
+            ..offer()
+        };
+        block_on(install(desk.phases(), desk.ask(Ok(Some(managed))), |()| {
+            desk.download()
+        }));
+
+        assert_eq!(desk.downloads.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            desk.phase(),
+            UpdatePhase::Managed {
+                version: "1.2.0".to_string()
+            }
+        );
+    }
+
+    #[test]
+    fn a_download_that_fails_says_why() {
+        let desk = Desk::at(available());
+        block_on(install(
+            desk.phases(),
+            desk.ask(Ok(Some(offer()))),
+            |()| async { Err("signature verification failed".to_string()) },
+        ));
+        assert_eq!(desk.phase(), failed("signature verification failed"));
+        assert_eq!(desk.shown().last(), Some(&desk.phase()));
+    }
+
+    #[test]
+    fn a_check_dropped_before_it_ends_leaves_the_next_one_free_to_start() {
+        let desk = Desk::at(UpdatePhase::Idle);
+        block_on(async {
+            let dropped = check(desk.phases(), std::future::pending::<Answer<()>>());
+            tokio::time::timeout(Duration::from_millis(10), dropped)
+                .await
+                .expect_err("the server never answers");
+        });
+        assert_eq!(desk.phase(), failed("Update failed."));
+        assert_eq!(desk.shown().last(), Some(&desk.phase()));
+
+        block_on(check(desk.phases(), desk.ask(Ok(None))));
+        assert_eq!(desk.requests(), 1);
+        assert_eq!(desk.phase(), UpdatePhase::UpToDate);
+    }
+
+    #[test]
+    fn a_check_the_server_never_answers_ends_as_failed() {
+        let silent_server = std::future::pending::<tauri_plugin_updater::Result<()>>();
+        let answer = block_on(async {
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                answer_within(Duration::from_millis(10), silent_server),
+            )
+            .await
+        });
+        assert_eq!(answer.expect("the check ends"), Err(NO_ANSWER.to_string()));
     }
 
     fn appimage_tree(root: &Path) -> PathBuf {
@@ -638,23 +924,25 @@ mod tests {
     fn silent_check_only_surfaces_an_available_update() {
         // The whole reason the silent path exists: nothing user-visible unless
         // there is a real update to show.
-        assert!(!surfaces_to_user(false, CheckOutcome::Started));
-        assert!(!surfaces_to_user(false, CheckOutcome::NoUpdate));
-        assert!(!surfaces_to_user(false, CheckOutcome::Errored));
-        assert!(surfaces_to_user(false, CheckOutcome::UpdateFound));
+        for quiet in [Ok(None), Err("network down".to_string())] {
+            let desk = Desk::at(UpdatePhase::Idle);
+            assert!(block_on(check_silently(desk.phases(), desk.ask(quiet))));
+            assert!(desk.shown().is_empty());
+            assert_eq!(desk.phase(), UpdatePhase::Idle);
+        }
+        let desk = Desk::at(UpdatePhase::Idle);
+        block_on(check_silently(desk.phases(), desk.ask(Ok(Some(offer())))));
+        assert_eq!(desk.shown(), [available()]);
     }
 
     #[test]
     fn a_silent_check_leaves_a_showing_phase_alone() {
-        const UPDATE_RS: &str = include_str!("update.rs");
-        let check = UPDATE_RS
-            .split("pub async fn run_update_check(")
-            .nth(1)
-            .expect("run_update_check");
-        let silent = &check[check.find("} else {").expect("the silent branch")..];
-        let silent = &silent[..silent.find("};").expect("the branch's end")];
-
-        assert!(silent.contains("try_start_silent_check(&app)"));
-        assert!(!silent.contains("UpdateEvent::CheckStarted"));
+        for phase in [available(), CHECKING, UpdatePhase::Ready] {
+            let desk = Desk::at(phase.clone());
+            assert!(!block_on(check_silently(desk.phases(), desk.ask(Ok(None)))));
+            assert_eq!(desk.requests(), 0);
+            assert!(desk.shown().is_empty());
+            assert_eq!(desk.phase(), phase);
+        }
     }
 }

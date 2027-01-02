@@ -141,7 +141,6 @@ export default function ThemeEditor() {
           tabIndex={-1}
           onClick={(e) => e.stopPropagation()}
           role="dialog"
-          aria-modal="true"
           aria-labelledby={titleId}
         >
           <div class="theme-editor-header">

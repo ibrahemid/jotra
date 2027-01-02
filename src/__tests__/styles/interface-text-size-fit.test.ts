@@ -25,6 +25,7 @@ const FIND = read("src/components/Find/FindOverlay.css");
 const PALETTE = read("src/components/Palette/Palette.css");
 const REWRITE = read("src/components/AiRewrite/AiRewriteOverlay.css");
 const PROMPTFILL = read("src/components/PromptFill/PromptFillModal.css");
+const CONFIRM = read("src/components/ConfirmDialog/ConfirmDialog.css");
 
 /** The declaration body of one rule, matched on its own selector line. */
 function rule(css: string, selector: string): string {
@@ -203,6 +204,10 @@ describe("the overlays that take typed text at the top of the interface text ran
       isNotFixedHeight(css, selector);
       declares(css, selector, "min-height", /\d+px/);
     }
+  });
+
+  it("breaks a long file name in a question rather than drawing it outside", () => {
+    declares(CONFIRM, ".confirm-title", "overflow-wrap", /anywhere/);
   });
 });
 

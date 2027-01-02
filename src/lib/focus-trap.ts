@@ -1,4 +1,5 @@
 import { getFirstFocusable, getFocusableWithin } from "./focusable";
+import { isImeComposing } from "./ime";
 import { pushModal, popModal } from "./modal-stack";
 
 export interface FocusTrapOptions {
@@ -19,7 +20,8 @@ const SILENT_ATTR = "data-jotra-focus-silent";
 
 /**
  * Marks a surface a modal leaves live: the toast column and the update banner
- * report what happened inside the modal, so they stay clickable and announced.
+ * report what happened inside the modal, and the setup screen's bar moves and
+ * hides the window, so they stay clickable and announced.
  */
 export const FOCUS_TRAP_EXEMPT = "data-jotra-focus-trap-exempt";
 
@@ -45,8 +47,16 @@ function restoreFocusQuietly(el: HTMLElement): void {
   el.focus();
 }
 
-function collectPathInerts(container: HTMLElement): HTMLElement[] {
-  const inerted: HTMLElement[] = [];
+/**
+ * Sets the page behind `container` aside and answers what puts it back. A
+ * dialog carries no `aria-modal` of its own: WebKit hides everything outside an
+ * element that has it, the exempt surfaces too.
+ */
+function setPageAside(container: HTMLElement): () => void {
+  // WebKit before 15.5 has no `inert`, and there the page is hidden from a
+  // screen reader by name.
+  const hidesByName = !("inert" in HTMLElement.prototype);
+  const undo: (() => void)[] = [];
   let node: HTMLElement | null = container;
   while (node && node !== document.body) {
     const parent: HTMLElement | null = node.parentElement;
@@ -57,11 +67,17 @@ function collectPathInerts(container: HTMLElement): HTMLElement[] {
       if (child.hasAttribute("inert")) continue;
       if (child.hasAttribute(FOCUS_TRAP_EXEMPT)) continue;
       child.setAttribute("inert", "");
-      inerted.push(child);
+      undo.push(() => child.removeAttribute("inert"));
+      if (hidesByName && !child.hasAttribute("aria-hidden")) {
+        child.setAttribute("aria-hidden", "true");
+        undo.push(() => child.removeAttribute("aria-hidden"));
+      }
     }
     node = parent;
   }
-  return inerted;
+  return () => {
+    for (const step of undo) step();
+  };
 }
 
 export function installFocusTrap(
@@ -75,7 +91,7 @@ export function installFocusTrap(
   const originWasFocusVisible =
     matchesFocusVisible(previouslyFocused) &&
     !(previouslyFocused instanceof Element && previouslyFocused.hasAttribute(SILENT_ATTR));
-  const inertedPeers = collectPathInerts(container);
+  const bringPageBack = setPageAside(container);
   pushModal();
   let popped = false;
 
@@ -105,6 +121,8 @@ export function installFocusTrap(
   function onKeyDown(e: KeyboardEvent) {
     if (opts.isActive && !opts.isActive()) return;
     if (!ownsEvent(e)) return;
+    // An input method holds this key: Escape drops its candidate, Tab takes one.
+    if (isImeComposing(e)) return;
     if (e.key === "Escape") {
       if (opts.onEscape) {
         e.preventDefault();
@@ -135,7 +153,7 @@ export function installFocusTrap(
 
   return () => {
     document.removeEventListener("keydown", onKeyDown);
-    for (const el of inertedPeers) el.removeAttribute("inert");
+    bringPageBack();
     if (!popped) {
       popModal();
       popped = true;

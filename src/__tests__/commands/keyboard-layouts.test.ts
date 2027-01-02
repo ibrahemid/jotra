@@ -88,6 +88,86 @@ describe("chords on a non-Latin layout", () => {
     expect(ran).toEqual(["search.everywhere", "buffer.close"]);
   });
 
+  it("opens Settings on Ctrl+, under an Arabic layout on Windows, where that key types waw", () => {
+    hostIs("Win32");
+    command("settings.open", "CmdOrCtrl+,");
+    rebuildKeyMap();
+
+    expect(handleKeyDown(keyEvent({ key: "و", code: "Comma", ctrlKey: true }))).toBe(true);
+    expect(ran).toEqual(["settings.open"]);
+  });
+
+  it("answers a punctuation chord by position wherever the layout types its own script there", () => {
+    hostIs("Linux x86_64");
+    command("tab.previous", "CmdOrCtrl+[");
+    command("tab.next", "CmdOrCtrl+]");
+    command("editor.toggleComment", "CmdOrCtrl+/", ["CmdOrCtrl+Shift+/"]);
+    command("settings.open", "CmdOrCtrl+,");
+    rebuildKeyMap();
+
+    handleKeyDown(keyEvent({ key: "х", code: "BracketLeft", ctrlKey: true }));
+    handleKeyDown(keyEvent({ key: "ъ", code: "BracketRight", ctrlKey: true }));
+    handleKeyDown(keyEvent({ key: "ظ", code: "Slash", ctrlKey: true }));
+    expect(ran).toEqual(["tab.previous", "tab.next", "editor.toggleComment"]);
+
+    // A mark and a comma of the layout's own script are no letters.
+    ran.length = 0;
+    handleKeyDown(keyEvent({ key: "\u093c", code: "BracketRight", ctrlKey: true }));
+    handleKeyDown(keyEvent({ key: "،", code: "Comma", ctrlKey: true }));
+    expect(ran).toEqual(["tab.next", "settings.open"]);
+  });
+
+  it("keeps the character's own chord first: Hebrew types a comma on the quote key", () => {
+    hostIs("Win32");
+    command("settings.open", "CmdOrCtrl+,");
+    command("quote.like", "CmdOrCtrl+'");
+    rebuildKeyMap();
+
+    handleKeyDown(keyEvent({ key: ",", code: "Quote", ctrlKey: true }));
+    expect(ran).toEqual(["settings.open"]);
+  });
+
+  it("keeps what a Latin layout prints on a punctuation key", () => {
+    hostIs("Win32");
+    command("tab.previous", "CmdOrCtrl+[");
+    command("sidebar.toggle", "CmdOrCtrl+\\");
+    command("editor.toggleComment", "CmdOrCtrl+/");
+    command("semicolon.like", "CmdOrCtrl+;");
+    command("backquote.like", "CmdOrCtrl+`");
+    rebuildKeyMap();
+
+    for (const [key, code] of [
+      ["ü", "BracketLeft"],
+      ["ö", "Semicolon"],
+      ["-", "Slash"],
+      ["z", "Slash"],
+      ["ł", "Semicolon"],
+      ["µ", "Backslash"],
+      ["§", "Backquote"],
+    ]) {
+      const event = keyEvent({ key, code, ctrlKey: true });
+      expect(handleKeyDown(event), key).toBe(false);
+      expect(event.preventDefault, key).not.toHaveBeenCalled();
+    }
+    expect(ran).toEqual([]);
+  });
+
+  it("leaves AltGr alone at a punctuation position too", () => {
+    hostIs("Win32");
+    command("tab.previous", "CmdOrCtrl+Alt+[");
+    rebuildKeyMap();
+
+    const event = keyEvent({
+      key: "ґ",
+      code: "BracketLeft",
+      ctrlKey: true,
+      altKey: true,
+      altGraph: true,
+    });
+    expect(handleKeyDown(event)).toBe(false);
+    expect(event.preventDefault).not.toHaveBeenCalled();
+  });
+
   it("leaves AltGr alone: Polish AltGr+S types ś rather than toggling the sidebar", () => {
     hostIs("Win32");
     command("sidebar.toggle", "CmdOrCtrl+\\", ["CmdOrCtrl+Alt+S"]);

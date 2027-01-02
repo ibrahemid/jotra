@@ -51,8 +51,23 @@ describe("open at login", () => {
     await login.set(true);
 
     expect(login.enabled()).toBe(false);
-    expect(h.showToast).toHaveBeenCalledWith("Couldn't add Jotra to your login items", "error");
+    expect(h.showToast).toHaveBeenCalledWith("Could not add Jotra to your login items", "error");
     expect(login.busy()).toBe(false);
+  });
+
+  it("says so when the OS refuses to take the entry out", async () => {
+    const login = store();
+    h.launchAtLoginStatus.mockResolvedValue({ enabled: true });
+    await login.load();
+    h.setLaunchAtLogin.mockRejectedValue(new Error("ERR_LOGIN_ITEM: not permitted"));
+
+    await login.set(false);
+
+    expect(login.enabled()).toBe(true);
+    expect(h.showToast).toHaveBeenCalledWith(
+      "Could not remove Jotra from your login items",
+      "error",
+    );
   });
 
   it("shows the entry the OS made when the settings could not record it", async () => {

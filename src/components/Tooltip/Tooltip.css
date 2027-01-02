@@ -12,7 +12,12 @@
   padding: 5px 9px;
   font-size: var(--jotra-ui-sm);
   line-height: var(--jotra-ui-sm-lh);
-  white-space: nowrap;
+  /* As wide as a short label needs, never wider than the window less the 4px
+     Tooltip.tsx keeps at each edge. */
+  width: max-content;
+  max-width: min(60ch, calc(100vw - 8px));
+  white-space: normal;
+  overflow-wrap: anywhere;
   pointer-events: none;
   box-shadow: var(--jotra-shadow-popover);
   z-index: var(--jotra-z-popover);

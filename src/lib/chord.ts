@@ -15,10 +15,19 @@ export interface ChordEvent {
 const ASCII_LETTER_OR_DIGIT = /^[A-Za-z0-9]$/;
 
 /**
- * The mark a punctuation key's position carries unshifted, by its code, for
- * a chord that holds Shift or Option: Shift turns `\` into `|` and Option
- * turns `[` into `“` on a Mac, and the chord is still written with the key,
- * as `CmdOrCtrl+Shift+\` is. The same reading the shifted digit gets.
+ * A character of a script other than Latin: a letter, or a mark or comma the
+ * script has of its own. `µ` and `§` belong to no script, so a Latin layout
+ * that prints one on a punctuation key keeps it.
+ */
+const OTHER_SCRIPT = /^[^\p{scx=Latin}\p{scx=Common}\p{scx=Inherited}]+$/u;
+
+/**
+ * The mark a punctuation key's position carries unshifted, by its code. It
+ * names the key for a chord that holds Shift or Option, since Shift turns `\`
+ * into `|` and Option turns `[` into `“` on a Mac and the chord is still
+ * written `CmdOrCtrl+Shift+\`, the same reading the shifted digit gets. It
+ * names it too on a layout that types another script there, as Arabic types
+ * `و` on the comma key.
  */
 const PUNCTUATION_AT: Readonly<Record<string, string>> = {
   Backslash: "\\",
@@ -59,9 +68,9 @@ function keyName(key: string): string {
 }
 
 /**
- * The Latin letter or digit printed at the key's position, for a key whose
- * own character is not one: a non-Latin layout (Arabic, Russian, Greek), an
- * Option-composed character on macOS, a dead key, a shifted digit, or a
+ * The Latin letter, digit or punctuation at the key's position, for a key
+ * whose own character is not one: a non-Latin layout (Arabic, Russian, Greek),
+ * an Option-composed character on macOS, a dead key, a shifted digit, or a
  * shifted punctuation key. `null` under AltGr, where Ctrl+Alt is the layout
  * typing a character rather than a chord.
  */
@@ -75,7 +84,8 @@ function positionName(event: ChordEvent): string | null {
   if (letter) return letter[1];
   const digit = /^Digit([0-9])$/.exec(code);
   if (digit) return digit[1];
-  return event.shiftKey || event.altKey ? (PUNCTUATION_AT[code] ?? null) : null;
+  const named = event.shiftKey || event.altKey || OTHER_SCRIPT.test(event.key);
+  return named ? (PUNCTUATION_AT[code] ?? null) : null;
 }
 
 /** The chord spelled from the character the key produced. */
@@ -283,6 +293,14 @@ export function sameChord(a: string, b: string, platform: Platform): boolean {
   return left !== null && left === osShortcut(b, platform);
 }
 
-/** Why the window's chord was not taken: Rust registers only these keys. */
-export const UNUSABLE_GLOBAL_KEY =
-  "Jotra can't use that key. Pick a letter, number, punctuation, arrow, Space or F1–F24 key.";
+/** The last function key a chord can name that the OS takes on `platform`. */
+function lastFunctionKey(platform: Platform): string {
+  let last = 1;
+  while (osShortcut(`F${last + 1}`, platform) !== null) last += 1;
+  return `F${last}`;
+}
+
+/** Why a chord for every app was not taken: the OS registers only these keys. */
+export function unusableGlobalKey(platform: Platform): string {
+  return `Jotra can't use that key. Pick a letter, number, punctuation, arrow, Space or F1–${lastFunctionKey(platform)} key.`;
+}

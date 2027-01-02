@@ -31,7 +31,7 @@ import {
   windowChordRule,
 } from "./any-app-chord";
 import { fixedMenuChords } from "../../commands/menu-commands";
-import { UNUSABLE_GLOBAL_KEY } from "../../lib/chord";
+import { unusableGlobalKey } from "../../lib/chord";
 import { formatKeybinding } from "../../lib/keybinding-format";
 import { detectPlatform } from "../../lib/platform";
 import { configStore } from "../../stores/global/config";
@@ -358,7 +358,7 @@ export default function ShortcutEditor() {
           }
         } catch {
           toggleRefused = true;
-          setGlobalProblem({ state: "unusable", text: UNUSABLE_GLOBAL_KEY });
+          setGlobalProblem({ state: "unusable", text: unusableGlobalKey(platform) });
         }
       }
       // The capture chord the same way, on its own: one the OS turns down
@@ -380,7 +380,7 @@ export default function ShortcutEditor() {
           }
         } catch {
           captureRefused = true;
-          setCaptureProblem({ state: "unusable", text: UNUSABLE_GLOBAL_KEY });
+          setCaptureProblem({ state: "unusable", text: unusableGlobalKey(platform) });
         }
       }
       await configStore.save({

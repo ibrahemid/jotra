@@ -10,6 +10,11 @@
 //! [`UpdatePhase`] is the single source of truth for update state. It
 //! serializes to a `status`-tagged object so the frontend can mirror it
 //! directly without a parallel state model.
+//!
+//! One check or install runs at a time. It holds the phase from its start to
+//! its end, and the phase says whether another may start
+//! ([`UpdatePhase::start_check`], [`UpdatePhase::start_silent_check`],
+//! [`UpdatePhase::start_install`]).
 
 use serde::Serialize;
 use thiserror::Error;
@@ -32,7 +37,12 @@ pub enum UpdatePhase {
     #[default]
     Idle,
     /// A check is in flight.
-    Checking,
+    Checking {
+        /// Nobody asked for the check, so the window is not told of it. Not
+        /// serialized: a check the window is told of is never silent.
+        #[serde(skip)]
+        silent: bool,
+    },
     /// A check completed and the running version is current.
     UpToDate,
     /// A newer version is available and awaiting user action.
@@ -67,7 +77,7 @@ pub enum UpdatePhase {
 /// An observed event that drives an [`UpdatePhase`] transition.
 #[derive(Debug, Clone)]
 pub enum UpdateEvent {
-    /// A check was initiated.
+    /// A check the person asked for was initiated.
     CheckStarted,
     /// A check found a newer version.
     UpdateFound {
@@ -104,6 +114,17 @@ pub enum UpdateEvent {
     Dismissed,
 }
 
+/// What a start the person asked for leaves.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[must_use]
+pub struct Start {
+    /// The phase from here on, which the window is shown.
+    pub phase: UpdatePhase,
+    /// Whether the one who asked does the work. When not, the check or install
+    /// already under way answers for it, or the phase admits no start.
+    pub runs: bool,
+}
+
 /// Error returned when an [`UpdateEvent`] is not valid from the current
 /// [`UpdatePhase`].
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -129,23 +150,24 @@ impl UpdatePhase {
             (
                 P::Idle | P::UpToDate | P::Available { .. } | P::Managed { .. } | P::Failed { .. },
                 E::CheckStarted,
-            ) => P::Checking,
+            ) => P::Checking { silent: false },
 
             (
-                P::Checking,
+                P::Checking { .. },
                 E::UpdateFound {
                     version,
                     managed: false,
                 },
             ) => P::Available { version },
             (
-                P::Checking,
+                P::Checking { .. },
                 E::UpdateFound {
                     version,
                     managed: true,
                 },
             ) => P::Managed { version },
-            (P::Checking, E::NoUpdate) => P::UpToDate,
+            (P::Checking { silent: true }, E::NoUpdate | E::Errored { .. }) => P::Idle,
+            (P::Checking { silent: false }, E::NoUpdate) => P::UpToDate,
 
             (P::Available { .. }, E::DownloadStarted { total }) => P::Downloading {
                 downloaded: 0,
@@ -160,17 +182,12 @@ impl UpdatePhase {
             (P::Installing, E::InstallCompleted) => P::Ready,
 
             (
-                P::Checking | P::Available { .. } | P::Downloading { .. } | P::Installing,
+                P::Checking { .. } | P::Available { .. } | P::Downloading { .. } | P::Installing,
                 E::Errored { message },
             ) => P::Failed { message },
 
             (
-                P::Checking
-                | P::UpToDate
-                | P::Available { .. }
-                | P::Managed { .. }
-                | P::Ready
-                | P::Failed { .. },
+                P::UpToDate | P::Available { .. } | P::Managed { .. } | P::Ready | P::Failed { .. },
                 E::Dismissed,
             ) => P::Idle,
 
@@ -194,15 +211,59 @@ impl UpdatePhase {
     /// had left.
     pub fn start_silent_check(&self) -> Option<UpdatePhase> {
         match self {
-            UpdatePhase::Idle => self.apply(UpdateEvent::CheckStarted).ok(),
+            UpdatePhase::Idle => Some(UpdatePhase::Checking { silent: true }),
             _ => None,
         }
+    }
+
+    /// What a check the person asked for leaves. It does not run while a check
+    /// or an install is under way, or while an installed update waits for its
+    /// restart.
+    pub fn start_check(&self) -> Start {
+        match self.apply(UpdateEvent::CheckStarted) {
+            Ok(phase) => Start { phase, runs: true },
+            Err(_) => self.turn_down(),
+        }
+    }
+
+    /// What an install the person asked for leaves. Only an update on offer is
+    /// installed, and the install asks the server for it again first, so it
+    /// starts as a check.
+    pub fn start_install(&self) -> Start {
+        match self {
+            UpdatePhase::Available { .. } => Start {
+                phase: UpdatePhase::Checking { silent: false },
+                runs: true,
+            },
+            _ => self.turn_down(),
+        }
+    }
+
+    /// The answer to a start this phase does not admit: the phase as it is. A
+    /// silent check is the person's from here on, so its end is shown.
+    fn turn_down(&self) -> Start {
+        let phase = match self {
+            UpdatePhase::Checking { .. } => UpdatePhase::Checking { silent: false },
+            showing => showing.clone(),
+        };
+        Start { phase, runs: false }
+    }
+
+    /// Whether the window is told of the move from `before` to this phase: of
+    /// every one but a silent check starting, and one ending with nothing to
+    /// offer.
+    pub fn is_shown_after(&self, before: &UpdatePhase) -> bool {
+        use UpdatePhase as P;
+        !matches!(
+            (before, self),
+            (_, P::Checking { silent: true }) | (P::Checking { silent: true }, P::Idle)
+        )
     }
 
     fn label(&self) -> &'static str {
         match self {
             UpdatePhase::Idle => "idle",
-            UpdatePhase::Checking => "checking",
+            UpdatePhase::Checking { .. } => "checking",
             UpdatePhase::UpToDate => "up_to_date",
             UpdatePhase::Available { .. } => "available",
             UpdatePhase::Managed { .. } => "managed",

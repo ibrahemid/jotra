@@ -45,7 +45,7 @@ describe("PromptFillModal", () => {
     const dialog = document.querySelector<HTMLElement>(".placeholders-dialog")!;
     expect(dialog).not.toBeNull();
     expect(dialog.getAttribute("role")).toBe("dialog");
-    expect(dialog.getAttribute("aria-modal")).toBe("true");
+    expect(dialog.hasAttribute("aria-modal")).toBe(false);
     expect(dialog.getAttribute("aria-labelledby")).toBe("placeholders-title");
 
     const labels = Array.from(document.querySelectorAll(".placeholders-label"));

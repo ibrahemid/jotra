@@ -2,6 +2,7 @@ import { For, Show } from "solid-js";
 import { renameLinksStore } from "../../stores/global/rename-links";
 import { unchangedHeading } from "../../lib/rename-copy";
 import Button from "../Button/Button";
+import StatusIcon from "../Icon/StatusIcon";
 import "./EditorBar.css";
 
 /**
@@ -18,6 +19,7 @@ export default function RenameSkippedBar() {
   return (
     <Show when={notes().length > 0}>
       <div class="editor-bar rename-skipped-bar" role="status">
+        <StatusIcon tone="warning" />
         <div class="editor-bar-text">
           <p class="editor-bar-heading">{unchangedHeading(notes().length)}</p>
           <ul class="editor-bar-list">

@@ -1082,6 +1082,16 @@ export async function toggleMaximizeWindow(): Promise<void> {
   }
 }
 
+// The exit Rust asks for comes back as `quit:flush`, which is when this window
+// writes what it holds, so nothing is flushed here.
+export async function quitApp(): Promise<void> {
+  try {
+    await invoke("quit_app");
+  } catch {
+    logFailure("the request to quit did not reach Rust");
+  }
+}
+
 // Rust reads the system's title-bar setting and makes the change it names.
 export async function performTitleBarDoubleClick(): Promise<void> {
   try {

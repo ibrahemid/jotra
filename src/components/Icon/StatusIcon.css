@@ -1,0 +1,23 @@
+.jotra-icon.status-icon {
+  opacity: 1;
+}
+
+.jotra-icon.status-icon-question {
+  color: var(--jotra-fg-muted);
+}
+
+.jotra-icon.status-icon-info {
+  color: var(--jotra-accent);
+}
+
+.jotra-icon.status-icon-success {
+  color: var(--jotra-status-success);
+}
+
+.jotra-icon.status-icon-warning {
+  color: var(--jotra-status-warning);
+}
+
+.jotra-icon.status-icon-error {
+  color: var(--jotra-status-error);
+}
