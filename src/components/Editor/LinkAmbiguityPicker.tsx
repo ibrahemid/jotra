@@ -80,9 +80,9 @@ export default function LinkAmbiguityPicker() {
     setPicker(null);
   }
 
-  // The dialog says it is modal, so it has to hold the Tab ring as well as the
-  // focus: the trap takes focus on open, keeps it inside, answers Escape and
-  // gives it back where it came from, or to the note when that is gone.
+  // The trap takes focus on open, keeps it and the Tab ring inside, answers
+  // Escape and gives the focus back where it came from, or to the note when
+  // that is gone.
   createEffect(() => {
     if (!picker() || !panelRef) return;
     const teardown = installFocusTrap(panelRef, {
@@ -102,7 +102,6 @@ export default function LinkAmbiguityPicker() {
           <div
             class="link-picker"
             role="dialog"
-            aria-modal="true"
             aria-label={`Files called ${state().target}`}
             ref={panelRef}
             onClick={(event) => event.stopPropagation()}

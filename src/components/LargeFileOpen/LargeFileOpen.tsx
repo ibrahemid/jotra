@@ -96,7 +96,6 @@ export default function LargeFileOpen() {
             tabIndex={-1}
             data-jotra-focus-silent
             role={asking() ? "alertdialog" : "dialog"}
-            aria-modal="true"
             aria-labelledby="large-file-title"
             aria-describedby={asking() ? "large-file-message" : undefined}
             aria-busy={opening() ? "true" : undefined}

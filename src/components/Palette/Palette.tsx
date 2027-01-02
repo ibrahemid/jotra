@@ -298,7 +298,6 @@ export default function Palette(props: PaletteProps) {
           data-platform={platform}
           onClick={(e) => e.stopPropagation()}
           role="dialog"
-          aria-modal="true"
           aria-label={props.label}
         >
           <div class="palette-search">

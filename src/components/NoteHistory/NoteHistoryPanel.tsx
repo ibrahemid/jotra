@@ -265,7 +265,6 @@ function VersionsDialog() {
         class="note-versions-modal"
         onClick={(event) => event.stopPropagation()}
         role="dialog"
-        aria-modal="true"
         aria-labelledby={titleId}
       >
         <div class="note-versions-header">

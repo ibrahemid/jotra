@@ -510,13 +510,13 @@ describe("SettingsModal", () => {
     });
   });
 
-  it("has aria-modal and aria-labelledby", async () => {
+  it("is named by its title and claims no more of the page than its focus trap does", async () => {
     const { container } = render(() => <SettingsModal />);
     openSettings();
     await waitFor(() => {
       const dialog = container.querySelector("[role='dialog']");
       expect(dialog).not.toBeNull();
-      expect(dialog!.getAttribute("aria-modal")).toBe("true");
+      expect(dialog!.hasAttribute("aria-modal")).toBe(false);
       expect(dialog!.getAttribute("aria-labelledby")).toBeTruthy();
     });
   });

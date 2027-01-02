@@ -154,7 +154,6 @@ function ActivityDialog() {
         class="activity-modal"
         onClick={(event) => event.stopPropagation()}
         role="dialog"
-        aria-modal="true"
         aria-labelledby={titleId}
         aria-describedby={subtitleId}
       >
