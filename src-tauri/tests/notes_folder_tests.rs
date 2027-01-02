@@ -1719,10 +1719,7 @@ fn the_upgrade_notice_names_the_folder_its_files_are_in() {
         payload["migrated"], 1,
         "the report's own fields are beside it"
     );
-    assert_eq!(
-        payload["files_display_path"],
-        first.to_string_lossy().as_ref()
-    );
+    assert_eq!(payload["files_display_path"], shown.as_str());
 }
 
 /// What a tab is told when another program writes `text` to its file.
