@@ -90,9 +90,13 @@ what an editor command has to do:
 git config --global core.editor "jotra --wait"
 ```
 
-Closing the tab ends the wait with exit 0, and so does quitting Jotra. A folder
-cannot be waited on (exit 2). A plain open goes through the operating system's
-open-files path. An open carrying a line or a wait is written into
+Closing the tab ends the wait with exit 0, and so does quitting Jotra. A file a
+sync provider has not downloaded yet is waited on while it downloads. Canceling
+that download, closing one that failed, or choosing Cancel when Jotra asks about
+the file's size ends the wait the same way.
+
+A folder cannot be waited on (exit 2). A plain open goes through the operating
+system's open-files path. An open carrying a line or a wait is written into
 `<data dir>/open-requests/` for the running Jotra to take, starting it first
 when it is not running; when nothing takes the request within 10 seconds (60
 when the command had to start Jotra), it is withdrawn and the command exits 1.

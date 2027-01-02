@@ -1,10 +1,12 @@
 import { describe, it, expect, vi, afterEach } from "vitest";
 import type { BufferDocument } from "../../types/buffer";
+import type { OpenOutcome } from "../../stores/global/buffer-registry";
 
 // The file's digest comes from Rust, and these cases are about the window in
 // which that answer has not come back yet, so the promise is resolved by hand.
 const backend = vi.hoisted(() => ({
   pending: [] as Array<(answer: unknown) => void>,
+  filesNotOpened: vi.fn().mockResolvedValue(undefined),
 }));
 
 vi.mock("../../services/tauri", () => ({
@@ -18,6 +20,7 @@ vi.mock("../../services/tauri", () => ({
   restoreNoteFile: vi.fn(),
   materialiseNote: vi.fn().mockResolvedValue(undefined),
   cancelMaterialiseNote: vi.fn().mockResolvedValue(undefined),
+  filesNotOpened: backend.filesNotOpened,
 }));
 
 vi.mock("../../services/events", () => ({
@@ -51,21 +54,18 @@ const doc = { id: "away", title: "away", source_path: PATH } as unknown as Buffe
  * download running behind it, and the tab store wired into the download store
  * the way `createWindowState` wires them.
  */
-function windowWithADownloadRunning() {
+function windowWithADownloadRunning(
+  answer: OpenOutcome = { kind: "opened", doc, existed: false, mode: { kind: "Normal" } },
+) {
   const editor = createEditorStore();
   const downloads = createDownloadStore();
-  const openFile = vi.fn(async () => ({
-    kind: "opened" as const,
-    doc,
-    existed: false,
-    mode: { kind: "Normal" as const },
-  }));
+  const openFile = vi.fn(async () => answer);
   const registry = {
     openFile,
     activeTabs: () => [] as BufferDocument[],
   } as unknown as Parameters<typeof createTabStore>[0]["registry"];
   const tabs = createTabStore({ registry, downloads, editor });
-  downloads.attachOpener(tabs.openFile);
+  downloads.attachOpener(tabs.openPath);
   return { editor, downloads, tabs, openFile };
 }
 
@@ -78,7 +78,7 @@ afterEach(() => {
 describe("a note whose download landed behind another one", () => {
   it("opens through the ordinary path, without taking the screen", async () => {
     // "done" for a download the person is not watching reopens with
-    // `activate: false`, which is the same `openFile` a note opened from
+    // `activate: false`, which is the same `openPath` a note opened from
     // anywhere else takes. Nothing about the record it leaves says download.
     const { editor, downloads, tabs, openFile } = windowWithADownloadRunning();
     await downloads.start({ path: PATH, title: "away.md", provider: "iCloud Drive" });
@@ -89,6 +89,18 @@ describe("a note whose download landed behind another one", () => {
     expect(openFile).toHaveBeenCalledWith(PATH);
     expect(downloads.pending()).toEqual([]);
     expect(tabs.activeTabId()).toBeNull();
+
+    editor.stopSaveListener();
+  });
+
+  it("answers a waiting jotra command when the person says Cancel to its size", async () => {
+    const { editor, downloads, tabs } = windowWithADownloadRunning({ kind: "declined", path: PATH });
+    await downloads.start({ path: PATH, title: "away.md", provider: "iCloud Drive" });
+    await downloads.handle({ path: PATH, state: "done" });
+
+    expect(tabs.activeTabId()).toBeNull();
+    expect(downloads.pending()).toEqual([]);
+    expect(backend.filesNotOpened).toHaveBeenCalledExactlyOnceWith([PATH]);
 
     editor.stopSaveListener();
   });
