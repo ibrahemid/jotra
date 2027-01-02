@@ -165,6 +165,8 @@ Arabic, Geeza Pro or Noto Naskh Arabic before the platform default.
 |---|---|---|---|---|
 | `--writ-prose-size` | 16px | 400 | 1.6 | System sans, not mono |
 | `--writ-prose-measure` | 704px | | | 44rem at a 16px root; the app root is 13px, so the token is absolute |
+| `--jotra-prose-measure-narrow` | 576px | | | 36rem at a 16px root; the narrow line length (ADR-023) |
+| `--jotra-prose-measure-wide` | 896px | | | 56rem at a 16px root; the wide line length (ADR-023) |
 | `--writ-prose-pad-x` / `-y` | 32px | | | |
 | `--writ-prose-p-spacing` | 1.25rem | | | |
 | `--writ-heading-spacing` | 2em | | | Space above a heading |
