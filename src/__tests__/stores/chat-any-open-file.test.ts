@@ -110,6 +110,12 @@ describe("a file the chat reaches through its tab", () => {
     expect((await chatStore.attachedOnDisk())[0].dirty).toBe(false);
   });
 
+  it("offers a tab whose name is stored decomposed by its composed name", () => {
+    const path = "/elsewhere/\u00c5ngstr\u00f6m.md".normalize("NFD");
+    mocks.activeTabs.mockReturnValue([{ id: "t1", source_path: path, size_bytes: 9 }]);
+    expect(chatStore.openTabCandidates("\u00e5ngstr\u00f6m", 8).map((tab) => tab.path)).toEqual([path]);
+  });
+
   it("offers an open tab outside the folder to the mention list", () => {
     mocks.activeTabs.mockReturnValue([
       { id: "t1", source_path: README, size_bytes: 9 },

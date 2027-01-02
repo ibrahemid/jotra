@@ -2,6 +2,7 @@ import { createSignal } from "solid-js";
 import { chatAttachedSizes, type ChatAttachedSize } from "../../../services/tauri";
 import { onEvent, type UnlistenFn } from "../../../services/events";
 import { bufferRegistry } from "../buffer-registry";
+import { foldName } from "../../../lib/fold-name";
 import { linkStore } from "../link";
 import { notesStore } from "../notes";
 import { saveStatusStore } from "../save-status";
@@ -420,7 +421,7 @@ export function createAttachments() {
    * With no notes root read yet every open file is offered, and the key each
    * one attaches under takes the duplicate back out. */
   function openTabCandidates(query: string, limit: number): { path: string; name: string }[] {
-    const wanted = query.trim().toLowerCase();
+    const wanted = foldName(query).trim();
     const found: { path: string; name: string }[] = [];
     try {
       const seen = new Set<string>();
@@ -428,7 +429,7 @@ export function createAttachments() {
         const path = tab.source_path;
         if (path === null || seen.has(path) || notesStore.contains(path)) continue;
         const name = noteName(path);
-        if (wanted.length > 0 && !name.toLowerCase().includes(wanted)) continue;
+        if (wanted.length > 0 && !foldName(name).includes(wanted)) continue;
         seen.add(path);
         found.push({ path, name });
         if (found.length === limit) break;
