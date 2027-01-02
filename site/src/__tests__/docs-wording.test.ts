@@ -9,7 +9,7 @@ const read = (...parts: string[]): string => readFileSync(join(ROOT, ...parts), 
 const page = (...parts: string[]): string => read('site', 'src', 'pages', ...parts).replace(/\s+/g, ' ');
 
 describe('docs and guide sentences checked against the app', () => {
-  it('says nothing in the Obsidian folder is copied, since Move… carries Jotra\'s own files into it', () => {
+  it('says nothing in the Obsidian folder is copied', () => {
     const guide = page('guides', 'obsidian-vault-files.astro');
     expect(guide).not.toContain('nothing is copied or converted');
     expect(guide).toContain('nothing in it is copied or converted');
@@ -73,6 +73,14 @@ describe('docs and guide sentences checked against the app', () => {
     const sentence = `Settings, Editor, “${title}” sets which one a Markdown file opens in.`;
     expect(page('docs', 'markdown.astro')).toContain(sentence);
     expect(read('docs', 'FEATURES.md')).toContain(sentence);
+  });
+
+  it('says which of two files sharing a name a link opens, the same way everywhere', () => {
+    const texts = [read('docs', 'FEATURES.md'), read('docs', 'importing-from-obsidian.md'), page('guides', 'obsidian-vault-files.astro')];
+    for (const text of texts) {
+      expect(text).toContain('the one in the fewest folders opens, then the');
+      expect(text).not.toContain('never picks');
+    }
   });
 
   it('names Quick capture in docs/FEATURES.md with its default chord on each system', () => {
