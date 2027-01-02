@@ -53,6 +53,16 @@ export interface FileOpenResult {
   size_bytes: number;
 }
 
+/** What renaming a file by its tab answers. */
+export interface RenamedFile {
+  /** Where the file is now. */
+  path: string;
+  /** The tab's row, or null when no tab holds the file. */
+  doc: BufferDocument | null;
+  /** What puts this rename back, or null when there is nothing to undo. */
+  undo_token: string | null;
+}
+
 /** What Today's File answers: the dated file's path, and what opening it came to. */
 export interface TodaysFile {
   path: string;

@@ -1,4 +1,4 @@
-import { batch, createRoot, createSignal } from "solid-js";
+import { createRoot, createSignal } from "solid-js";
 import { createStore, reconcile, unwrap } from "solid-js/store";
 import type {
   AppId,
@@ -15,6 +15,7 @@ import { dismissToast, showToast } from "./notifications";
 import { SHIPPED_CAPTURE_CHORD, SHIPPED_WINDOW_CHORD } from "./hotkey";
 import { logFailure } from "../../lib/log";
 import { DEFAULT_IMAGE_FOLDER } from "../../lib/image-folder";
+import { isSame, mergeChanges } from "../../lib/merge-changes";
 import { knownSidebarSections, withSidebarSection } from "../../lib/sidebar-sections";
 import { SIDEBAR } from "../../styles/generated/tokens";
 
@@ -312,21 +313,46 @@ function normalizeDictation(incoming: Partial<DictationConfig> | undefined): Dic
   };
 }
 
-/** What the notice says about the values in config.toml the launch could not
- * use, or `null` when there are none. Names the first by key and line. */
-export function unreadValuesNotice(unread: readonly ConfigDiagnostic[]): string | null {
+/** What the notice says about the values in config.toml Jotra could not use,
+ * or `null` when there are none. Names the first by key and line. A launch
+ * falls back to defaults for them; a reload changes nothing. */
+export function unreadValuesNotice(
+  unread: readonly ConfigDiagnostic[],
+  isReload = false,
+): string | null {
   const [first] = unread;
   if (!first) return null;
   const tail = "Settings won't be saved until the file is fixed.";
+  const inUse = (defaults: string) => (isReload ? "kept the settings in use" : defaults);
+  if (first.encoding) {
+    return `config.toml is not saved as UTF-8, so Jotra could not read it and ${inUse("is using default settings")}. ${tail}`;
+  }
   if (!first.key) {
-    return `Jotra could not read config.toml (line ${first.line}) and is using default settings. ${tail}`;
+    return `Jotra could not read config.toml (line ${first.line}) and ${inUse("is using default settings")}. ${tail}`;
   }
   const others = unread.length - 1;
   if (others === 0) {
-    return `Jotra could not read ${first.key} on line ${first.line} of config.toml and is using its default. ${tail}`;
+    return `Jotra could not read ${first.key} on line ${first.line} of config.toml and ${inUse("is using its default")}. ${tail}`;
   }
   const more = others === 1 ? "1 other value" : `${others} other values`;
-  return `Jotra could not read ${first.key} on line ${first.line} of config.toml and ${more}, and is using defaults for them. ${tail}`;
+  return `Jotra could not read ${first.key} on line ${first.line} of config.toml and ${more}, and ${inUse("is using defaults for them")}. ${tail}`;
+}
+
+/** Something sent to Rust: each field `to` holds differently from `from`. */
+interface SentChange {
+  from: JotraConfig;
+  to: JotraConfig;
+  /** Whether the window shows it. A save shows once Rust has taken it. */
+  isShown: boolean;
+  isTaken: boolean;
+}
+
+function withChange(config: JotraConfig, change: SentChange): JotraConfig {
+  return mergeChanges(change.from, change.to, config);
+}
+
+function withoutChange(config: JotraConfig, change: SentChange): JotraConfig {
+  return mergeChanges(change.to, change.from, config);
 }
 
 /**
@@ -338,9 +364,24 @@ export function unreadValuesNotice(unread: readonly ConfigDiagnostic[]): string 
  * which changes only the fields whose value differs: a reload of a file that
  * changed one value, or a whole-config save from Settings, reruns the readers
  * of that value alone.
+ *
+ * A change made here and the copy Rust holds meet field by field, in both
+ * directions. A reload leaves a change that is not written yet as it is, and a
+ * write goes out with the copy it was made from, so Rust puts only what
+ * changed onto its own.
  */
 function createConfigStore() {
   const [state, setState] = createStore<JotraConfig>(plainCopy(DEFAULT_CONFIG));
+  // What Rust last answered or took, and what has gone to it since, in the
+  // order sent. Rust takes writes in that order; its answers may not keep it.
+  let base = plainCopy(DEFAULT_CONFIG);
+  let sent: SentChange[] = [];
+  // Each `getConfig` is numbered. An answer to one up to `outdated` may be
+  // from before `base` last moved, and is asked for again.
+  let asked = 0;
+  let outdated = 0;
+  // How many answers `base` was taken from.
+  let reads = 0;
   // Whether the first load has answered, read or failed. Window state derived
   // from the config waits for it, so a launch does not show the defaults'
   // layout before the stored one.
@@ -351,14 +392,14 @@ function createConfigStore() {
   // re-armed by the next success.
   let loadFailureReported = false;
   let persistFailureReported = false;
-  let unreadNotice: { id: number; text: string } | null = null;
+  let unreadNotice: { id: number; names: string | null } | null = null;
 
   const config = (): JotraConfig => state;
 
-  /** Shows the notice naming the values config.toml holds that the launch
-   * could not use, names them again after a reload that still cannot read
-   * them all, and takes it down once a reload reads the file in full. */
-  async function noticeUnreadValues(): Promise<void> {
+  /** Shows the notice naming the values config.toml holds that Jotra could
+   * not use, leaves it up while a reload stops on the same ones, and takes it
+   * down once a reload reads the file in full. */
+  async function noticeUnreadValues(isReload = false): Promise<void> {
     let unread: ConfigDiagnostic[];
     try {
       unread = await api.getConfigDiagnostics();
@@ -366,46 +407,110 @@ function createConfigStore() {
       logFailure("unread settings could not be listed");
       return;
     }
-    const text = unreadValuesNotice(unread);
-    if (unreadNotice !== null && unreadNotice.text !== text) {
+    const names = unreadValuesNotice(unread);
+    if (unreadNotice !== null && unreadNotice.names !== names) {
       dismissToast(unreadNotice.id);
       unreadNotice = null;
     }
+    const text = unreadValuesNotice(unread, isReload);
     if (text !== null && unreadNotice === null) {
-      unreadNotice = { id: showToast(text, "warning", 0), text };
+      unreadNotice = { id: showToast(text, "warning", 0), names };
     }
   }
 
-  function replaceWith(next: JotraConfig) {
-    setState(reconcile(next));
+  /** What the window shows, less the changes made here and not sent. */
+  function settled(): JotraConfig {
+    return sent.filter((change) => change.isShown).reduce(withChange, base);
+  }
+
+  /** Moves on to what Rust holds now, and keeps the changes not sent. */
+  function follow(nextBase: JotraConfig, nextSent: SentChange[] = sent) {
+    const before = settled();
+    base = nextBase;
+    sent = nextSent;
+    setState(reconcile(plainCopy(mergeChanges(before, plainCopy(state), settled()))));
   }
 
   async function load(): Promise<boolean> {
     try {
-      const loaded = await api.getConfig();
-      replaceWith(normalizeIncomingConfig(loaded));
+      let question: number;
+      let answer: JotraConfig;
+      do {
+        question = ++asked;
+        answer = await api.getConfig();
+      } while (question <= outdated);
+      outdated = question;
+      reads++;
+      // A write answered before this was asked is in the answer already.
+      const out = sent.filter((change) => !change.isTaken);
+      follow(plainCopy(normalizeIncomingConfig(answer)), out);
       loadFailureReported = false;
       return true;
     } catch {
-      replaceWith(plainCopy(DEFAULT_CONFIG));
+      follow(plainCopy(DEFAULT_CONFIG));
       if (loadFailureReported) return false;
       loadFailureReported = true;
       logFailure("settings could not be read");
-      showToast(
-        "Could not read your settings. Jotra is using defaults; saving now replaces the stored file.",
-        "error",
-        8000,
-      );
+      showToast("Could not read your settings. Jotra is using defaults.", "error", 8000);
       return false;
     } finally {
       setLoaded(true);
     }
   }
 
-  async function save(updated: JotraConfig) {
-    const normalized = plainCopy(normalizeIncomingConfig(updated));
-    await api.updateConfig(normalized);
-    replaceWith(normalized);
+  /** What was changed here and is not sent. */
+  function unsent(): SentChange {
+    return { from: settled(), to: plainCopy(state), isShown: true, isTaken: false };
+  }
+
+  /** Sends Rust `changes`, each made on the one before it, as one write. A
+   * refused one counts as not sent, so what the window shows goes with the
+   * next write. */
+  async function send(...changes: SentChange[]): Promise<void> {
+    const readsBefore = reads;
+    const config = changes[changes.length - 1].to;
+    const from = changes.reduceRight(withoutChange, config);
+    sent = [...sent, ...changes];
+    try {
+      await api.updateConfig(config, from);
+    } catch (error) {
+      sent = sent.filter((change) => !changes.includes(change));
+      throw error;
+    }
+    outdated = asked;
+    const now = sent.map((change) =>
+      changes.includes(change) ? { ...change, isShown: true, isTaken: true } : change,
+    );
+    const firstOut = now.findIndex((change) => !change.isTaken);
+    const taken = firstOut < 0 ? now : now.slice(0, firstOut);
+    follow(taken.reduce(withChange, base), now.slice(taken.length));
+    // What was read while this was out may hold an edit made after it.
+    if (reads !== readsBefore) void load();
+  }
+
+  /** Writes a whole config built from the one shown, along with the changes
+   * made here before it. The window shows it once Rust has taken it. */
+  async function save(updated: JotraConfig): Promise<void> {
+    const made = unsent();
+    const to = plainCopy(normalizeIncomingConfig(updated));
+    let from = made.to;
+    for (const section of Object.keys(from) as (keyof JotraConfig)[]) {
+      // A section built anew that holds what shows already is put back over the
+      // saves still out, any of which may yet be refused. One handed on as it
+      // stands here is not part of this save.
+      if (updated[section] === state[section] || !isSame(to[section], from[section])) continue;
+      const others = sent.filter((change) => !isSame(change.to[section], to[section]));
+      from = { ...from, [section]: others.reduce(withChange, base)[section] };
+    }
+    await send(made, { from, to, isShown: false, isTaken: false });
+  }
+
+  /** Moves on to sections Rust has written itself, so nothing here sends their
+   * old values back. Jotra's own writes are stamped into the watcher's ignore
+   * set: nothing else tells this store the file moved. */
+  function noteWritten(sections: Partial<JotraConfig>) {
+    outdated = asked;
+    follow(plainCopy({ ...base, ...sections }));
   }
 
   /** Puts a connection Rust has already written into the running config.
@@ -414,7 +519,7 @@ function createConfigStore() {
    * surface that asked for the change applies that answer rather than reading
    * the file back and racing whatever else is writing it. */
   function applyAi(ai: AiConfig) {
-    setState("ai", reconcile(ai));
+    noteWritten({ ai });
   }
 
   // Optimistically apply a new editor font size and persist it through the
@@ -507,8 +612,10 @@ function createConfigStore() {
     schedulePersist();
   }
 
-  function writeCurrent(): Promise<void> {
-    return api.updateConfig(plainCopy(state)).then(
+  async function writeCurrent(): Promise<void> {
+    const made = unsent();
+    if (isSame(made.from, made.to)) return;
+    await send(made).then(
       () => {
         persistFailureReported = false;
       },
@@ -538,21 +645,18 @@ function createConfigStore() {
     void writeCurrent();
   }
 
-  /** Writes a change still waiting on the debounce, for quit and close. */
+  /** Writes a change still waiting, on the debounce or since its write was
+   * refused, for quit and close. */
   async function flushPending(): Promise<void> {
-    if (!flushTimer) return;
-    clearTimeout(flushTimer);
+    if (flushTimer) clearTimeout(flushTimer);
     flushTimer = null;
     await writeCurrent();
   }
 
-  // Rust has already written this one; the copy here catches up so the next
-  // whole-config write does not carry the old answer back over it. Jotra's own
-  // config write is stamped into the watcher's ignore set, so nothing else
-  // tells this store the file moved.
+  /** Records that the hint is gone, as Rust has already written. */
   function noteFirstRunHintDismissed() {
-    if (state.first_run.hint_dismissed) return;
-    setState("first_run", "hint_dismissed", true);
+    if (base.first_run.hint_dismissed) return;
+    noteWritten({ first_run: { ...base.first_run, hint_dismissed: true } });
   }
 
   /** Whether `app` is on, read from the key that app has always used
@@ -566,28 +670,6 @@ function createConfigStore() {
   async function setAppOn(app: AppId, on: boolean): Promise<void> {
     if (isAppOnIn(state, app) === on) return;
     await save(withApp(state, app, on));
-  }
-
-  function switchApp(app: AppId, on: boolean) {
-    switch (app) {
-      case "chat":
-        setState("ai", "chat", "enabled", on);
-        return;
-      case "rewrite":
-        setState("ai", "rewrite", "enabled", on);
-        return;
-      case "programs":
-        setState("mcp", "enabled", on);
-        return;
-      case "connections":
-      case "graph":
-      case "tags":
-        setState("apps", app, on);
-        return;
-      case "dictation":
-        setState("dictation", "enabled", on);
-        return;
-    }
   }
 
   // The three below change what Jotra does next rather than what it shows, and
@@ -632,20 +714,15 @@ function createConfigStore() {
     persistNow();
   }
 
-  /** Puts apps Rust has already switched on (the first launch) into the
-   * running copy, so the next whole-config write keeps them. */
+  /** Records apps Rust has already switched on (the first launch). */
   function noteAppsOn(apps: readonly AppId[]) {
-    batch(() => {
-      for (const app of apps) switchApp(app, true);
-    });
+    noteWritten(apps.reduce((config, app) => withApp(config, app, true), base));
   }
 
-  // The same catching-up as `noteFirstRunHintDismissed`: `finish_first_run`
-  // wrote the chosen format to disk with the rest of the config, and this copy
-  // follows so the next whole-config write does not carry the old answer back.
+  /** Records the format Rust has already written (`finish_first_run`). */
   function noteDefaultExtension(extension: FileExtension) {
-    if (state.files.default_extension === extension) return;
-    setState("files", "default_extension", extension);
+    if (base.files.default_extension === extension) return;
+    noteWritten({ files: { ...base.files, default_extension: extension } });
   }
 
   return {

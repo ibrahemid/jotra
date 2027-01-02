@@ -95,10 +95,10 @@ describe("bufferRegistry (app-global)", () => {
     mockedApi.listHistory.mockResolvedValue([]);
     // A rename renames the note's file, so the backend answers with the row it
     // wrote and the registry re-registers it whole.
-    mockedApi.renameNote.mockImplementation(async (id: string, title: string) => ({
-      ...bufferRegistry.buffers().find((b) => b.id === id)!,
-      title,
-    }));
+    mockedApi.renameNote.mockImplementation(async (id: string, title: string) => {
+      const doc = { ...bufferRegistry.buffers().find((b) => b.id === id)!, title };
+      return { path: doc.source_path ?? title, doc, undo_token: null };
+    });
     await bufferRegistry.load();
   });
 

@@ -5,6 +5,7 @@ import type {
   BufferDocument,
   ChangeChoice,
   FileOpenResult,
+  RenamedFile,
   ResolveOutcome,
   TodaysFile,
 } from "../types/buffer";
@@ -14,6 +15,7 @@ import type {
   ClientApproval,
   AppId,
   ConfigDiagnostic,
+  DictationProvider,
   FileExtension,
   JotraConfig,
 } from "../types/config";
@@ -129,7 +131,7 @@ export async function todaysNote(): Promise<TodaysFile> {
   return invoke("todays_note");
 }
 
-export async function renameNote(id: string, title: string): Promise<BufferDocument> {
+export async function renameNote(id: string, title: string): Promise<RenamedFile> {
   return invoke("rename_note", { id, title });
 }
 
@@ -276,9 +278,13 @@ export type RetitleOutcome =
   | { kind: "not_yet" }
   | { kind: "skipped" };
 
-/** Renames a note Jotra minted from its own first line, or offers to. */
-export async function autoRetitleNote(id: string): Promise<RetitleOutcome> {
-  return invoke("auto_retitle_note", { id });
+/**
+ * Renames a note Jotra minted from its own first line, or offers to. The line
+ * is taken once a line break ends it, or as it stands once the person `hasLeft`
+ * the note.
+ */
+export async function autoRetitleNote(id: string, hasLeft = false): Promise<RetitleOutcome> {
+  return invoke("auto_retitle_note", { id, hasLeft });
 }
 
 /**
@@ -872,8 +878,10 @@ export async function getConfig(): Promise<JotraConfig> {
   return invoke("get_config");
 }
 
-export async function updateConfig(config: JotraConfig): Promise<void> {
-  return invoke("update_config", { config });
+/** Writes each setting `config` holds differently from `base`, the copy it was
+ * made from, onto the one Rust holds. */
+export async function updateConfig(config: JotraConfig, base: JotraConfig): Promise<void> {
+  return invoke("update_config", { config, base });
 }
 
 /** The values in config.toml the launch could not use; empty once the file
@@ -2566,12 +2574,23 @@ export async function dictationConsentHost(): Promise<DictationEndpointState> {
   return invoke("dictation_consent_host");
 }
 
-export async function dictationSetKey(key: string): Promise<AiKeyState> {
-  return invoke("dictation_set_key", { key });
+/** Saves a Dictation key for the service `provider` and `baseUrl` name.
+ * Rejects when the config names another one. */
+export async function dictationSetKey(
+  provider: DictationProvider,
+  baseUrl: string,
+  key: string,
+): Promise<AiKeyState> {
+  return invoke("dictation_set_key", { provider, baseUrl, key });
 }
 
-export async function dictationClearKey(): Promise<AiKeyState> {
-  return invoke("dictation_clear_key");
+/** Clears the Dictation key of the service `provider` and `baseUrl` name.
+ * Rejects when the config names another one. */
+export async function dictationClearKey(
+  provider: DictationProvider,
+  baseUrl: string,
+): Promise<AiKeyState> {
+  return invoke("dictation_clear_key", { provider, baseUrl });
 }
 
 /** Starts a session whose events arrive on a channel of its own. Rejects with

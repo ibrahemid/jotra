@@ -16,6 +16,7 @@ import {
 } from "../../stores/global/config";
 import { commandUsageStore } from "../../stores/global/command-usage";
 import { createEffect, createRoot } from "solid-js";
+import { unwrap } from "solid-js/store";
 import { getConfig, recordCommandUses, updateConfig } from "../../services/tauri";
 import type { JotraConfig } from "../../types/config";
 
@@ -117,10 +118,11 @@ describe("configStore", () => {
 
   describe("save", () => {
     it("persists config to backend and updates local state", async () => {
+      const before = structuredClone(unwrap(configStore.config()));
       await configStore.save(MOCK_CONFIG);
 
       expect(mockedUpdateConfig).toHaveBeenCalledOnce();
-      expect(mockedUpdateConfig).toHaveBeenCalledWith(MOCK_CONFIG);
+      expect(mockedUpdateConfig).toHaveBeenCalledWith(MOCK_CONFIG, before);
       expect(configStore.config().editor.font_size).toBe(18);
     });
 

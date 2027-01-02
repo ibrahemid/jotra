@@ -101,9 +101,12 @@ describe("note operations", () => {
   });
 
   it("rename_calls_rename_note_and_updates_source_path", async () => {
-    mockedApi.renameNote.mockResolvedValue(
-      doc({ title: "Grocery list.md", source_path: "/notes/Grocery list.md" }),
-    );
+    const path = "/notes/Grocery list.md";
+    mockedApi.renameNote.mockResolvedValue({
+      path,
+      doc: doc({ title: "Grocery list.md", source_path: path }),
+      undo_token: null,
+    });
 
     await bufferRegistry.renameBuffer("n-1", "Grocery list");
 

@@ -46,8 +46,8 @@ describe("the provider table and endpoint rules", () => {
 
   it("reports a local endpoint as needing no consent and no key", () => {
     expect(getEndpointState(base(), { is_set: true, memory_only: true })).toEqual({
-      host: "localhost",
-      host_port: "localhost:11434",
+      host: "127.0.0.1",
+      host_port: "127.0.0.1:11434",
       is_hosted: false,
       is_private_network: false,
       is_allowed: true,
@@ -69,7 +69,7 @@ describe("what a page answers when nothing is reachable", () => {
   });
 
   it("checks the connection in the command's gate order", () => {
-    expect(checkConnection(base(), false)).toEqual({ reachable: false, model_listed: null, kind: "refused", detail: "localhost:11434", models: [] });
+    expect(checkConnection(base(), false)).toEqual({ reachable: false, model_listed: null, kind: "refused", detail: "127.0.0.1:11434", models: [] });
     expect(checkConnection(hosted(false), false).kind).toBe("consent_required");
     expect(checkConnection(hosted(true), false)).toMatchObject({ kind: "key_required", detail: "api.anthropic.com" });
     expect(checkConnection(hosted(true), true)).toMatchObject({ kind: "refused", detail: "api.anthropic.com" });
@@ -95,7 +95,7 @@ describe("what a page answers when nothing is reachable", () => {
     expect(findChatRefusal(hosted(false), "hi", true)).toBe("Confirm sending your files to api.anthropic.com first.");
     expect(buildChatTransportFrame({ ...chat, model: "qwen3:4b" })).toEqual({
       kind: "local_server_offline",
-      message: "Ollama is not running at localhost:11434.",
+      message: "Ollama is not running at 127.0.0.1:11434.",
       provider: "ollama",
       model: "qwen3:4b",
       status: null,

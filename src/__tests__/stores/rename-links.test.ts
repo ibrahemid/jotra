@@ -329,9 +329,11 @@ describe("a rename that carries the links", () => {
     ]);
     await bufferRegistry.load();
     mockedApi.countLinksTo.mockResolvedValue(0);
-    mockedApi.renameNote.mockResolvedValue(
-      doc({ id: "n-9", title: "done.md", source_path: "/elsewhere/done.md" }),
-    );
+    mockedApi.renameNote.mockResolvedValue({
+      path: "/elsewhere/done.md",
+      doc: doc({ id: "n-9", title: "done.md", source_path: "/elsewhere/done.md" }),
+      undo_token: null,
+    });
 
     await renameNoteAndLinks("n-9", "done");
 

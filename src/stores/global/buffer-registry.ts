@@ -385,8 +385,8 @@ function createBufferRegistry() {
   // honest source of the new title and path: the name on disk is sanitised and
   // need not be the string that was typed.
   async function renameBuffer(id: string, title: string): Promise<void> {
-    const doc = await api.renameNote(id, title);
-    setBuffers((prev) => prev.map((b) => (b.id === doc.id ? doc : b)));
+    const { doc } = await api.renameNote(id, title);
+    if (doc !== null) setBuffers((prev) => prev.map((b) => (b.id === doc.id ? doc : b)));
   }
 
   // The language chosen for a file with Change Language, or null to let its
