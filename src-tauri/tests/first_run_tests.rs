@@ -7,10 +7,12 @@ use std::sync::Mutex as StdMutex;
 use chrono::{DateTime, TimeZone, Utc};
 use jotra_core::config::{AppId, FileExtension, JotraConfig, SidebarSection};
 use jotra_tauri_lib::commands::buffer::save_buffer_content_inner;
+#[cfg(unix)]
+use jotra_tauri_lib::commands::buffer::{ERR_FOLDER_NOT_WRITABLE, ERR_PERMISSION_DENIED};
 use jotra_tauri_lib::commands::first_run::{
     auto_retitle_note_inner, dismiss_first_run_hint_inner, first_run_state_inner, RetitleOutcome,
 };
-use jotra_tauri_lib::first_run::finish_first_run_inner;
+use jotra_tauri_lib::first_run::{finish_first_run_inner, ERR_FIRST_FILE};
 use jotra_tauri_lib::state::AppState;
 
 // `AppState::initialize` reads `JOTRA_DATA_DIR` and `JOTRA_NOTES_DIR`; the tests
@@ -278,8 +280,8 @@ fn a_run_that_could_not_record_the_answer_can_be_answered_again() {
     std::fs::create_dir_all(&config).expect("a folder where the config goes");
     let error = finish_first_run_inner(&state, FileExtension::Md, &[]).expect_err("no config");
     assert!(
-        error.starts_with("ERR_"),
-        "the setup screen reads a code: {error}"
+        error.starts_with("ERR_") && !error.starts_with(ERR_FIRST_FILE),
+        "the setup screen reads the config's own code: {error}"
     );
     assert!(
         notes_folder_entries(&state).is_empty(),
@@ -300,6 +302,57 @@ fn a_run_that_could_not_record_the_answer_can_be_answered_again() {
     let names = minted_names(since, Utc::now(), "md");
     assert!(names.contains(&name), "{name} is not one of {names:?}");
     assert_eq!(state.default_extension(), FileExtension::Md);
+}
+
+/// The answer is recorded before the file is made, so a file that could not be
+/// made carries a code of its own around the one it failed with.
+#[test]
+fn a_first_file_that_cannot_be_made_is_told_apart_from_an_answer_that_cannot_be_saved() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let state = launch(dir.path());
+    let notes_root = state.notes_root();
+    std::fs::remove_dir(&notes_root).expect("an empty notes folder");
+    std::fs::write(&notes_root, "").expect("a file where the folder was");
+
+    let error = finish_first_run_inner(&state, FileExtension::Md, &[]).expect_err("no file");
+
+    assert!(
+        error.starts_with(&format!("{ERR_FIRST_FILE}: ERR_")),
+        "the code inside is kept: {error}"
+    );
+    assert!(config_file(dir.path()).is_file(), "the answer is recorded");
+
+    std::fs::remove_file(&notes_root).expect("the way is clear");
+    std::fs::create_dir(&notes_root).expect("the notes folder");
+    let note = finish_first_run_inner(&state, FileExtension::Md, &[])
+        .expect("the screen is answered")
+        .expect("the retry opens a file");
+    assert_eq!(opened_path(&note).parent(), Some(notes_root.as_path()));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_read_only_notes_folder_is_named_as_the_folder_that_cannot_be_written() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let state = launch(dir.path());
+    let notes_root = state.notes_root();
+    std::fs::set_permissions(&notes_root, std::fs::Permissions::from_mode(0o555)).expect("chmod");
+
+    let error = finish_first_run_inner(&state, FileExtension::Txt, &[]).expect_err("no file");
+
+    std::fs::set_permissions(&notes_root, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    let inside = error
+        .strip_prefix(&format!("{ERR_FIRST_FILE}: "))
+        .unwrap_or_else(|| panic!("not the first file's failure: {error}"));
+    assert!(
+        [ERR_PERMISSION_DENIED, ERR_FOLDER_NOT_WRITABLE]
+            .iter()
+            .any(|code| inside.starts_with(code)),
+        "the setup screen has no line for {inside}"
+    );
+    assert!(notes_folder_entries(&state).is_empty());
 }
 
 #[test]
