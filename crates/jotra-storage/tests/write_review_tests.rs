@@ -92,6 +92,35 @@ fn a_proposal_and_an_answer_are_readable_by_their_owner_only() {
     }
 }
 
+#[cfg(windows)]
+#[test]
+fn a_proposal_and_an_answer_are_readable_by_their_owner_only() {
+    let dir = TempDir::new().expect("temp dir");
+    write_proposal(dir.path(), "rv-3", &proposal()).expect("proposal");
+    write_answer(dir.path(), "rv-3", ReviewAnswer::Apply).expect("answer");
+    let system = std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());
+    let icacls = std::path::Path::new(&system)
+        .join("System32")
+        .join("icacls.exe");
+    for path in [
+        proposals_dir(dir.path()).join("rv-3.json"),
+        answers_dir(dir.path()).join("rv-3.json"),
+    ] {
+        let output = std::process::Command::new(&icacls)
+            .arg(&path)
+            .output()
+            .expect("icacls");
+        let listed = String::from_utf8_lossy(&output.stdout);
+        let entries: Vec<&str> = listed.lines().filter(|line| line.contains(":(")).collect();
+        assert_eq!(
+            entries.len(),
+            1,
+            "one entry, for the current user: {listed}"
+        );
+        assert!(!entries[0].contains("(I)"), "nothing inherited: {listed}");
+    }
+}
+
 #[test]
 fn withdrawn_and_leftover_reviews_are_removed() {
     let dir = TempDir::new().expect("temp dir");

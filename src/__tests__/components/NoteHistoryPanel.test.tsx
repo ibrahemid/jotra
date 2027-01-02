@@ -29,6 +29,7 @@ vi.mock("../../services/tauri", () => ({
 }));
 
 import NoteHistoryPanel, {
+  versionLabel,
   openNoteVersions,
   closeNoteVersions,
 } from "../../components/NoteHistory/NoteHistoryPanel";
@@ -52,7 +53,9 @@ function timeOf(atMs: number): string {
 }
 
 function dateOf(atMs: number): string {
-  return new Date(atMs).toLocaleString(undefined, {
+  const stamp = new Date(atMs);
+  return stamp.toLocaleString(undefined, {
+    year: stamp.getFullYear() === new Date().getFullYear() ? undefined : "numeric",
     month: "short",
     day: "numeric",
     hour: "2-digit",
@@ -94,6 +97,12 @@ describe("NoteHistoryPanel", () => {
     await waitFor(() => expect(screen.getByText(`Today ${timeOf(today)}`)).toBeTruthy());
     expect(screen.getByText(`Yesterday ${timeOf(yesterday)}`)).toBeTruthy();
     expect(screen.getByText(dateOf(older))).toBeTruthy();
+  });
+
+  it("writes the year of a version from another year, and only of that one", () => {
+    const now = new Date(2026, 6, 15, 12, 0);
+    expect(versionLabel(new Date(2025, 10, 28, 7, 45).getTime(), now)).toContain("2025");
+    expect(versionLabel(new Date(2026, 0, 3, 7, 45).getTime(), now)).not.toContain("2026");
   });
 
   it("names who wrote each version, and nobody for a version Jotra cannot place", async () => {

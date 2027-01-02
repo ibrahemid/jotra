@@ -5,6 +5,10 @@
 //! whole store. Age is the rule a person can predict, so it runs first and
 //! the size cap only sees what age and the per-note cap left behind.
 //!
+//! Age counts from the note's next newer entry, when the file stopped holding
+//! the text. A save adds no entry for a text the store already holds, so an
+//! entry's own time can be long before that.
+//!
 //! The per-note cap thins rather than cuts (ADR-031 §5.6). Cutting from the
 //! oldest end gave a long session of autosaves the whole cap, and the first
 //! text to go was the one from before the session. So entries are put in
@@ -87,20 +91,17 @@ pub fn prune_plan(entries: &[VersionFacts], now: SystemTime) -> PrunePlan {
     // millisecond are given up in the order they were made.
     let mut oldest_first: Vec<usize> = (0..entries.len()).collect();
     oldest_first.sort_by_key(|&i| (entries[i].at, entries[i].id));
+    let replaced_at = replacement_times(entries, &oldest_first);
 
     let mut retire: Vec<usize> = Vec::new();
 
-    // Age. A note's last entry is not retired for being old: a note deleted
-    // last year has nothing else left, and the file is not there to hold the
-    // text instead.
+    // Age. Nothing has replaced a note's newest entry, so it is not retired
+    // for being old: a note deleted last year has nothing else left, and the
+    // file is not there to hold the text instead.
     for &i in &oldest_first {
-        if !is_older_than_retention(entries[i].at, now) {
-            continue;
+        if replaced_at[i].is_some_and(|at| is_past_retention(at, now)) {
+            take(i, entries, &mut alive, &mut held, &mut retire);
         }
-        if held[&entries[i].note] <= 1 {
-            continue;
-        }
-        take(i, entries, &mut alive, &mut held, &mut retire);
     }
 
     // The per-note cap, by thinning.
@@ -322,12 +323,23 @@ fn costliest_note(entries: &[VersionFacts], alive: &[bool]) -> Option<i64> {
     costliest.map(|(_, note)| note)
 }
 
-/// Whether an entry made at `at` has outlived [`RETENTION`].
+/// When the file stopped holding each entry's text: the time of the next newer
+/// entry of its note, and `None` for a note's newest.
+fn replacement_times(entries: &[VersionFacts], oldest_first: &[usize]) -> Vec<Option<SystemTime>> {
+    let mut replaced_at = vec![None; entries.len()];
+    let mut newer_at: HashMap<i64, SystemTime> = HashMap::new();
+    for &i in oldest_first.iter().rev() {
+        replaced_at[i] = newer_at.insert(entries[i].note, entries[i].at);
+    }
+    replaced_at
+}
+
+/// Whether an entry replaced at `replaced_at` has outlived [`RETENTION`].
 ///
-/// An entry stamped in the future is not old: a clock that moved, or a file
-/// whose time came from another machine, is not a reason to drop a text.
-fn is_older_than_retention(at: SystemTime, now: SystemTime) -> bool {
-    now.duration_since(at)
+/// One replaced in the future has not: a clock that moved, or a file whose
+/// time came from another machine, is not a reason to drop a text.
+fn is_past_retention(replaced_at: SystemTime, now: SystemTime) -> bool {
+    now.duration_since(replaced_at)
         .map(|since| since > RETENTION)
         .unwrap_or(false)
 }
@@ -377,13 +389,55 @@ mod tests {
     }
 
     #[test]
-    fn an_entry_past_thirty_days_is_retired_by_age() {
+    fn an_entry_replaced_over_thirty_days_ago_is_retired_by_age() {
         let entries = [
-            entry(1, 1, 31 * DAY, 20 * 1024),
-            entry(2, 1, 29 * DAY, 20 * 1024),
-            entry(3, 1, DAY, 20 * 1024),
+            entry(1, 1, 60 * DAY, 20 * 1024),
+            entry(2, 1, 31 * DAY, 20 * 1024),
+            entry(3, 1, 29 * DAY, 20 * 1024),
+            entry(4, 1, DAY, 20 * 1024),
         ];
-        assert_eq!(prune_plan(&entries, now()).retire, vec![1]);
+        assert_eq!(
+            prune_plan(&entries, now()).retire,
+            vec![1],
+            "the second was made over thirty days ago and replaced within them"
+        );
+    }
+
+    #[test]
+    fn the_text_a_file_held_until_a_minute_ago_is_kept_however_old_its_entry_is() {
+        let entries = [
+            entry(1, 1, 40 * DAY, 20 * 1024),
+            entry(2, 1, Duration::from_secs(60), 20 * 1024),
+        ];
+        assert!(prune_plan(&entries, now()).is_empty());
+    }
+
+    #[test]
+    fn the_thirty_days_end_on_their_own_boundary() {
+        let replaced = |ago: Duration| {
+            let entries = [
+                entry(1, 1, 90 * DAY, 20 * 1024),
+                entry(2, 1, ago, 20 * 1024),
+            ];
+            prune_plan(&entries, now()).retire
+        };
+        assert!(replaced(RETENTION).is_empty());
+        assert_eq!(replaced(RETENTION + Duration::from_secs(1)), vec![1]);
+    }
+
+    #[test]
+    fn an_entry_is_replaced_only_by_one_of_its_own_note() {
+        let entries = [
+            entry(1, 1, 90 * DAY, 20 * 1024),
+            entry(2, 2, 80 * DAY, 20 * 1024),
+            entry(3, 2, 50 * DAY, 20 * 1024),
+            entry(4, 1, DAY, 20 * 1024),
+        ];
+        assert_eq!(
+            prune_plan(&entries, now()).retire,
+            vec![2],
+            "the first note held its text until yesterday"
+        );
     }
 
     #[test]
@@ -397,6 +451,21 @@ mod tests {
                 set_aside: false,
             },
             entry(2, 1, DAY, 20 * 1024),
+        ];
+        assert!(prune_plan(&entries, now()).is_empty());
+    }
+
+    #[test]
+    fn an_entry_replaced_by_one_stamped_in_the_future_is_not_old() {
+        let entries = [
+            entry(1, 1, 400 * DAY, 20 * 1024),
+            VersionFacts {
+                id: 2,
+                note: 1,
+                at: now() + 40 * DAY,
+                bytes: 20 * 1024,
+                set_aside: false,
+            },
         ];
         assert!(prune_plan(&entries, now()).is_empty());
     }
@@ -503,14 +572,17 @@ mod tests {
 
     #[test]
     fn the_cap_counts_only_what_age_left_behind() {
-        let mut entries: Vec<VersionFacts> = (0..MAX_VERSIONS_PER_NOTE as i64)
-            .map(|i| entry(i + 1, 1, Duration::from_secs((300 - i) as u64), 1024))
+        let mut entries: Vec<VersionFacts> = (1..MAX_VERSIONS_PER_NOTE as i64)
+            .map(|i| entry(i, 1, Duration::from_secs((300 - i) as u64), 1024))
             .collect();
+        // Both older than retention, and only the second replaced within it.
+        entries.push(entry(998, 1, 50 * DAY, 1024));
         entries.push(entry(999, 1, 40 * DAY, 1024));
+        assert_eq!(entries.len(), MAX_VERSIONS_PER_NOTE + 1);
         let plan = prune_plan(&entries, now());
         assert_eq!(
             plan.retire,
-            vec![999],
+            vec![998],
             "the old one goes and the cap has nothing left to do"
         );
     }
@@ -590,36 +662,52 @@ mod tests {
 
     #[test]
     fn the_three_passes_run_in_their_stated_order() {
+        let minutes = |ago: u64| Duration::from_secs(ago * 60);
         let entries = [
-            // Older than retention, and its note has company: age takes it.
-            entry(1, 1, 40 * DAY, 10 * MB),
-            entry(2, 1, 2 * DAY, 10 * MB),
+            // Replaced before retention began: age takes it.
+            entry(1, 1, 50 * DAY, 100 * MB),
+            entry(2, 1, 40 * DAY, 10 * MB),
             // The busy note: over neither cap on its own, over the store's.
-            entry(3, 2, 5 * DAY, 150 * MB),
-            entry(4, 2, 4 * DAY, 150 * MB),
+            entry(3, 2, minutes(4), 70 * MB),
+            entry(4, 2, minutes(3), 70 * MB),
+            entry(5, 2, minutes(2), 70 * MB),
+            entry(6, 2, minutes(1), 70 * MB),
         ];
         let plan = prune_plan(&entries, now());
-        assert_eq!(plan.retire, vec![1, 3]);
+        assert_eq!(
+            plan.retire,
+            vec![1, 4],
+            "the size cap takes one of the busy note's, not the two it would before age"
+        );
     }
 
     #[test]
-    fn every_note_keeps_at_most_its_cap_and_nothing_older_than_retention_but_its_last() {
+    fn every_note_keeps_at_most_its_cap_and_nothing_replaced_before_retention() {
         let mut entries = Vec::new();
         let mut id = 0;
         for note in 1..=3i64 {
-            for age in 0..250u64 {
+            for age in (0..250u64).chain([40 * 24, 50 * 24, 60 * 24]) {
                 id += 1;
                 entries.push(entry(id, note, Duration::from_secs(age * 3600), 20 * 1024));
             }
         }
         let plan = prune_plan(&entries, now());
-        let retired: std::collections::HashSet<i64> = plan.retire.iter().copied().collect();
+        let retired: HashSet<i64> = plan.retire.iter().copied().collect();
         for note in 1..=3i64 {
-            let kept = entries
+            let newest_first: Vec<&VersionFacts> =
+                entries.iter().filter(|e| e.note == note).collect();
+            let kept = newest_first
                 .iter()
-                .filter(|e| e.note == note && !retired.contains(&e.id))
+                .filter(|e| !retired.contains(&e.id))
                 .count();
             assert_eq!(kept, MAX_VERSIONS_PER_NOTE, "note {note}");
+            for pair in newest_first.windows(2) {
+                let replaced_ago = now().duration_since(pair[0].at).expect("a past entry");
+                assert!(
+                    replaced_ago <= RETENTION || retired.contains(&pair[1].id),
+                    "note {note} kept a text replaced {replaced_ago:?} ago"
+                );
+            }
         }
     }
 }

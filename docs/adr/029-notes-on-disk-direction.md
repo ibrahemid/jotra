@@ -276,9 +276,10 @@ At 1.0 these change together:
 At 1.0 these become sayable, each only once it is true: notes are ordinary `.md`
 files in a folder the user chooses; a note changed outside Writ is noticed, and
 unsaved edits are never replaced without asking; versions of a note are kept for
-up to 30 days within the per-note and store caps; notes link to each other by
-name and the links are visible as a graph; an MCP client the user chooses can
-read and write the folder, with consent per client and a log of what it did.
+up to 30 days after a newer version replaces them, within the per-note and store
+caps; notes link to each other by name and the links are visible as a graph; an
+MCP client the user chooses can read and write the folder, with consent per
+client and a log of what it did.
 
 These stay unchanged: the install card's platform facts, the offline claim, the
 open-source claim, the notarised badge, and the four-format live render claim.

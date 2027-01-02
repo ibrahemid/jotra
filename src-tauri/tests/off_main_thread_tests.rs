@@ -1,7 +1,8 @@
 //! The work ADR-047 moved off the main thread, as the functions behind the
 //! commands do it: startup maintenance after the window shows, the note
-//! search, closes and chat edits that wait for their notes' turns, and a
-//! rename that reads its file with the store free.
+//! search and the context pack, which read notes saved a moment ago, closes
+//! and chat edits that wait for their notes' turns, and a rename that reads its
+//! file with the store free.
 
 #[path = "support/app_state.rs"]
 mod app_state;
@@ -12,6 +13,8 @@ use std::sync::mpsc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use jotra_core::prompt::pack::ContextPack;
+use jotra_storage::context_pack::PackSource;
 use jotra_storage::database::connection::{
     open_database, open_database_for_maintenance, yielding_to_writes,
 };
@@ -22,10 +25,12 @@ use jotra_tauri_lib::commands::buffer::{
 use jotra_tauri_lib::commands::chat::{apply_proposal_to_state, EarlierTexts};
 use jotra_tauri_lib::commands::file::open_file_from_path;
 use jotra_tauri_lib::commands::history::search_buffers_inner;
+use jotra_tauri_lib::commands::pending_reindex::reindex_pending_within;
+use jotra_tauri_lib::commands::prompt::prompt_context_pack;
 use jotra_tauri_lib::security::canonicalize_for_authorization;
 use jotra_tauri_lib::state::AppState;
-use tauri::test::{mock_builder, mock_context, noop_assets};
-use tauri::Manager;
+use tauri::test::{mock_builder, mock_context, noop_assets, MockRuntime};
+use tauri::{AppHandle, Manager};
 use tempfile::TempDir;
 
 fn make_state(dir: &TempDir) -> AppState {
@@ -337,6 +342,207 @@ fn a_search_reads_a_note_saved_a_moment_ago_after_its_write_lands() {
         .expect("search");
     assert_eq!(found.total, 1);
     assert_eq!(state.buffer_writes.outstanding(&id), 0);
+}
+
+/// An app holding a notes folder with `files` in it, each of them indexed.
+fn app_over(dir: &TempDir, files: &[(&str, &str)]) -> tauri::App<MockRuntime> {
+    let state = make_state(dir);
+    for (name, text) in files {
+        std::fs::write(state.notes_root().join(name), text).unwrap();
+    }
+    state
+        .notes_index
+        .reconcile(&state.notes_root(), &|| false, &|_| false)
+        .expect("reconcile");
+    mock_builder()
+        .manage(state)
+        .build(mock_context(noop_assets()))
+        .expect("mock app")
+}
+
+/// Opens the note called `name` and saves `text` to it as the save IPC does:
+/// the write lands, and the reindex waits for a debounce window that has not
+/// passed yet.
+fn open_and_save(state: &AppState, name: &str, text: &str) -> String {
+    let id = open(state, &state.notes_root().join(name));
+    save_buffer_content_inner(state, &id, text).expect("the save lands");
+    assert!(state.fts_scheduler.on_edit(&id).is_some());
+    id
+}
+
+fn linked_from(state: &AppState, name: &str) -> PackSource {
+    PackSource::Linked {
+        path: state.notes_root().join(name).to_string_lossy().into_owned(),
+    }
+}
+
+fn pack(app: &AppHandle<MockRuntime>, source: PackSource) -> ContextPack {
+    tauri::async_runtime::block_on(prompt_context_pack(app.clone(), source, Vec::new()))
+        .expect("pack")
+}
+
+fn packed_files(pack: &ContextPack) -> Vec<&str> {
+    pack.files.iter().map(|file| file.path.as_str()).collect()
+}
+
+#[test]
+fn the_wait_for_pending_reindexes_ends_with_every_note_in_the_index() {
+    let dir = TempDir::new().unwrap();
+    let app = app_over(&dir, &[("Plan.md", "# Plan\n"), ("Log.md", "# Log\n")]);
+    let state: &AppState = app.state::<AppState>().inner();
+    open_and_save(state, "Plan.md", "# Plan\n\nmarzipan\n");
+    open_and_save(state, "Log.md", "# Log\n\nmarzipan\n");
+
+    tauri::async_runtime::block_on(reindex_pending_within(
+        app.handle(),
+        Duration::from_secs(30),
+    ));
+
+    assert_eq!(index_hits(state, "marzipan"), 2);
+    assert!(state.fts_scheduler.take_pending().is_empty());
+}
+
+/// Waits for the pending reindexes as a command does, under a limit no test
+/// reaches, and tells when that wait is over.
+fn wait_for_reindexes(app: &AppHandle<MockRuntime>) -> mpsc::Receiver<()> {
+    let (done, over) = mpsc::channel();
+    let app = app.clone();
+    std::thread::spawn(move || {
+        tauri::async_runtime::block_on(reindex_pending_within(&app, Duration::from_secs(30)));
+        let _ = done.send(());
+    });
+    over
+}
+
+#[test]
+fn a_second_wait_for_a_note_lasts_as_long_as_the_reindex_the_first_one_started() {
+    let dir = TempDir::new().unwrap();
+    let app = app_over(&dir, &[("Plan.md", "# Plan\n")]);
+    let state: &AppState = app.state::<AppState>().inner();
+    let id = open_and_save(state, "Plan.md", "# Plan\n\nmarzipan\n");
+
+    let landing = state.buffer_writes.turn(&id);
+    let first = wait_for_reindexes(app.handle());
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while state.buffer_writes.outstanding(&id) < 2 {
+        assert!(Instant::now() < deadline, "the reindex never queued");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let second = wait_for_reindexes(app.handle());
+    assert!(
+        second.recv_timeout(Duration::from_millis(200)).is_err(),
+        "the second wait ended with the note not in the index"
+    );
+    assert_eq!(
+        state.buffer_writes.outstanding(&id),
+        2,
+        "the second wait started a reindex of its own"
+    );
+
+    drop(landing);
+    second
+        .recv_timeout(Duration::from_secs(10))
+        .expect("the second wait ended");
+    assert_eq!(index_hits(state, "marzipan"), 1);
+    first
+        .recv_timeout(Duration::from_secs(10))
+        .expect("the first wait ended");
+}
+
+#[test]
+fn the_wait_for_pending_reindexes_lasts_until_a_busy_index_has_their_rows() {
+    let dir = TempDir::new().unwrap();
+    let app = app_over(&dir, &[("Plan.md", "# Plan\n")]);
+    let state: &AppState = app.state::<AppState>().inner();
+    open_and_save(state, "Plan.md", "# Plan\n\nmarzipan\n");
+
+    let waited = state.notes_index.holding_writes(|| {
+        let waited = wait_for_reindexes(app.handle());
+        assert!(
+            waited.recv_timeout(Duration::from_millis(300)).is_err(),
+            "the wait ended with the note's rows left for the write holding the index"
+        );
+        waited
+    });
+    waited
+        .recv_timeout(Duration::from_secs(10))
+        .expect("the wait ended");
+    assert_eq!(index_hits(state, "marzipan"), 1);
+}
+
+#[test]
+fn a_context_pack_follows_a_link_saved_a_moment_ago() {
+    let dir = TempDir::new().unwrap();
+    let app = app_over(
+        &dir,
+        &[("Plan.md", "# Plan\n"), ("Budget.md", "Ten thousand.\n")],
+    );
+    let state: &AppState = app.state::<AppState>().inner();
+    open_and_save(state, "Plan.md", "# Plan\n\nSee [[Budget]].\n");
+
+    let pack = pack(app.handle(), linked_from(state, "Plan.md"));
+
+    assert_eq!(packed_files(&pack), ["Plan.md", "Budget.md"]);
+}
+
+#[test]
+fn a_context_pack_by_tag_holds_a_file_tagged_a_moment_ago() {
+    let dir = TempDir::new().unwrap();
+    let app = app_over(&dir, &[("Plan.md", "# Plan\n"), ("Log.md", "#launch\n")]);
+    let state: &AppState = app.state::<AppState>().inner();
+    open_and_save(state, "Plan.md", "# Plan\n\n#launch\n");
+
+    let tag = "launch".to_string();
+    let pack = pack(app.handle(), PackSource::Tag { tag });
+
+    let mut files = packed_files(&pack);
+    files.sort_unstable();
+    assert_eq!(files, ["Log.md", "Plan.md"]);
+}
+
+#[test]
+fn a_stalled_save_of_one_note_holds_back_neither_a_context_pack_nor_the_other_notes() {
+    let dir = TempDir::new().unwrap();
+    let app = app_over(
+        &dir,
+        &[
+            ("Plan.md", "# Plan\n"),
+            ("Budget.md", "Ten thousand.\n"),
+            ("Shared.md", "# Shared\n"),
+        ],
+    );
+    let state: &AppState = app.state::<AppState>().inner();
+    let shared = open_and_save(state, "Shared.md", "# Shared\n\nmarzipan\n");
+    open_and_save(state, "Plan.md", "# Plan\n\nSee [[Budget]].\n");
+
+    // A write to a share that stopped answering keeps its note's turn.
+    let stalled = state.buffer_writes.turn(&shared);
+    for _ in 0..2 {
+        let (done, packed) = mpsc::channel();
+        let handle = app.handle().clone();
+        let source = linked_from(state, "Plan.md");
+        std::thread::spawn(move || done.send(pack(&handle, source)).unwrap());
+        let pack = packed
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the pack waited for the stalled save");
+        assert_eq!(packed_files(&pack), ["Plan.md", "Budget.md"]);
+        assert_eq!(index_hits(state, "marzipan"), 0);
+        assert_eq!(
+            state.buffer_writes.outstanding(&shared),
+            2,
+            "one reindex waits behind the stalled save, however many packs are asked for"
+        );
+    }
+
+    drop(stalled);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while index_hits(state, "marzipan") == 0 {
+        assert!(
+            Instant::now() < deadline,
+            "the note whose save was stalled never reached the index"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
 }
 
 #[test]

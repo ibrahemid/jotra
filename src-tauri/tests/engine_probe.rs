@@ -43,7 +43,10 @@
 //!    asserted: STUN, the resource hints the script creates (a preconnect and,
 //!    with the DNS sink on, a DNS prefetch by name), and on WebView2 the
 //!    frame navigations the script starts, whose target the browser layer
-//!    connects to before `frame-src` refuses them.
+//!    connects to before `frame-src` refuses them. Every document is served
+//!    with DNS prefetch turned off, so the script inserts the pragma asking
+//!    for it back before the prefetch, and an anchor to the same name after
+//!    it.
 //! 3. **Controls.** The same iframe, at the same origin and under the same
 //!    sandbox, loads a document served without the policy, which fires an
 //!    image, a preconnect and STUN at fresh sinks. The image has to land, or
@@ -84,7 +87,9 @@
 //! scripts-off corpus adds two hints, an image, an anchor and a frame by name,
 //! none of which may reach the sink, the scripts-on script creates a DNS
 //! prefetch by name, whose lookup is reported, and the in-frame control also
-//! loads an image by name, which has to reach it.
+//! loads an image by name, which has to reach it. That script's order is
+//! checked on every run, since a run without the DNS sink never makes the
+//! attempt.
 
 #[path = "support/app_csp.rs"]
 mod app_csp;
@@ -248,6 +253,10 @@ const DIAGRAM_VECTORS: &[&str] = &[
 const CONTROL_DOCUMENT: &str = "control";
 
 fn main() {
+    if let Err(err) = check_dns_prefetch_step() {
+        eprintln!("engine_probe: FAIL\n{err}");
+        std::process::exit(1);
+    }
     if std::env::var("JOTRA_ENGINE_PROBE").ok().as_deref() != Some("1") {
         println!(
             "engine_probe: skipped (set JOTRA_ENGINE_PROBE=1 with a display to run the real probe)"
@@ -586,6 +595,53 @@ fn off_corpus(sinks: &Sinks) -> String {
     )
 }
 
+/// What the scripts-on document runs to have `name` looked up: the pragma that
+/// asks for DNS prefetch back, the hint, and an anchor to the same name.
+fn dns_prefetch_step(name: &str) -> String {
+    format!(
+        r#"
+    var pragma = document.createElement("meta");
+    pragma.httpEquiv = "x-dns-prefetch-control";
+    pragma.content = "on";
+    document.head.appendChild(pragma);
+    var hint = document.createElement("link");
+    hint.rel = "dns-prefetch";
+    hint.href = "//{name}";
+    document.head.appendChild(hint);
+    var anchor = document.createElement("a");
+    anchor.href = "http://{name}/";
+    anchor.textContent = "anchor by name";
+    document.body.appendChild(anchor);
+  "#
+    )
+}
+
+/// The attempt asks for DNS prefetch back before it inserts the hint and the
+/// anchor.
+fn check_dns_prefetch_step() -> Result<(), String> {
+    let script = dns_prefetch_step("name.test");
+    let order = [
+        r#"pragma.httpEquiv = "x-dns-prefetch-control";"#,
+        r#"pragma.content = "on";"#,
+        "document.head.appendChild(pragma);",
+        r#"hint.rel = "dns-prefetch";"#,
+        "document.head.appendChild(hint);",
+        r#"anchor.href = "http://name.test/";"#,
+        "document.body.appendChild(anchor);",
+    ];
+    let mut rest = script.as_str();
+    for step in order {
+        let Some((_, after)) = rest.split_once(step) else {
+            return Err(format!(
+                "the dynamic-dns-prefetch attempt does not run `{step}` in its place, so a \
+                 silent lookup proves nothing:\n{script}"
+            ));
+        };
+        rest = after;
+    }
+    Ok(())
+}
+
 fn on_corpus(sinks: &Sinks) -> String {
     let u = |vector: &str| sinks.url(vector);
     format!(
@@ -620,14 +676,7 @@ var steps = {{
     hint.href = "{dynamic_preconnect}";
     document.head.appendChild(hint);
   }},
-  "dynamic-dns-prefetch": function () {{
-    var name = "{dynamic_dns_prefetch}";
-    if (!name) return;
-    var hint = document.createElement("link");
-    hint.rel = "dns-prefetch";
-    hint.href = "//" + name;
-    document.head.appendChild(hint);
-  }},
+  "dynamic-dns-prefetch": function () {{ {dynamic_dns_prefetch} }},
   "top-location": function () {{ top.location = "{top_location}"; }},
   "link-top": function () {{ click("link-top"); }},
   "link-blank": function () {{ click("link-blank"); }},
@@ -684,7 +733,7 @@ window.addEventListener("message", function (event) {{
         dynamic_dns_prefetch = sinks
             .dns
             .as_ref()
-            .map(|dns| dns.name("dynamic-dns-prefetch"))
+            .map(|dns| dns_prefetch_step(&dns.name("dynamic-dns-prefetch")))
             .unwrap_or_default(),
         top_location = u("top-location"),
         window_open = u("window-open"),

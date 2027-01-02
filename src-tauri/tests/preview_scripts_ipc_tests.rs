@@ -12,18 +12,26 @@ mod app_state;
 
 use app_state::AppStateBuilder;
 use std::path::Path;
+use std::sync::{mpsc, Arc, PoisonError};
+use std::time::Duration;
 
 use chrono::Utc;
 use jotra_core::buffer::document::{BufferDocument, BufferStatus};
 use jotra_core::notes::materialise::DownloadOutcome;
 use jotra_core::preview::RenderRequest;
+use jotra_storage::database::connection::open_database;
+use jotra_tauri_lib::commands::buffer::{
+    close_buffer_inner, close_buffers_inner, delete_buffer_inner,
+};
 use jotra_tauri_lib::commands::preview::{
     preview_force_render, preview_get_scripts_inner, preview_inline_image_download_inner,
     preview_inline_image_inner, preview_set_scripts_inner, preview_url_prefix, render_into_cache,
-    CachedRender, InlineImageResult,
+    CachedRender, InlineImageResult, PreviewRenderResult,
 };
 use jotra_tauri_lib::preview::csp::build_document_csp;
-use jotra_tauri_lib::preview::handler::{resolve_cached, RenderCache};
+use jotra_tauri_lib::preview::handler::{
+    resolve_cached, resolve_for_app, RenderCache, ResolvedResponse,
+};
 use jotra_tauri_lib::preview::renderers::HtmlRenderer;
 use jotra_tauri_lib::state::AppState;
 use tauri::Manager;
@@ -151,19 +159,23 @@ fn html_request() -> RenderRequest {
     }
 }
 
-/// The CSP the protocol handler serves a buffer's cached document under.
-fn served_csp(cache: &RenderCache, buffer_id: &str) -> String {
-    let resolved = resolve_cached(
-        &format!("jotra-preview://document/{buffer_id}?v=1"),
-        cache,
-        &|_: &Path| false,
-    );
+/// The CSP a document was answered under.
+fn csp_of(resolved: &ResolvedResponse) -> String {
     resolved
         .headers
         .iter()
         .find(|(name, _)| *name == "Content-Security-Policy")
         .map(|(_, value)| value.clone())
         .expect("the document response carries a CSP")
+}
+
+/// The CSP the protocol handler serves a buffer's cached document under.
+fn served_csp(cache: &RenderCache, buffer_id: &str) -> String {
+    csp_of(&resolve_cached(
+        &format!("jotra-preview://document/{buffer_id}?v=1"),
+        cache,
+        &|_: &Path| false,
+    ))
 }
 
 /// Whether a render answered that it cached the document with its scripts on.
@@ -279,24 +291,150 @@ fn the_preview_keeps_its_scripts_off_after_a_save_takes_the_poisoned_store_back(
     preview_set_scripts_inner(&state, "buf-1", false).expect("turning them off still works");
 }
 
+/// A document rendered before the panic, with no render since.
+#[test]
+fn a_document_already_rendered_loses_its_scripts_when_the_poisoned_store_is_taken_back() {
+    let dir = TempDir::new().expect("temp dir");
+    let state = state_with(&dir, "buf-1", None);
+    let cache = &state.preview_render_cache;
+    preview_set_scripts_inner(&state, "buf-1", true).expect("on");
+    assert!(rendered_with_scripts(render_into_cache(
+        &state,
+        "buf-1",
+        html_request()
+    )));
+    assert_eq!(served_csp(cache, "buf-1"), build_document_csp(true));
+    panic_while_holding_the_store(&state);
+
+    drop(state.lock_store());
+
+    assert_eq!(served_csp(cache, "buf-1"), build_document_csp(false));
+}
+
+/// The frame can load its document again before any command takes the store
+/// back, and while another thread holds it.
+#[test]
+fn a_frame_reloaded_before_the_store_is_taken_back_runs_no_scripts_and_waits_for_nobody() {
+    let dir = TempDir::new().expect("temp dir");
+    let state = Arc::new(state_with(&dir, "buf-1", None));
+    preview_set_scripts_inner(&state, "buf-1", true).expect("on");
+    assert!(rendered_with_scripts(render_into_cache(
+        &state,
+        "buf-1",
+        html_request()
+    )));
+    panic_while_holding_the_store(&state);
+
+    let held = state.store.lock().unwrap_or_else(PoisonError::into_inner);
+    let (answer, answered) = mpsc::channel();
+    let reloading = Arc::clone(&state);
+    std::thread::spawn(move || {
+        let served = resolve_for_app(
+            &reloading,
+            "jotra-preview://document/buf-1?v=1",
+            &|_: &Path| false,
+            &|| None,
+        );
+        let _ = answer.send(csp_of(&served));
+    });
+    let csp = answered
+        .recv_timeout(Duration::from_secs(30))
+        .expect("the reload waited for the store");
+    drop(held);
+
+    assert_eq!(csp, build_document_csp(false));
+    drop(state.lock_store());
+    assert_eq!(
+        served_csp(&state.preview_render_cache, "buf-1"),
+        build_document_csp(false)
+    );
+}
+
+/// An app on the mock runtime holding `state`.
+fn app_holding(state: AppState) -> tauri::App<tauri::test::MockRuntime> {
+    tauri::test::mock_builder()
+        .manage(state)
+        .build(tauri::test::mock_context(tauri::test::noop_assets()))
+        .expect("mock app")
+}
+
+/// Asks for a render of a file embedding an image, the way the webview does,
+/// and waits for it.
+fn force_render(app: &tauri::App<tauri::test::MockRuntime>, buffer_id: &str) {
+    let result = tauri::async_runtime::block_on(preview_force_render(
+        app.handle().clone(),
+        buffer_id.to_string(),
+        HtmlRenderer::content_type_id().as_str().to_string(),
+        "<p><img src=\"pic.png\"></p>".to_string(),
+        Default::default(),
+        1.0,
+    ))
+    .expect("answered");
+    assert!(
+        matches!(result, PreviewRenderResult::Rendered { .. }),
+        "{result:?}"
+    );
+}
+
+type Close = fn(&AppState, &str) -> Result<(), String>;
+
+/// The ways a tab stops being open.
+const CLOSES: [(&str, Close); 3] = [
+    ("close_buffer", close_buffer_inner),
+    ("close_buffers", |state, id| {
+        close_buffers_inner(state, &[id.to_string()])
+    }),
+    ("delete_buffer", delete_buffer_inner),
+];
+
+#[test]
+fn a_render_asked_for_after_its_tab_closed_leaves_no_token_and_no_page() {
+    for (way, close) in CLOSES {
+        let dir = TempDir::new().expect("temp dir");
+        let file = image_beside_a_file(&dir);
+        let app = app_holding(state_with(&dir, "buf-1", Some(&file)));
+        let state = app.state::<AppState>();
+        let cache = &state.preview_render_cache;
+        force_render(&app, "buf-1");
+        assert!(cache.scope("buf-1").is_some(), "{way}");
+        assert!(cache.get("buf-1").is_some(), "{way}");
+
+        close(&state, "buf-1").expect("close");
+        force_render(&app, "buf-1");
+
+        assert!(cache.scope("buf-1").is_none(), "{way}: an image token");
+        assert!(cache.get("buf-1").is_none(), "{way}: the page");
+    }
+}
+
+/// A store that cannot be read says nothing about the tab, and the pane that
+/// asked still shows its document.
+#[test]
+fn a_render_is_cached_when_the_store_cannot_be_read() {
+    let dir = TempDir::new().expect("temp dir");
+    let state = state_with(&dir, "buf-1", None);
+    open_database(&dir.path().join("jotra.db"))
+        .expect("the database")
+        .execute_batch("ALTER TABLE buffers RENAME TO moved_away")
+        .expect("rename the table");
+    assert!(state.store.lock().expect("store").find("buf-1").is_err());
+
+    let rendered = render_into_cache(&state, "buf-1", html_request());
+
+    assert!(!rendered_with_scripts(rendered));
+    assert_eq!(
+        served_csp(&state.preview_render_cache, "buf-1"),
+        build_document_csp(false)
+    );
+}
+
 #[test]
 fn a_render_after_a_panic_was_held_through_the_store_reads_no_embedded_files() {
     let dir = TempDir::new().expect("temp dir");
     let file = image_beside_a_file(&dir);
-    let app = tauri::test::mock_builder()
-        .manage(state_with(&dir, "buf-1", Some(&file)))
-        .build(tauri::test::mock_context(tauri::test::noop_assets()))
-        .expect("mock app");
+    let app = app_holding(state_with(&dir, "buf-1", Some(&file)));
     let render = || {
-        tauri::async_runtime::block_on(preview_force_render(
-            app.handle().clone(),
-            "buf-1".to_string(),
-            HtmlRenderer::content_type_id().as_str().to_string(),
-            "<p><img src=\"pic.png\"></p>".to_string(),
-            Default::default(),
-            1.0,
-        ))
-        .expect("rendered");
+        force_render(&app, "buf-1");
         app.state::<AppState>()
             .preview_render_cache
             .get("buf-1")
@@ -325,7 +463,7 @@ fn an_inline_image_after_a_panic_was_held_through_the_store_is_not_read() {
 }
 
 #[test]
-fn a_render_of_a_file_the_store_does_not_hold_is_served_with_scripts_off() {
+fn a_render_of_a_file_no_open_tab_has_runs_no_scripts_and_is_not_kept() {
     let dir = TempDir::new().expect("temp dir");
     let state = state_with(&dir, "buf-1", None);
     preview_set_scripts_inner(&state, "buf-1", true).expect("on");
@@ -333,10 +471,7 @@ fn a_render_of_a_file_the_store_does_not_hold_is_served_with_scripts_off() {
     let rendered = render_into_cache(&state, "no-such-buffer", html_request());
 
     assert!(!rendered_with_scripts(rendered));
-    assert_eq!(
-        served_csp(&state.preview_render_cache, "no-such-buffer"),
-        build_document_csp(false)
-    );
+    assert!(state.preview_render_cache.get("no-such-buffer").is_none());
 }
 
 #[test]

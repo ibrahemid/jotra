@@ -4,17 +4,21 @@ import type { ContextPack } from "../../services/tauri";
 
 const h = vi.hoisted(() => ({
   promptContextPack: vi.fn(),
+  noteAllTags: vi.fn(),
   writeClipboardText: vi.fn(),
 }));
 
 vi.mock("../../services/tauri", () => ({
   promptContextPack: h.promptContextPack,
-  noteAllTags: vi.fn().mockResolvedValue([{ tag: "launch", count: 2 }]),
+  noteAllTags: h.noteAllTags,
   getNotesRoot: vi.fn().mockResolvedValue("/Users/me/Jotra"),
   writeClipboardText: h.writeClipboardText,
   readClipboardText: vi.fn(),
 }));
-vi.mock("../../services/autosave", () => ({ collectUnsavedContent: () => [] }));
+vi.mock("../../services/autosave", () => ({
+  collectUnsavedContent: () => [],
+  flushWithin: async () => undefined,
+}));
 vi.mock("../../stores/global/buffer-registry", () => ({
   bufferRegistry: {
     activeTabs: () => [{ id: "plan", source_path: "/Users/me/Jotra/work/Plan.md" }],
@@ -48,6 +52,7 @@ function text(selector: string): string {
 
 beforeEach(() => {
   h.promptContextPack.mockReset().mockResolvedValue(PACK);
+  h.noteAllTags.mockReset().mockResolvedValue([{ tag: "launch", count: 2 }]);
   h.writeClipboardText.mockReset().mockResolvedValue(undefined);
 });
 
@@ -88,6 +93,25 @@ describe("Copy files as prompt", () => {
     ]);
     const checked = document.querySelector<HTMLInputElement>("input[type='radio']:checked");
     expect(checked?.value).toBe("linked");
+  });
+
+  it("shows the tag it packs after a later listing puts the tags in another order", async () => {
+    const listed = (...tags: string[]) => tags.map((tag) => ({ tag, count: 1 }));
+    h.noteAllTags.mockResolvedValue(listed("alpha", "beta", "zulu"));
+    render(() => <ContextPackModal />);
+    await contextPackStore.open();
+    const menu = await waitFor(() => {
+      expect(document.querySelectorAll("option")).toHaveLength(3);
+      return document.querySelector<HTMLSelectElement>(".context-pack-tag")!;
+    });
+    fireEvent.change(menu, { target: { value: "zulu" } });
+    expect(menu.value).toBe("zulu");
+
+    h.noteAllTags.mockResolvedValue(listed("zulu", "alpha", "beta"));
+    await contextPackStore.open();
+    await waitFor(() => expect(document.querySelector("option")?.value).toBe("zulu"));
+    expect(contextPackStore.tag()).toBe("zulu");
+    expect(document.querySelector<HTMLSelectElement>(".context-pack-tag")?.value).toBe("zulu");
   });
 
   it("packs the folder when its option is chosen", async () => {

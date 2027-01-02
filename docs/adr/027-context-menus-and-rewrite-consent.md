@@ -109,6 +109,13 @@ all open the same confirmation.
 Text inputs get their own Cut/Copy/Paste/Select all menu. Without it, suppressing
 the native menu would be a regression for every field in the app.
 
+A menu sits above every dialog, since a field in one opens its menu there, and it
+is the top layer while it is open: Escape and a click beside the dialog close the
+menu alone. It closes when a dialog opens or closes. On a Mac, Control with the
+main button opens a menu too. WebKit ends that press in a click, which the menu
+drops, so it neither closes the menu nor reaches what is under the pointer. The
+release is cancelled too, so selected text that was pressed stays selected.
+
 Clipboard access moved to `tauri-plugin-clipboard-manager`. `navigator.clipboard.readText()`
 can raise WebKit's own paste-confirmation UI — the exact foreign artefact being
 removed — and webkitgtk's clipboard read is unreliable, so the web API would

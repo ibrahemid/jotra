@@ -138,6 +138,8 @@ function dismissHintOnFirstKeystroke(): Unlisten {
   const onKeyDown = (event: KeyboardEvent) => {
     if (["Shift", "Control", "Alt", "Meta"].includes(event.key)) return;
     firstRunStore.dismissHint();
+    // A key pressed on the setup screen leaves the line up for the next one.
+    if (firstRunStore.showHint()) return;
     document.removeEventListener("keydown", onKeyDown);
   };
   document.addEventListener("keydown", onKeyDown);

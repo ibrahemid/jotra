@@ -28,3 +28,8 @@ Release builds aborted on panic, so a bug in a parser fed by a note (pulldown-cm
 
 - The log file writer passes every line through `jotra_core::log_line::redact_paths`, which cuts each absolute path to its file name, so an error value that embeds a path reaches the file as a file name. The last consequence above no longer holds.
 - The file writer lives in a process-wide static behind `logging::LogGuard`. The run loop flushes it on its way out, and the updater's exit hook calls `logging::flush_logs` before the Windows installer ends the process.
+
+## Amendment, 2027-01-02: previews rendered before the panic
+
+- A document rendered before the panic loses its scripts too. `RenderCache::close_scripts` serves every document with scripts off, whatever its render recorded, and nothing opens them again before Jotra restarts. `AppState::lock_store` calls it as it takes the store back. The `jotra-preview://` handler calls it when a frame reloads before that, from the store's poison alone, so the request waits for nobody who holds the store.
+- Scripts already running in a frame on screen stop when that frame next loads.

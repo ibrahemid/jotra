@@ -352,6 +352,11 @@ is unchanged. The store-wide size cap takes those three only once no other entry
 left. A version whose text no longer matches its digest is
 reported as damaged rather than restored.
 
+Amended 2027-01-02: an entry's 30 days run from the time of its note's next newer entry, when the
+file stopped holding that text, not from its own time. A save adds no entry for a text the store
+already holds, so a text last saved over 30 days before the edit that replaced it was dropped at the
+next prune. A note's newest entry never ages out, and the caps of 200 and 250 MB are unchanged.
+
 ### 6. Consent is revocable in the app and by editing the config
 
 6.1. Every consent record lives in `config.toml`, in plain text the user can read and edit:

@@ -2,11 +2,12 @@
 """Copy the preview's Mermaid and KaTeX builds from node_modules into src-tauri/assets.
 
 package.json pins both as devDependencies, so Dependabot and `pnpm audit` see
-the versions the preview ships. The renderers embed the copies with
-`include_bytes!`, so the copies are committed. `--check` fails when a copy
-differs from the installed package, when the assets hold a font the package no
-longer ships, or when licences/notices.toml names another version or leaves a
-copied file out.
+the versions the preview ships. The app embeds KaTeX's copies with
+`include_bytes!`. Dev builds and tests serve the Mermaid copy, and
+`src-tauri/build.rs` holds a release build's frontend to it. Both are committed.
+`--check` fails when a copy differs from the installed package, when the assets
+hold a font the package no longer ships, or when licences/notices.toml names
+another version or leaves a copied file out.
 
 Usage:
     scripts/vendor-preview-assets.py          copy, then check

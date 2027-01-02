@@ -292,17 +292,20 @@ fn save_buffer_changes_returns_its_thread_while_its_work_waits() {
 fn preview_force_render_returns_its_thread_while_its_work_waits() {
     let dir = TempDir::new().unwrap();
     let (app, window) = mock_app(make_state(&dir));
+    let path = dir.path().join("a.md");
+    std::fs::write(&path, "# Title\n").unwrap();
+    let id = open(&app, &path);
 
     let turn = app
         .state::<AppState>()
         .preview_render_cache
-        .render_ticket("b1")
+        .render_ticket(&id)
         .wait();
     let sent = dispatch(
         &window,
         "preview_force_render",
         json!({
-            "bufferId": "b1",
+            "bufferId": id,
             "contentType": "markdown",
             "text": "# Title\n",
             "theme": "light",
@@ -315,7 +318,7 @@ fn preview_force_render_returns_its_thread_while_its_work_waits() {
     assert!(app
         .state::<AppState>()
         .preview_render_cache
-        .get("b1")
+        .get(&id)
         .is_some());
 }
 

@@ -2,6 +2,7 @@ import { createEffect, createMemo, onCleanup, untrack } from "solid-js";
 import type { AppId } from "../types/config";
 import { configStore } from "../stores/global/config";
 import { bufferRegistry } from "../stores/global/buffer-registry";
+import { firstRunStore } from "../stores/global/first-run";
 import { indexCacheStore } from "../stores/global/index-cache";
 import { showToast } from "../stores/global/notifications";
 import { activityStore } from "../stores/global/activity";
@@ -18,6 +19,17 @@ function activePath(win: OfferingWindow): string | null {
   const id = win.tabs.activeTabId();
   if (!id) return null;
   return bufferRegistry.activeTabs().find((tab) => tab.id === id)?.source_path ?? null;
+}
+
+/**
+ * Whether an offer may be made now. Recording one writes the whole config, so
+ * not before the person's config has been read: until then the store holds a
+ * fresh install's answers. Nor over the setup screen, which lists the apps
+ * itself: on a first launch that write would end its question (ADR-041
+ * section 3).
+ */
+function mayOffer(): boolean {
+  return configStore.loaded() && configStore.appOffersOn() && firstRunStore.step() === null;
 }
 
 /**
@@ -58,7 +70,7 @@ async function takeProgramsOffer(): Promise<void> {
 function offerProgramsWhenCalled(): void {
   createEffect(() => {
     const call = activityStore.offCall();
-    if (!call || !configStore.loaded() || !configStore.appOffersOn()) return;
+    if (!call || !mayOffer()) return;
     if (configStore.isAppOn("programs") || configStore.wasAppOffered("programs")) return;
     untrack(() => {
       configStore.noteAppOffered("programs");
@@ -86,11 +98,8 @@ function offerProgramsWhenCalled(): void {
  * Called once from the window's owner; every effect is disposed with it.
  */
 export function offerAppsInContext(win: OfferingWindow): void {
-  // Nothing is offered until the person's config has been read: before then
-  // the store holds a fresh install's answers, and recording an offer writes
-  // the whole store back over the file.
   const waiting = createMemo<readonly AppId[]>(() =>
-    configStore.loaded() && configStore.appOffersOn()
+    mayOffer()
       ? OFFERED_BY_FILE.filter((app) => !configStore.isAppOn(app) && !configStore.wasAppOffered(app))
       : [],
   );

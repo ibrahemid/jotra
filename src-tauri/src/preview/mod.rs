@@ -13,6 +13,9 @@
 //!   protocol glue that attaches the CSP header to every response and
 //!   disables a served document's resource hints and frame navigations
 //!   (ADR-043).
+//! - [`mermaid_runtime`] — where the Mermaid runtime comes from in a dev and
+//!   in a release build, and [`mermaid_copies`], the check that both are one
+//!   file.
 //! - [`remote_fetch`] — the one GET behind a remote image the editor was
 //!   asked to show (ADR-057).
 //! - [`renderers`] — registration entry point for first-party content
@@ -23,6 +26,8 @@ pub mod embeds;
 pub mod handler;
 #[cfg(test)]
 pub mod log_capture;
+pub mod mermaid_copies;
+pub mod mermaid_runtime;
 pub mod protocol;
 pub mod remote_fetch;
 pub mod renderers;

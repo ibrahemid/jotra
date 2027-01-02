@@ -18,7 +18,7 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager, Runtime, State};
 
-use jotra_core::buffer::BufferStatus;
+use jotra_core::buffer::{BufferDocument, BufferStatus};
 use jotra_core::hash::Sha256Digest;
 use jotra_core::notes::materialise::{DownloadOutcome, DOWNLOAD_TIMEOUT};
 use jotra_core::preview::protocol::SNIFF_BYTES;
@@ -314,33 +314,82 @@ pub enum PreviewRenderResult {
     },
 }
 
-/// Where a buffer's embedded files may be read from: the notes folder and
-/// the folder holding the buffer's own file.
+/// The row of `buffer_id` when an open tab has it, read with `store` the guard
+/// the caller holds.
+fn open_row(store: &BufferStore, buffer_id: &str) -> StorageResult<Option<BufferDocument>> {
+    Ok(store
+        .find(buffer_id)?
+        .filter(|row| row.status == BufferStatus::Active))
+}
+
+/// The folder a note with no file on disk embeds its files from.
+#[derive(Debug, Clone, Copy)]
+enum NoFile {
+    /// None: it has no folder to resolve a relative reference against.
+    EmbedsNothing,
+    /// The notes folder.
+    EmbedsFromNotes,
+}
+
+/// Records the scope an open tab's embedded files resolve under, the notes
+/// folder and the folder holding its file, and answers what `grant` makes of
+/// it. `None`, with nothing recorded, when no open tab has the id or the note
+/// embeds nothing.
 ///
-/// `None` for a buffer with no file on disk — a scratch note embeds nothing,
-/// because there is no folder to resolve a relative reference against.
-/// ADR-035. `None` too once a panic was held through the store (ADR-045).
-fn asset_scope(state: &AppState, buffer_id: &str) -> Option<AssetScope> {
-    let source_path = {
-        let store = state.lock_store();
-        if store.was_held_through_a_panic() {
-            return None;
-        }
-        store.get(buffer_id).ok()?.source_path?
+/// The row is read and the scope recorded under one hold of the store. A close
+/// moves the row under the same store and then forgets what the cache holds
+/// for the tab, so what is granted here goes with it. Nothing else is waited
+/// on under the store: the notes folder is read first, and no file is touched.
+///
+/// The recorded scope keeps its token across re-renders and the editor's image
+/// requests; core decides when a token may be kept.
+///
+/// An error once a panic was held through the store (ADR-045).
+fn grant_to_open_tab<T>(
+    state: &AppState,
+    buffer_id: &str,
+    no_file: NoFile,
+    grant: impl FnOnce(AssetScope) -> T,
+) -> StorageResult<Option<T>> {
+    let notes_root = state.notes_root();
+    let store = state.lock_store();
+    if store.was_held_through_a_panic() {
+        return Err(StorageError::HeldThroughAPanic);
+    }
+    let Some(row) = open_row(&store, buffer_id)? else {
+        return Ok(None);
     };
-    // The buffer's recorded scope keeps its token across re-renders and the
-    // editor's image requests; core decides when a token may be kept.
-    Some(state.preview_render_cache.scope_for(
-        buffer_id,
-        state.notes_root(),
-        std::path::Path::new(&source_path).parent()?.to_path_buf(),
-    ))
+    let note_dir = match (&row.source_path, no_file) {
+        (Some(source), _) => std::path::Path::new(source)
+            .parent()
+            .map(std::path::Path::to_path_buf),
+        (None, NoFile::EmbedsFromNotes) => Some(notes_root.clone()),
+        (None, NoFile::EmbedsNothing) => None,
+    };
+    Ok(note_dir.map(|note_dir| {
+        grant(
+            state
+                .preview_render_cache
+                .scope_for(buffer_id, notes_root, note_dir),
+        )
+    }))
+}
+
+/// Where the files embedded in an open tab's render may be read from.
+///
+/// `None` for a note with no file on disk (ADR-035), for a tab that has
+/// closed, and once a panic was held through the store (ADR-045).
+fn asset_scope(state: &AppState, buffer_id: &str) -> Option<AssetScope> {
+    grant_to_open_tab(state, buffer_id, NoFile::EmbedsNothing, |scope| scope)
+        .ok()
+        .flatten()
 }
 
 /// What [`render_into_cache`] did with a render request.
 #[derive(Debug)]
 pub enum CachedRender {
-    /// The document is in the render cache.
+    /// The document was rendered, and is in the render cache while an open tab
+    /// has its id.
     Rendered {
         /// Whether the host fallback stylesheet was injected.
         used_fallback_stylesheet: bool,
@@ -366,6 +415,10 @@ pub enum CachedRender {
 /// the cache, where it turns the scripts off. The check reads no file
 /// ([`preview_get_scripts_inner`]). An id the store does not hold, a store that
 /// cannot be read, or bytes the opt-in does not cover render with scripts off.
+///
+/// A close takes the store as well, so the document of a tab that closed while
+/// it rendered is not cached. A store that cannot be read says nothing about
+/// the tab, and the document is cached for the pane that asked.
 pub fn render_into_cache(
     state: &AppState,
     buffer_id: &str,
@@ -392,9 +445,11 @@ pub fn render_into_cache(
             let scripts_enabled = {
                 let store = state.lock_store();
                 let scripts_enabled = scripts_may_run(state, &store, buffer_id).unwrap_or(false);
-                state
-                    .preview_render_cache
-                    .put(buffer_id, doc(scripts_enabled));
+                if !matches!(open_row(&store, buffer_id), Ok(None)) {
+                    state
+                        .preview_render_cache
+                        .put(buffer_id, doc(scripts_enabled));
+                }
                 scripts_enabled
             };
             CachedRender::Rendered {
@@ -617,8 +672,8 @@ pub async fn preview_inline_image_download<R: Runtime>(
 ///
 /// The roots a reference resolves under are read off the buffer's row, as
 /// [`asset_scope`] reads them for a render: the folder holding its file, or
-/// the notes folder for a buffer with none. An id no open tab holds is
-/// refused, so a root is never a folder the webview chose.
+/// the notes folder for a buffer with none ([`grant_to_open_tab`]). An id no
+/// open tab holds is refused, so a root is never a folder the webview chose.
 pub fn preview_inline_image_inner(
     state: &AppState,
     buffer_id: &str,
@@ -705,24 +760,29 @@ pub fn preview_remote_image_lookup_inner(
             InlineImageResult::refused_remote(RemoteImageRefusal::NotRemote),
         ));
     };
-    let Some(note_dir) = open_buffer_folder(state, buffer_id)? else {
-        return Ok(RemoteImageLookup::Answered(InlineImageResult::refused(
-            InlineImageRefusal::OutsideRoot,
-        )));
-    };
-    let scope = state
-        .preview_render_cache
-        .scope_for(buffer_id, state.notes_root(), note_dir);
     let key = remote_image_key(&url);
-    let Some(route) = remote_image_route(buffer_id, &scope.token, &key) else {
-        return Ok(RemoteImageLookup::Answered(
-            InlineImageResult::refused_remote(RemoteImageRefusal::NotRemote),
-        ));
+    let granted = grant_to_open_tab(state, buffer_id, NoFile::EmbedsFromNotes, |scope| {
+        let route = remote_image_route(buffer_id, &scope.token, &key)?;
+        let held = state
+            .preview_render_cache
+            .grant_remote_image(&key, buffer_id);
+        Some((route, held))
+    })
+    .map_err(|e| e.to_string())?;
+    let (route, held) = match granted {
+        Some(Some(granted)) => granted,
+        Some(None) => {
+            return Ok(RemoteImageLookup::Answered(
+                InlineImageResult::refused_remote(RemoteImageRefusal::NotRemote),
+            ))
+        }
+        None => {
+            return Ok(RemoteImageLookup::Answered(InlineImageResult::refused(
+                InlineImageRefusal::OutsideRoot,
+            )))
+        }
     };
-    if let Some(image) = state
-        .preview_render_cache
-        .grant_remote_image(&key, buffer_id)
-    {
+    if let Some(image) = held {
         return Ok(RemoteImageLookup::Answered(InlineImageResult::held(
             &route, &image,
         )));
@@ -751,21 +811,26 @@ pub fn preview_remote_image_store_inner(
                 "remote image loaded"
             );
             let answer = InlineImageResult::held(&pending.route, &image);
-            state
-                .preview_render_cache
-                .put_remote_image(&pending.key, &pending.buffer_id, image);
-            // After the put, so a close racing this fetch is released here or by the close.
-            let open = open_buffer_folder(state, &pending.buffer_id).unwrap_or_else(|error| {
+            let held = grant_to_open_tab(
+                state,
+                &pending.buffer_id,
+                NoFile::EmbedsFromNotes,
+                |_scope| {
+                    state.preview_render_cache.put_remote_image(
+                        &pending.key,
+                        &pending.buffer_id,
+                        image,
+                    );
+                },
+            )
+            .unwrap_or_else(|error| {
                 warn!(buffer_id = pending.buffer_id, %error, "remote image tab lookup failed");
                 None
             });
-            if open.is_none() {
-                state
-                    .preview_render_cache
-                    .release_remote_images(&pending.buffer_id);
-                return InlineImageResult::refused(InlineImageRefusal::OutsideRoot);
+            match held {
+                Some(()) => answer,
+                None => InlineImageResult::refused(InlineImageRefusal::OutsideRoot),
             }
-            answer
         }
         Err(refusal) => InlineImageResult::refused_remote(refusal),
     }
@@ -793,12 +858,11 @@ fn inline_image_target(
     buffer_id: &str,
     reference: &str,
 ) -> Result<Result<(AssetScope, AssetReference), InlineImageRefusal>, String> {
-    let Some(note_dir) = open_buffer_folder(state, buffer_id)? else {
+    let scope = grant_to_open_tab(state, buffer_id, NoFile::EmbedsFromNotes, |scope| scope)
+        .map_err(|e| e.to_string())?;
+    let Some(scope) = scope else {
         return Ok(Err(InlineImageRefusal::OutsideRoot));
     };
-    let scope = state
-        .preview_render_cache
-        .scope_for(buffer_id, state.notes_root(), note_dir);
     Ok(
         resolve_inline_image(&scope.notes_root, &scope.note_dir, reference)
             .map(|found| (scope, found)),
@@ -846,32 +910,6 @@ fn read_head(path: &std::path::Path) -> std::io::Result<Vec<u8>> {
         .take(SNIFF_BYTES as u64)
         .read_to_end(&mut head)?;
     Ok(head)
-}
-
-/// The folder an open buffer's images resolve against: the one holding its
-/// file, or the notes folder for a buffer with none. `None` when no open tab
-/// is that buffer. The store is let go before any file is touched. An error
-/// once a panic was held through the store (ADR-045).
-fn open_buffer_folder(
-    state: &AppState,
-    buffer_id: &str,
-) -> Result<Option<std::path::PathBuf>, String> {
-    let row = {
-        let store = state.lock_store();
-        if store.was_held_through_a_panic() {
-            return Err(StorageError::HeldThroughAPanic.to_string());
-        }
-        store.find(buffer_id).map_err(|e| e.to_string())?
-    };
-    let Some(row) = row.filter(|row| row.status == BufferStatus::Active) else {
-        return Ok(None);
-    };
-    Ok(match row.source_path {
-        Some(source) => std::path::Path::new(&source)
-            .parent()
-            .map(std::path::Path::to_path_buf),
-        None => Some(state.notes_root()),
-    })
 }
 
 #[cfg(test)]

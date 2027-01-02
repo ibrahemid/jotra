@@ -19,6 +19,7 @@ function createOsWindowStore() {
   const [snapPressed, setSnapPressed] = createSignal(false);
   let geometryTimer: ReturnType<typeof setTimeout> | null = null;
   let maximizedTimer: ReturnType<typeof setTimeout> | null = null;
+  let mayPersistGeometry = (): boolean => true;
 
   async function installFocusSync(): Promise<() => void> {
     return api.onWindowFocusChange(setFocused);
@@ -102,6 +103,7 @@ function createOsWindowStore() {
   }
 
   async function persistGeometryNow(): Promise<void> {
+    if (!mayPersistGeometry()) return;
     // A minimized window reports garbage bounds (-32000 on Windows) and a
     // fullscreen one reports the screen; neither is the geometry to restore to.
     if (await api.isWindowMinimized()) return;
@@ -176,7 +178,12 @@ function createOsWindowStore() {
     await persistGeometryNow();
   }
 
-  async function installGeometryPersistence(): Promise<() => void> {
+  /** Saves where the window is after each move and resize, and on
+   * `flushGeometry`, as long as `mayPersist` allows a write then. */
+  async function installGeometryPersistence(
+    mayPersist: () => boolean = () => true,
+  ): Promise<() => void> {
+    mayPersistGeometry = mayPersist;
     const unResized = await api.onWindowResized(scheduleGeometryPersist);
     const unMoved = await api.onWindowMoved(scheduleGeometryPersist);
     return () => {

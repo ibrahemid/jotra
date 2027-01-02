@@ -23,6 +23,11 @@ use tracing::info;
 use crate::poison::recover_poison;
 use crate::state::AppState;
 
+/// Leads a failure to make the first file, in front of that failure's own code.
+/// Settings that cannot be saved fail with the same codes, so without it the
+/// setup screen could not say which folder takes no file.
+pub const ERR_FIRST_FILE: &str = "ERR_FIRST_FILE";
+
 /// What has happened to each note Jotra minted and has not yet retitled.
 ///
 /// A note leaves the table the first time its first line is answered for, so
@@ -115,7 +120,7 @@ pub fn finish_first_run_inner(
         return Ok(None);
     }
     remember_the_launch(state, default_extension, apps)?;
-    let note = first_note(state)?;
+    let note = first_note(state).map_err(|error| format!("{ERR_FIRST_FILE}: {error}"))?;
     state.first_run_finished.store(true, Ordering::SeqCst);
     info!(opened = note.is_some(), "first launch");
     Ok(note)

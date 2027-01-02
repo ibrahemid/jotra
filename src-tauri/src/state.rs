@@ -700,9 +700,11 @@ impl AppState {
     /// A thread that panicked while it held the store leaves the lock
     /// poisoned; the store is taken back and the poison cleared, since a
     /// SQLite transaction the panic dropped has rolled back, so saves and
-    /// closes keep working rather than failing until a restart. The store is
-    /// marked as held through a panic first, so the preview keeps the closed
-    /// answer the poison gave it ([`BufferStore::mark_held_through_a_panic`]).
+    /// closes keep working rather than failing until a restart. Before the
+    /// poison is cleared the store is marked as held through a panic, so the
+    /// preview keeps the closed answer the poison gave it
+    /// ([`BufferStore::mark_held_through_a_panic`]), and the documents already
+    /// rendered lose their scripts with it ([`RenderCache::close_scripts`]).
     #[track_caller]
     pub fn lock_store(&self) -> MutexGuard<'_, BufferStore> {
         let caller = std::panic::Location::caller();
@@ -714,6 +716,7 @@ impl AppState {
             );
             let mut store = poisoned.into_inner();
             store.mark_held_through_a_panic();
+            self.preview_render_cache.close_scripts();
             self.store.clear_poison();
             store
         })

@@ -302,18 +302,16 @@ export function createExchange(
     try {
       view.setCurrent({ ...conversation, turns: conversation.turns.slice(0, again.turn) });
       const requestId = beginExchange(id, again.turn, again.text, again.paths);
+      // What goes out is the last message, so the one being typed stays.
+      view.setDraft(typed);
       try {
         await chatSend(id, again.text, again.paths, again.turn, requestId);
       } catch (error) {
         // The retry was never accepted, so the turn it would have replaced is
-        // still in the file and stays on screen, and anything half-typed is
-        // still in the composer.
+        // still in the file and stays on screen.
         if (entries.entryOf(id)?.requestId !== requestId) return;
         failSend(id, readableError(error));
-        if (view.current()?.id === id) {
-          view.setCurrent(conversation);
-          view.setDraft(typed);
-        }
+        if (view.current()?.id === id) view.setCurrent(conversation);
       }
     } finally {
       sending = false;

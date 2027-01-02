@@ -31,8 +31,9 @@ const names = getReleaseNames(release);
     <li>
       <code>history/</code> and <code>history.db</code> hold earlier versions of the files in the folder, so a bad
       edit or a program's write can be undone. Jotra keeps a version when a file is saved; your own saves within 10
-      seconds of the last version kept replace that version's text. It keeps versions for up to 30 days or 200 per
-      file, and no more than 250&nbsp;MB in all. A file's newest version is kept past 30 days. A file over 2&nbsp;MB is not versioned.
+      seconds of the last version kept replace that version's text. It keeps a version for up to 30 days after a newer
+      version replaces it, at most 200 per file, and no more than 250&nbsp;MB in all. A file's newest version has no time limit.
+      A file over 2&nbsp;MB is not versioned.
     </li>
     <li>
       <code>chats/</code> holds one file per conversation: your messages, the replies, the edits a reply proposed,

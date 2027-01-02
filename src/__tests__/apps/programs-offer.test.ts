@@ -39,6 +39,7 @@ vi.mock("../../stores/global/index-cache", () => ({
 
 import { configStore } from "../../stores/global/config";
 import { offerAppsInContext } from "../../commands/app-offers";
+import { firstRunStore } from "../../stores/global/first-run";
 import { dismissToast, runToastAction, toasts } from "../../stores/global/notifications";
 
 let dispose: (() => void) | undefined;
@@ -115,6 +116,16 @@ describe("the Connected programs offer", () => {
     watch();
     calls.setOffCall(CALL);
     expect(lines()).toEqual([]);
+  });
+
+  it("waits while the setup screen is up", () => {
+    firstRunStore.showSetup();
+    watch();
+    calls.setOffCall(CALL);
+    expect(lines()).toEqual([]);
+
+    firstRunStore.cancelApps();
+    expect(lines()).toEqual(["Claude Code asked for your files, and Connected programs is off."]);
   });
 
   it("offers nothing while offers are switched off", async () => {

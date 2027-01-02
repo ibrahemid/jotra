@@ -1,8 +1,12 @@
 use std::path::PathBuf;
 use std::process::Command;
 
+#[path = "src/preview/mermaid_copies.rs"]
+mod mermaid_copies;
+
 fn main() {
     check_sidecar_version();
+    check_mermaid_copies();
     build_on_device_bridge();
     embed_manifest_for_tests();
     tauri_build::build()
@@ -188,6 +192,33 @@ fn check_sidecar_version() {
             "src-tauri/{sidecar} reports `{reported}`, and this build is `{expected}`. \
              Rebuild it: cargo build -p jotra-cli && cp target/debug/jotra{extension} src-tauri/{sidecar}",
             sidecar = sidecar.display()
+        );
+    }
+}
+
+/// Fails a release build whose frontend holds no Mermaid runtime, or another
+/// one than the file vendored for the preview.
+///
+/// A release build serves the preview the frontend's copy, and every test and
+/// dev build the vendored one. A dev build embeds no frontend, so there is
+/// nothing to compare.
+fn check_mermaid_copies() {
+    if tauri_build::is_dev() {
+        return;
+    }
+    let vendored = PathBuf::from(mermaid_copies::VENDORED);
+    let bundled = PathBuf::from(format!(
+        "{}{}",
+        mermaid_copies::FRONTEND,
+        mermaid_copies::BUNDLED
+    ));
+    for copy in [&vendored, &bundled] {
+        println!("cargo:rerun-if-changed={}", copy.display());
+    }
+    if let Err(error) = mermaid_copies::check(&vendored, &bundled) {
+        panic!(
+            "{error}. A release build draws the preview's diagrams with the frontend's copy: run \
+             `python3 scripts/vendor-preview-assets.py`, then `pnpm build`."
         );
     }
 }

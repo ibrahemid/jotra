@@ -24,6 +24,7 @@ pub mod notes;
 pub mod notices;
 pub mod offload;
 pub mod open_context;
+pub mod pending_reindex;
 pub mod perf;
 pub mod preview;
 pub mod prompt;

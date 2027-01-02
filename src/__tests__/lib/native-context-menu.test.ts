@@ -99,6 +99,120 @@ describe("native context menu suppression", () => {
     ]);
   });
 
+  it("pastes and cuts as typing does, so undo and a field saved on leaving count it", async () => {
+    // jsdom has no execCommand. This one types into the focused field as the
+    // engines do.
+    const typed: unknown[][] = [];
+    const execCommand = (...args: unknown[]): boolean => {
+      typed.push([...args, document.activeElement]);
+      return true;
+    };
+    Object.assign(document, { execCommand });
+    try {
+      dispose = installNativeContextMenuSuppressor();
+      mocks.readClipboardText.mockResolvedValueOnce("18");
+      const size = document.createElement("input");
+      size.type = "number";
+      size.value = "14";
+      document.body.append(size);
+      // WebKit throws here for a number field.
+      size.setRangeText = () => {
+        throw new DOMException("no selection", "InvalidStateError");
+      };
+      rightClick(size);
+      const pick = (label: string): void => {
+        const items = mocks.showContextMenu.mock.lastCall?.[2] as {
+          label: string;
+          action: () => void;
+        }[];
+        items.find((item) => item.label === label)?.action();
+      };
+      pick("Paste");
+      await vi.waitFor(() => expect(typed).toEqual([["insertText", false, "18", size]]));
+
+      const name = document.createElement("input");
+      name.type = "text";
+      name.value = "hello world";
+      document.body.append(name);
+      name.setSelectionRange(0, 5);
+      rightClick(name);
+      pick("Cut");
+      await vi.waitFor(() => expect(typed[1]).toEqual(["insertText", false, "", name]));
+      expect(mocks.writeClipboardText).toHaveBeenLastCalledWith("hello");
+    } finally {
+      Reflect.deleteProperty(document, "execCommand");
+    }
+  });
+
+  it("types nowhere else once the field is gone, and over the same words once their selection is", async () => {
+    const execCommand = vi.fn(() => true);
+    Object.assign(document, { execCommand });
+    try {
+      dispose = installNativeContextMenuSuppressor();
+      const elsewhere = document.body.appendChild(document.createElement("textarea"));
+      const field = document.body.appendChild(document.createElement("input"));
+      field.type = "text";
+      field.value = "hello wide world";
+      field.setSelectionRange(6, 10);
+      const open = () => {
+        rightClick(field);
+        return mocks.showContextMenu.mock.lastCall?.[2] as { label: string; action: () => void }[];
+      };
+      const paste = (items: { label: string; action: () => void }[]) =>
+        items.find((item) => item.label === "Paste")?.action();
+
+      mocks.readClipboardText.mockResolvedValue("new");
+      const items = open();
+      field.setSelectionRange(0, 0);
+      paste(items);
+      await vi.waitFor(() => expect(execCommand).toHaveBeenCalledTimes(1));
+      expect([field.selectionStart, field.selectionEnd]).toEqual([6, 10]);
+
+      const late = open();
+      field.remove();
+      elsewhere.focus();
+      paste(late);
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(execCommand).toHaveBeenCalledTimes(1);
+      expect(document.activeElement).toBe(elsewhere);
+    } finally {
+      mocks.readClipboardText.mockResolvedValue("");
+      Reflect.deleteProperty(document, "execCommand");
+    }
+  });
+
+  /** Picks Paste in a field, and has the clipboard answer after `meanwhile`. */
+  async function pasteLate(field: HTMLInputElement, meanwhile: () => void): Promise<void> {
+    let answer!: (text: string) => void;
+    mocks.readClipboardText.mockReturnValueOnce(new Promise((resolve) => (answer = resolve)));
+    rightClick(field);
+    const items = mocks.showContextMenu.mock.lastCall?.[2] as { label: string; action: () => void }[];
+    items.find((item) => item.label === "Paste")?.action();
+    meanwhile();
+    answer("new");
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  }
+
+  it("keeps what is typed before the clipboard answers", async () => {
+    dispose = installNativeContextMenuSuppressor();
+    const field = document.body.appendChild(document.createElement("input"));
+    field.value = "hello wide world";
+    field.setSelectionRange(6, 10);
+
+    await pasteLate(field, () => field.setRangeText("narrow ", 6, 10, "end"));
+    expect(field.value).toBe("hello narrow new world");
+  });
+
+  it("leaves the keyboard where it went before the clipboard answered", async () => {
+    dispose = installNativeContextMenuSuppressor();
+    const field = document.body.appendChild(document.createElement("input"));
+    const elsewhere = document.body.appendChild(document.createElement("textarea"));
+
+    await pasteLate(field, () => elsewhere.focus());
+    expect(document.activeElement).toBe(elsewhere);
+    expect(field.value).toBe("");
+  });
+
   it("omits cut and copy in a field with no selection", () => {
     dispose = installNativeContextMenuSuppressor();
     const input = document.createElement("input");
