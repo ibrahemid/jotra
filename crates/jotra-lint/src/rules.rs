@@ -62,7 +62,8 @@ pub(crate) fn repeated_words(text: &str, tokens: &[Token], out: &mut Vec<Finding
                 kind: "Repetition",
                 message: "Did you mean to repeat this word?".to_owned(),
                 suggestions: vec![first.to_owned()],
-                confident: true,
+                // `Duran Duran` is a name, and Fix all must not change a name.
+                confident: !second.starts_with(char::is_uppercase),
             });
             i += 2;
         } else {

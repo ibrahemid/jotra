@@ -54,9 +54,12 @@ mod tests {
     // parallel tests in this module never race on it.
     static ENV_LOCK: StdMutex<()> = StdMutex::new(());
 
+    /// A launch after the first, which writes a change at once.
     fn with_state<F: FnOnce(&AppState)>(f: F) {
         let _guard = ENV_LOCK.lock().unwrap();
         let dir = tempfile::tempdir().expect("tempdir");
+        let answered = "[files]\ndefault_extension = \"txt\"\n";
+        std::fs::write(dir.path().join("config.toml"), answered).expect("a config file");
         std::env::set_var("JOTRA_DATA_DIR", dir.path());
         let state = AppState::initialize().expect("init app state");
         std::env::remove_var("JOTRA_DATA_DIR");

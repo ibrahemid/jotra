@@ -93,8 +93,10 @@ pub struct LintResult {
     /// Each entry is the full text the range should become.
     pub suggestions: Vec<String>,
     /// Whether Jotra trusts this lint enough to pre-select it in "Fix all":
-    /// always for the mechanical rules; for spelling, only when the dictionary
-    /// offers exactly one suggestion and it is one edit away.
+    /// always for the mechanical rules, except a repeated word whose second copy
+    /// starts with a capital letter; for spelling, only for a word with no
+    /// capital letter, when the dictionary has exactly one candidate, counting
+    /// those it never suggests, and it is one edit away.
     pub confident: bool,
 }
 
@@ -114,8 +116,8 @@ pub(crate) struct Finding {
 /// Returns the flagged ranges in UTF-16 coordinates, sorted by start offset.
 /// Every lint carries at least one suggestion: a misspelling the dictionary
 /// has no suggestion for is not reported. Spelling lints on ALLCAPS or
-/// mid-word-capitalized tokens (`API`, `SolidJS`, `useSignal`) and on ignored
-/// words are skipped.
+/// mid-word-capitalized tokens (`API`, `SolidJS`, `useSignal`), on words of more
+/// than 48 characters and on ignored words are skipped.
 pub fn check(text: &str, config: &LintConfig) -> Vec<LintResult> {
     if text.is_empty() {
         return Vec::new();
