@@ -66,8 +66,8 @@ describe("link picker stacking", () => {
   });
 });
 
-// A number above the popover layer means nothing: the context menu is on that
-// layer and mounts after the editor, so it still paints over the panel.
+// A number above the popover layer means nothing: the context menu is above
+// every dialog, so it still paints over the panel.
 describe("spelling panel stacking", () => {
   it("sits on the popover layer, by name", () => {
     expect(zToken(SPELLING_CSS, ".spelling-preview")).toBe("--jotra-z-popover");

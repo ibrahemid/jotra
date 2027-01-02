@@ -1,5 +1,5 @@
 import { describe, it, expect, afterEach, vi } from "vitest";
-import { render, cleanup } from "@solidjs/testing-library";
+import { render, cleanup, fireEvent } from "@solidjs/testing-library";
 import { createSignal } from "solid-js";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
@@ -8,11 +8,14 @@ import PreviewStatusChip, {
   type PreviewState,
 } from "../../components/Preview/PreviewStatusChip";
 
+import ContextMenu, { hideContextMenu } from "../../components/ContextMenu/ContextMenu";
+
 const menu = vi.hoisted(() => ({ showAnchoredMenu: vi.fn() }));
-vi.mock("../../components/ContextMenu/ContextMenu", () => ({
-  showAnchoredMenu: menu.showAnchoredMenu,
-  isMenuOpenFor: () => false,
-}));
+vi.mock("../../components/ContextMenu/ContextMenu", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../../components/ContextMenu/ContextMenu")>();
+  menu.showAnchoredMenu.mockImplementation(actual.showAnchoredMenu);
+  return { ...actual, showAnchoredMenu: menu.showAnchoredMenu };
+});
 
 // The chip is now a transient status indicator: silent in the steady OK
 // state, visible only for rendering / size-gate / error / warnings.
@@ -21,6 +24,7 @@ describe("PreviewStatusChip — transient status indicator", () => {
   afterEach(() => {
     vi.useRealTimers();
     menu.showAnchoredMenu.mockClear();
+    hideContextMenu();
     cleanup();
   });
 
@@ -83,6 +87,30 @@ describe("PreviewStatusChip — transient status indicator", () => {
       "line 4: unknown node",
     ]);
     expect(items.every((item) => item.note)).toBe(true);
+  });
+
+  it("puts the keyboard on the warnings, which a screen reader then reads", async () => {
+    const { container } = render(() => (
+      <>
+        <PreviewStatusChip state="ok" warnings={["line 4: unknown node"]} message="" />
+        <ContextMenu />
+      </>
+    ));
+    const chip = container.querySelector<HTMLButtonElement>("button.preview-chip")!;
+    chip.focus();
+    chip.click();
+    await new Promise<void>((done) => requestAnimationFrame(() => done()));
+
+    const focused = document.activeElement!;
+    expect(focused).not.toBe(chip);
+    const described = focused.getAttribute("aria-describedby");
+    expect(described).not.toBeNull();
+    expect(document.getElementById(described!)?.textContent).toBe("line 4: unknown node");
+    expect(chip.getAttribute("aria-expanded")).toBe("true");
+
+    fireEvent.keyDown(focused, { key: "Escape" });
+    expect(container.querySelector(".context-menu")).toBeNull();
+    expect(document.activeElement).toBe(chip);
   });
 
   it("surfaces parser warnings even in the OK state", () => {

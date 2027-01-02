@@ -1,6 +1,7 @@
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { describe, it, expect, afterEach, vi } from "vitest";
+import { Show, createEffect, createSignal, onCleanup } from "solid-js";
 import { render, fireEvent, cleanup } from "@solidjs/testing-library";
 import ContextMenu, {
   showAnchoredMenu,
@@ -9,11 +10,14 @@ import ContextMenu, {
   isMenuOpenFor,
 } from "../../components/ContextMenu/ContextMenu";
 import { isContextMenuOpen } from "../../lib/context-menu-open";
+import { installFocusTrap } from "../../lib/focus-trap";
+
+const nextTask = () => new Promise<void>((done) => setTimeout(done, 0));
+const nextFrame = () => new Promise<void>((done) => requestAnimationFrame(() => done()));
 
 afterEach(() => {
   hideContextMenu();
   cleanup();
-  vi.useRealTimers();
 });
 
 // A trigger button plus the singleton menu, mirroring how the status-bar chip
@@ -47,13 +51,12 @@ describe("ContextMenu anchored open", () => {
     expect(container.querySelector(".context-menu")).not.toBeNull();
   });
 
-  it("closes on a genuine outside click once the listener is armed", () => {
-    vi.useFakeTimers();
+  it("closes on a genuine outside click once the listener is armed", async () => {
     const { getByText, container } = render(() => <Harness />);
     fireEvent.click(getByText("open"));
     expect(container.querySelector(".context-menu")).not.toBeNull();
     // Arm the deferred outside-click listener.
-    vi.advanceTimersByTime(1);
+    await nextTask();
     fireEvent.click(document.body);
     expect(container.querySelector(".context-menu")).toBeNull();
   });
@@ -407,15 +410,14 @@ describe("ContextMenu viewport clamping", () => {
 });
 
 describe("ContextMenu cursor open (right-click call site)", () => {
-  it("opens at cursor coordinates and still dismisses on an outside click", () => {
-    vi.useFakeTimers();
+  it("opens at cursor coordinates and still dismisses on an outside click", async () => {
     const { container } = render(() => <ContextMenu />);
     showContextMenu(10, 20, [{ label: "Rename", action: () => {} }]);
     const el = container.querySelector<HTMLElement>(".context-menu");
     expect(el).not.toBeNull();
     expect(el!.style.left).toBe("10px");
     expect(el!.style.top).toBe("20px");
-    vi.advanceTimersByTime(1);
+    await nextTask();
     fireEvent.click(document.body);
     expect(container.querySelector(".context-menu")).toBeNull();
   });
@@ -460,6 +462,34 @@ describe("ContextMenu platform chrome", () => {
     throw new Error(`no rule for ${selector}`);
   }
 
+  const THEME = readFileSync(
+    resolve(__dirname, "../../styles/generated/theme.css"),
+    "utf8",
+  );
+
+  function layer(name: string): number {
+    const value = THEME.match(new RegExp(`--jotra-z-${name}:\\s*(\\d+)`))?.[1];
+    if (value === undefined) throw new Error(`no layer named ${name}`);
+    return Number(value);
+  }
+
+  /** What a z-index comes to: a layer, or a step off one. */
+  function stacking(selector: string): number {
+    const value = declarations(selector).get("z-index") ?? "";
+    const spent = /^(?:calc\()?var\(--jotra-z-([a-z-]+)\)(?: ([+-]) (\d+)\))?$/.exec(value);
+    if (spent === null) throw new Error(`no layer in ${value}`);
+    const [, name, sign, step] = spent;
+    return layer(name) + (step === undefined ? 0 : Number(`${sign}${step}`));
+  }
+
+  // A field in a dialog or the palette opens its menu too. Under either of them
+  // the menu is out of sight and still has the keyboard.
+  it("sits above the palette and every dialog, and under the toasts", () => {
+    expect(stacking(".context-menu")).toBeGreaterThan(layer("palette"));
+    expect(stacking(".context-menu")).toBeGreaterThan(layer("modal"));
+    expect(stacking(".context-menu")).toBeLessThan(layer("toast"));
+  });
+
   it("gives the Windows flyout its 1px stroke", () => {
     expect(declarations(':root[data-platform="win"] .context-menu').get("border")).toBe(
       "1px solid var(--jotra-win-stroke)",
@@ -476,11 +506,263 @@ describe("ContextMenu platform chrome", () => {
     expect(row.get("min-height")).toBe("32px");
     expect(row.get("padding")).toBe("0 var(--jotra-space-4)");
   });
+
+  it("fills the selected row on every platform", () => {
+    expect(declarations(".context-menu-item.is-selected").get("background")).toBe(
+      "var(--jotra-bg-hover)",
+    );
+    expect(
+      declarations(':root[data-platform="linux"] .context-menu-item.is-selected').get("background"),
+    ).toBe("color-mix(in srgb, var(--jotra-fg) 10%, transparent)");
+  });
+
+  it("keeps a destructive row red while it is selected or focused", () => {
+    for (const selector of [".context-menu-danger.is-selected", ".context-menu-danger:focus-visible"]) {
+      expect(declarations(selector).get("color"), selector).toBe("var(--jotra-danger)");
+    }
+  });
+
+  it("fills no row but the selected one, whatever the pointer rests on", () => {
+    expect(
+      declarations(".context-menu.has-selection .context-menu-item:hover:not(.is-selected)").get(
+        "background",
+      ),
+    ).toBe("none");
+  });
+});
+
+describe("ContextMenu selection", () => {
+  function rows(): HTMLButtonElement[] {
+    return [...document.querySelectorAll<HTMLButtonElement>(".context-menu-item")];
+  }
+
+  function selected(): (string | null)[] {
+    return [...document.querySelectorAll(".context-menu-item.is-selected")].map(
+      (row) => row.textContent,
+    );
+  }
+
+  function menuOf(labels: string[], ran: string[] = []) {
+    return labels.map((label) => ({ label, action: () => void ran.push(label) }));
+  }
+
+  it("runs the row under the pointer on Enter, not the first one", async () => {
+    const ran: string[] = [];
+    render(() => <ContextMenu />);
+    showContextMenu(0, 0, menuOf(["Open", "Rename", "Move to Trash"], ran));
+    await nextFrame();
+
+    fireEvent.pointerMove(rows()[2], { clientX: 40, clientY: 70 });
+    await nextFrame();
+    expect(document.activeElement).toBe(rows()[2]);
+
+    fireEvent.keyDown(rows()[2], { key: "Enter" });
+    expect(ran).toEqual(["Move to Trash"]);
+  });
+
+  it("moves one selection with the pointer and the arrow keys", async () => {
+    render(() => <ContextMenu />);
+    showContextMenu(0, 0, menuOf(["Open", "Rename", "Move to Trash"]));
+    await nextFrame();
+    expect(selected()).toEqual(["Open"]);
+
+    fireEvent.pointerMove(rows()[2], { clientX: 40, clientY: 70 });
+    expect(selected()).toEqual(["Move to Trash"]);
+
+    fireEvent.keyDown(rows()[2], { key: "ArrowUp" });
+    expect(selected()).toEqual(["Rename"]);
+
+    fireEvent.pointerMove(rows()[0], { clientX: 40, clientY: 10 });
+    expect(selected()).toEqual(["Open"]);
+    expect(document.querySelector(".context-menu")!.classList.contains("has-selection")).toBe(true);
+  });
+
+  it("passes over a row that runs nothing", () => {
+    render(() => <ContextMenu />);
+    showContextMenu(0, 0, [
+      { label: "Open", action: () => {} },
+      { label: "Paste", action: () => {}, disabled: true },
+      { label: "Files over 5 MB open in large-file mode.", action: () => {}, note: true },
+    ]);
+    fireEvent.pointerMove(rows()[1], { clientX: 40, clientY: 40 });
+    fireEvent.pointerMove(rows()[2], { clientX: 40, clientY: 70 });
+    expect(selected()).toEqual(["Open"]);
+  });
+
+  it("takes no focus from the field a keepFocus menu opened over", async () => {
+    const field = document.createElement("textarea");
+    document.body.append(field);
+    field.focus();
+    render(() => <ContextMenu />);
+    showAnchoredMenu(new DOMRect(10, 10, 30, 16), menuOf(["the", "tea"]), undefined, undefined, {
+      keepFocus: true,
+    });
+
+    fireEvent.pointerMove(rows()[1], { clientX: 40, clientY: 40 });
+    await nextFrame();
+    expect(document.activeElement).toBe(field);
+    expect(selected()).toEqual([]);
+
+    // The arrow keys put the keyboard in the menu; the pointer then leads there too.
+    fireEvent.keyDown(field, { key: "ArrowDown" });
+    await nextFrame();
+    fireEvent.pointerMove(rows()[1], { clientX: 41, clientY: 41 });
+    await nextFrame();
+    expect(document.activeElement).toBe(rows()[1]);
+    expect(selected()).toEqual(["tea"]);
+    field.remove();
+  });
+
+  // WebKit repeats the last move when the rows scroll under a still pointer.
+  it("keeps the arrow keys' row when the menu scrolls under a still pointer", () => {
+    render(() => <ContextMenu />);
+    showContextMenu(0, 0, menuOf(["Cut", "Copy", "Paste", "Select all"]));
+    const menu = document.querySelector(".context-menu")!;
+    const at = { clientX: 40, clientY: 40 };
+    fireEvent.pointerMove(rows()[1], at);
+
+    fireEvent.keyDown(menu, { key: "ArrowDown" });
+    fireEvent.keyDown(menu, { key: "ArrowDown" });
+    fireEvent.scroll(menu);
+    fireEvent.pointerMove(rows()[0], at);
+    expect(selected()).toEqual(["Select all"]);
+
+    fireEvent.pointerMove(rows()[0], { clientX: 40, clientY: 41 });
+    expect(selected()).toEqual(["Cut"]);
+  });
+
+  // A row that arrives under a still pointer is entered in every engine, and
+  // WebKit sends a move as well.
+  it("follows the rows a wheel scrolls under the pointer", () => {
+    render(() => <ContextMenu />);
+    showContextMenu(0, 0, menuOf(["Cut", "Copy", "Paste"]));
+    const menu = document.querySelector(".context-menu")!;
+    const at = { clientX: 40, clientY: 40 };
+    fireEvent.pointerMove(rows()[0], at);
+
+    fireEvent.keyDown(menu, { key: "ArrowDown" });
+    fireEvent.wheel(menu);
+    fireEvent(rows()[2], new PointerEvent("pointerenter", at));
+    expect(selected()).toEqual(["Paste"]);
+
+    fireEvent.keyDown(menu, { key: "ArrowUp" });
+    fireEvent.wheel(menu);
+    fireEvent.pointerMove(rows()[0], at);
+    expect(selected()).toEqual(["Cut"]);
+  });
+
+  it("keeps the first row when the menu opens under a still pointer", () => {
+    render(() => <ContextMenu />);
+    showContextMenu(0, 0, menuOf(["Cut", "Copy", "Paste"]));
+    fireEvent(rows()[1], new PointerEvent("pointerenter", { clientX: 40, clientY: 40 }));
+    expect(selected()).toEqual(["Cut"]);
+  });
+
+  it("selects the row a screen reader put the focus on", () => {
+    const ran: string[] = [];
+    render(() => <ContextMenu />);
+    showContextMenu(0, 0, menuOf(["Open", "Rename"], ran));
+    rows()[1].focus();
+    fireEvent.keyDown(rows()[1], { key: "Enter" });
+    expect(ran).toEqual(["Rename"]);
+  });
+
+  it("puts the focus in a menu opened over another one", async () => {
+    render(() => <ContextMenu />);
+    showContextMenu(0, 0, menuOf(["Open"]));
+    await nextFrame();
+    showContextMenu(20, 20, menuOf(["Rename"]));
+    await nextFrame();
+    expect(document.activeElement).toBe(rows()[0]);
+    expect(rows()[0].textContent).toBe("Rename");
+  });
+
+  it("goes back to where the first menu came from when the one over it closes", async () => {
+    const row = document.createElement("button");
+    document.body.append(row);
+    row.focus();
+    render(() => <ContextMenu />);
+    showContextMenu(0, 0, menuOf(["Open"]));
+    await nextFrame();
+    showContextMenu(20, 20, menuOf(["Rename"]));
+    await nextFrame();
+    fireEvent.keyDown(rows()[0], { key: "Escape" });
+    expect(document.activeElement).toBe(row);
+    row.remove();
+  });
+
+  it("leaves the keyboard where an outside click put it", async () => {
+    const chip = document.createElement("button");
+    const field = document.createElement("textarea");
+    document.body.append(chip, field);
+    chip.focus();
+    render(() => <ContextMenu />);
+    showAnchoredMenu(chip.getBoundingClientRect(), menuOf(["Spell check"]), chip);
+    await nextFrame();
+    await nextTask();
+    expect(document.activeElement).toBe(rows()[0]);
+
+    field.focus();
+    fireEvent.click(field);
+    expect(document.querySelector(".context-menu")).toBeNull();
+    expect(document.activeElement).toBe(field);
+    chip.remove();
+    field.remove();
+  });
+});
+
+describe("ContextMenu explanation rows", () => {
+  function description(el: Element | null): string[] {
+    const ids = el?.getAttribute("aria-describedby")?.split(" ") ?? [];
+    return ids.map((id) => document.getElementById(id)?.textContent ?? "");
+  }
+
+  const NOTES = ["Files over 5 MB open in large-file mode.", "Not in search results."];
+  const noteRows = NOTES.map((label) => ({ label, note: true, action: () => {} }));
+
+  it("takes the focus itself, described by its text, when no row is an action", async () => {
+    const chip = document.createElement("button");
+    document.body.append(chip);
+    chip.focus();
+    render(() => <ContextMenu />);
+    showAnchoredMenu(chip.getBoundingClientRect(), noteRows, chip);
+    await nextFrame();
+
+    const menu = document.querySelector<HTMLElement>(".context-menu")!;
+    expect(document.activeElement).toBe(menu);
+    expect(menu.hasAttribute("data-jotra-focus-silent")).toBe(true);
+    expect(description(menu)).toEqual(NOTES);
+
+    fireEvent.keyDown(menu, { key: "Escape" });
+    expect(document.querySelector(".context-menu")).toBeNull();
+    expect(document.activeElement).toBe(chip);
+    chip.remove();
+  });
+
+  it("describes the first action by the text above it", async () => {
+    render(() => <ContextMenu />);
+    showContextMenu(0, 0, [
+      ...noteRows,
+      { label: "Wrap lines", action: () => {} },
+      { label: "Highlight syntax", action: () => {} },
+    ]);
+    await nextFrame();
+
+    expect(document.activeElement?.textContent).toBe("Wrap lines");
+    expect(description(document.activeElement)).toEqual(NOTES);
+    expect(description(document.activeElement!.nextElementSibling)).toEqual([]);
+    expect(document.querySelector(".context-menu")!.hasAttribute("aria-describedby")).toBe(false);
+  });
+
+  it("describes nothing in a menu that explains nothing", async () => {
+    render(() => <ContextMenu />);
+    showContextMenu(0, 0, [{ label: "Rename", action: () => {} }]);
+    await nextFrame();
+    expect(document.activeElement?.hasAttribute("aria-describedby")).toBe(false);
+  });
 });
 
 describe("ContextMenu keepFocus", () => {
-  const nextFrame = () => new Promise<void>((done) => requestAnimationFrame(() => done()));
-
   function focusedField(): HTMLTextAreaElement {
     const field = document.createElement("textarea");
     document.body.append(field);
@@ -601,14 +883,13 @@ describe("ContextMenu keepFocus", () => {
     field.remove();
   });
 
-  it("leaves the focus on whatever an outside click focused", () => {
-    vi.useFakeTimers();
+  it("leaves the focus on whatever an outside click focused", async () => {
     const field = focusedField();
     const elsewhere = document.createElement("input");
     document.body.append(elsewhere);
     render(() => <ContextMenu />);
     openKeepingFocus();
-    vi.advanceTimersByTime(1);
+    await nextTask();
     elsewhere.focus();
     fireEvent.click(elsewhere);
     expect(document.querySelector(".context-menu")).toBeNull();
@@ -627,8 +908,6 @@ describe("ContextMenu keepFocus", () => {
 });
 
 describe("ContextMenu default focus", () => {
-  const nextFrame = () => new Promise<void>((done) => requestAnimationFrame(() => done()));
-
   it("still moves the focus to the first row of an anchored menu", async () => {
     const trigger = document.createElement("button");
     document.body.append(trigger);
@@ -665,5 +944,296 @@ describe("ContextMenu default focus", () => {
     fireEvent.keyDown(field, { key: "ArrowLeft" });
     expect(document.querySelector(".context-menu")).not.toBeNull();
     field.remove();
+  });
+});
+
+describe("ContextMenu opened with Control on a Mac", () => {
+  // The main button with Control opens the menu on the press, and WebKit ends
+  // the press in a click all the same.
+  const CONTROL = { button: 0, ctrlKey: true };
+
+  function press(target: Element, init: MouseEventInit = {}, count = 1) {
+    fireEvent.pointerDown(target, { ...init, detail: count });
+    fireEvent.mouseDown(target, { ...init, detail: count });
+    if (init.ctrlKey) fireEvent.contextMenu(target, { ...init, buttons: 1 });
+  }
+
+  function letGo(target: Element, init: MouseEventInit = {}, count = 1) {
+    fireEvent.pointerUp(target, { ...init, detail: count });
+    fireEvent.mouseUp(target, { ...init, detail: count });
+    fireEvent.click(target, { ...init, detail: count });
+    if (count === 2) fireEvent.dblClick(target, { ...init, detail: count });
+  }
+
+  /** Held for as long as the outside-click listener takes to be there. */
+  async function controlClick(target: Element, count = 1) {
+    press(target, CONTROL, count);
+    await nextTask();
+    letGo(target, CONTROL, count);
+  }
+
+  function openPage() {
+    const ran: string[] = [];
+    function Tab(props: { name: string }) {
+      return (
+        <button
+          onClick={() => void ran.push(props.name)}
+          onDblClick={() => void ran.push(`${props.name} twice`)}
+          onContextMenu={(e) => {
+            e.preventDefault();
+            const label = `Close ${props.name}`;
+            showContextMenu(e.clientX, e.clientY, [{ label, action: () => void ran.push(label) }]);
+          }}
+        >
+          {props.name}
+        </button>
+      );
+    }
+    const { getByText } = render(() => (
+      <>
+        <Tab name="alpha" />
+        <Tab name="beta" />
+        <button onClick={() => void ran.push("New file")}>New file</button>
+        <ContextMenu />
+      </>
+    ));
+    return { ran, getByText };
+  }
+
+  function rows(): (string | null)[] {
+    return [...document.querySelectorAll(".context-menu-item")].map((row) => row.textContent);
+  }
+
+  it("stays open once the button is let go, and clicks nothing under it", async () => {
+    const { ran, getByText } = openPage();
+    await controlClick(getByText("beta"));
+    expect(rows()).toEqual(["Close beta"]);
+    expect(ran).toEqual([]);
+  });
+
+  it("stays open when the button is let go somewhere else", async () => {
+    const { ran, getByText } = openPage();
+    press(getByText("beta"), CONTROL);
+    await nextTask();
+    // The click lands on what holds both places.
+    letGo(document.body, CONTROL);
+    expect(rows()).toEqual(["Close beta"]);
+    expect(ran).toEqual([]);
+  });
+
+  it("stays open when Control is let go before the button", async () => {
+    const { ran, getByText } = openPage();
+    press(getByText("beta"), CONTROL);
+    await nextTask();
+    letGo(getByText("beta"));
+    expect(rows()).toEqual(["Close beta"]);
+    expect(ran).toEqual([]);
+  });
+
+  it("is no double-click when it is done twice", async () => {
+    const { ran, getByText } = openPage();
+    await controlClick(getByText("beta"));
+    await controlClick(getByText("beta"), 2);
+    expect(rows()).toEqual(["Close beta"]);
+    expect(ran).toEqual([]);
+  });
+
+  it("gives way to the menu of the next tab", async () => {
+    const { ran, getByText } = openPage();
+    await controlClick(getByText("beta"));
+    await controlClick(getByText("alpha"));
+    expect(rows()).toEqual(["Close alpha"]);
+    expect(ran).toEqual([]);
+  });
+
+  it("closes on the next click elsewhere, which clicks what is there", async () => {
+    const { ran, getByText } = openPage();
+    await controlClick(getByText("beta"));
+    press(getByText("alpha"));
+    letGo(getByText("alpha"));
+    expect(rows()).toEqual([]);
+    expect(ran).toEqual(["alpha"]);
+  });
+
+  it("closes on a Control-click where no menu opens", async () => {
+    const { ran, getByText } = openPage();
+    await controlClick(getByText("beta"));
+    await controlClick(getByText("New file"));
+    expect(rows()).toEqual([]);
+    expect(ran).toEqual(["New file"]);
+  });
+
+  it("runs the row that is clicked with Control still down", async () => {
+    const { ran, getByText } = openPage();
+    await controlClick(getByText("beta"));
+    await controlClick(getByText("Close beta"));
+    expect(rows()).toEqual([]);
+    expect(ran).toEqual(["Close beta"]);
+  });
+
+  it("leaves the text it was opened on selected when the button is let go at once", () => {
+    let field!: HTMLInputElement;
+    render(() => (
+      <>
+        <input
+          ref={field}
+          value="hello wide world"
+          onContextMenu={(e) => {
+            e.preventDefault();
+            showContextMenu(e.clientX, e.clientY, [{ label: "Cut", action: () => {} }]);
+          }}
+          // jsdom moves no caret for the mouse. The engines put it where selected
+          // text was pressed, unless the release is cancelled.
+          onMouseUp={(e) => {
+            if (!e.defaultPrevented) field.setSelectionRange(5, 5);
+          }}
+        />
+        <ContextMenu />
+      </>
+    ));
+    const selected = () => [field.selectionStart, field.selectionEnd];
+    field.focus();
+    field.select();
+
+    press(field, CONTROL);
+    letGo(field, CONTROL);
+    expect(rows()).toEqual(["Cut"]);
+    expect(selected()).toEqual([0, 16]);
+
+    press(field);
+    letGo(field);
+    expect(selected()).toEqual([5, 5]);
+  });
+
+  // A button that joins one already down sends no pointerdown, and a press whose
+  // pointerdown was cancelled sends no mousedown.
+  it.each(["mouseDown", "pointerDown"] as const)("knows a new press by its %s alone", (began) => {
+    const { ran, getByText } = openPage();
+    press(getByText("beta"), CONTROL);
+    fireEvent[began](getByText("Close beta"));
+    letGo(getByText("Close beta"));
+    expect(ran).toEqual(["Close beta"]);
+  });
+
+  // Chromium ends the press in no click at all.
+  it("leaves the keyboard its click when none came for the button", async () => {
+    const { ran, getByText } = openPage();
+    press(getByText("beta"), CONTROL);
+    await nextTask();
+    fireEvent.keyDown(document.querySelector(".context-menu")!, { key: "Escape" });
+    fireEvent.click(getByText("New file"), { detail: 0 });
+    expect(ran).toEqual(["New file"]);
+  });
+});
+
+describe("ContextMenu over a dialog", () => {
+  // As the app builds one: a click on what is behind it closes it, and a trap
+  // holds the keyboard and answers Escape.
+  function Dialog(props: { isOpen: boolean; onClose: () => void }) {
+    let dialog: HTMLDivElement | undefined;
+    createEffect(() => {
+      if (!props.isOpen || !dialog) return;
+      onCleanup(installFocusTrap(dialog, { onEscape: () => props.onClose() }));
+    });
+    return (
+      <Show when={props.isOpen}>
+        <div data-testid="behind" onClick={() => props.onClose()}>
+          <div ref={dialog} role="dialog" aria-label="Settings" onClick={(e) => e.stopPropagation()}>
+            <input type="text" aria-label="Search settings" />
+            <button>Done</button>
+          </div>
+        </div>
+      </Show>
+    );
+  }
+
+  function openPage(options: { withDialog: boolean }) {
+    const [isDialogOpen, setDialogOpen] = createSignal(options.withDialog);
+    const page = render(() => (
+      <>
+        <button>To do</button>
+        <Dialog isOpen={isDialogOpen()} onClose={() => setDialogOpen(false)} />
+        <ContextMenu />
+      </>
+    ));
+    return { ...page, isDialogOpen, setDialogOpen };
+  }
+
+  async function openMenuFrom(origin: HTMLElement) {
+    origin.focus();
+    showContextMenu(0, 0, [
+      { label: "Paste", action: () => {} },
+      { label: "Select all", action: () => {} },
+    ]);
+    await nextFrame();
+    await nextTask();
+  }
+
+  const isMenuOpen = () => document.querySelector(".context-menu") !== null;
+
+  it("has the keyboard while it is open, and the field it came from after that", async () => {
+    const { getByLabelText, isDialogOpen } = openPage({ withDialog: true });
+    const field = getByLabelText("Search settings");
+    await openMenuFrom(field);
+    expect(document.activeElement?.textContent).toBe("Paste");
+
+    fireEvent.keyDown(document.activeElement!, { key: "Escape" });
+    expect(isMenuOpen()).toBe(false);
+    expect(isDialogOpen()).toBe(true);
+    expect(document.activeElement).toBe(field);
+
+    fireEvent.keyDown(field, { key: "Escape" });
+    expect(isDialogOpen()).toBe(false);
+  });
+
+  it("closes alone on an Escape the field still hears", async () => {
+    const { getByLabelText, isDialogOpen } = openPage({ withDialog: true });
+    const field = getByLabelText("Search settings");
+    await openMenuFrom(field);
+    field.focus();
+    fireEvent.keyDown(field, { key: "Escape" });
+    expect(isMenuOpen()).toBe(false);
+    expect(isDialogOpen()).toBe(true);
+    expect(document.activeElement).toBe(field);
+  });
+
+  it("closes alone on a click beside the dialog", async () => {
+    const { getByLabelText, getByTestId, isDialogOpen } = openPage({ withDialog: true });
+    const field = getByLabelText("Search settings");
+    await openMenuFrom(field);
+
+    fireEvent.click(getByTestId("behind"));
+    expect(isMenuOpen()).toBe(false);
+    expect(isDialogOpen()).toBe(true);
+    expect(document.activeElement).toBe(field);
+
+    fireEvent.click(getByTestId("behind"));
+    expect(isDialogOpen()).toBe(false);
+  });
+
+  it("closes on a click in the dialog, which clicks what is there", async () => {
+    const { getByLabelText, getByText } = openPage({ withDialog: true });
+    await openMenuFrom(getByLabelText("Search settings"));
+    const clicked = vi.fn();
+    getByText("Done").addEventListener("click", clicked);
+
+    fireEvent.click(getByText("Done"));
+    expect(isMenuOpen()).toBe(false);
+    expect(clicked).toHaveBeenCalledTimes(1);
+  });
+
+  it("closes when a dialog opens over it, and the dialog has the keyboard", async () => {
+    const { getByText, getByLabelText, setDialogOpen } = openPage({ withDialog: false });
+    await openMenuFrom(getByText("To do"));
+    setDialogOpen(true);
+    expect(isMenuOpen()).toBe(false);
+    expect(document.activeElement).toBe(getByLabelText("Search settings"));
+  });
+
+  it("closes with the dialog it was opened in", async () => {
+    const { getByLabelText, setDialogOpen } = openPage({ withDialog: true });
+    await openMenuFrom(getByLabelText("Search settings"));
+    setDialogOpen(false);
+    expect(isMenuOpen()).toBe(false);
   });
 });

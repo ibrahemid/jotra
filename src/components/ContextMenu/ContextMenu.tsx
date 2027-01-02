@@ -1,6 +1,7 @@
-import { createSignal, createEffect, Show, For, onCleanup } from "solid-js";
+import { createSignal, createEffect, on, onMount, Show, For, onCleanup } from "solid-js";
 import Icon, { type IconName } from "../Icon/Icon";
 import { setContextMenuOpen } from "../../lib/context-menu-open";
+import { isModalOpen, modalOpenCount } from "../../lib/modal-stack";
 import "./ContextMenu.css";
 import "../SaveMarker/SaveMarker.css";
 
@@ -89,9 +90,13 @@ export function showContextMenu(
   setMenu({ items, cursor: { x, y }, restoreTo: focusedElement(), bounds });
 }
 
+/** Where the person is, or where the menu this one opens over came from. */
 function focusedElement(): HTMLElement | null {
   const active = document.activeElement;
-  return active instanceof HTMLElement && active !== document.body ? active : null;
+  if (active instanceof HTMLElement && active !== document.body && !active.closest(".context-menu")) {
+    return active;
+  }
+  return menu()?.restoreTo ?? null;
 }
 
 /**
@@ -142,21 +147,71 @@ function clamp(value: number, min: number, max: number): number {
   return Math.max(min, Math.min(value, max));
 }
 
+function noteId(index: number): string {
+  return `context-menu-note-${index}`;
+}
+
+/**
+ * The ids of a menu's explanation rows. They take no focus, so whatever takes
+ * it when the menu opens is described by them.
+ */
+function noteIds(items: MenuItem[]): string | undefined {
+  return items.flatMap((item, i) => (item.note ? [noteId(i)] : [])).join(" ") || undefined;
+}
+
 export default function ContextMenu() {
+  // The one selected row: the keyboard, the pointer and Enter all go by it.
   const [focused, setFocused] = createSignal(-1);
   // Measured after render, so clamping uses the real box rather than a guess.
   const [size, setSize] = createSignal({ width: 0, height: 0 });
   let menuRef: HTMLDivElement | undefined;
   let buttons: (HTMLButtonElement | undefined)[] = [];
+  /** What moved the selection last, once anything has. */
+  let ledBy: "keys" | "pointer" | null = null;
+  let pointerAt: { x: number; y: number } | null = null;
+  /** Whether no press has begun since the menu last opened. */
+  let isPressSpent = false;
 
   function handleClickOutside() {
     close();
   }
 
+  function handlePress() {
+    isPressSpent = false;
+  }
+
+  // Once the button comes up, the engines put the caret where selected text was
+  // pressed. The menu that press opened is for that text, so it stays selected.
+  function handleRelease(event: MouseEvent) {
+    if (isPressSpent) event.preventDefault();
+  }
+
+  // On a Mac, Control with the main button opens a menu, and WebKit ends that
+  // press in a click all the same. A click with no detail is the keyboard's.
+  function isSpentClick(event: MouseEvent): boolean {
+    return isPressSpent && event.detail !== 0;
+  }
+
+  // A dialog sits inside what is behind it, and a click there closes the dialog.
+  // With a menu over the dialog that click is the menu's.
+  function isBehindDialog(target: EventTarget | null): boolean {
+    const origin = menu()?.restoreTo ?? null;
+    return isModalOpen() && origin !== null && target instanceof Node && target.contains(origin);
+  }
+
+  // Heard before anything on the page hears it: a click that is the menu's goes
+  // no further.
+  function handleDocumentClick(event: MouseEvent) {
+    const isSpent = isSpentClick(event);
+    if (!isSpent && !isBehindDialog(event.target)) return;
+    event.preventDefault();
+    event.stopPropagation();
+    if (!isSpent) close();
+  }
+
   function close() {
-    const m = menu();
-    const restoreTo = m?.restoreTo;
-    const restores = !m?.keepFocus || focusIsInMenuOrNowhere();
+    const restoreTo = menu()?.restoreTo;
+    const restores = focusIsInMenuOrNowhere();
     setMenu(null);
     setFocused(-1);
     buttons = [];
@@ -185,7 +240,38 @@ export default function ContextMenu() {
     if (order.length === 0) return;
     const current = order.indexOf(focused());
     const next = current === -1 ? 0 : (current + delta + order.length) % order.length;
-    setFocused(order[next]);
+    selectByKey(order[next]);
+  }
+
+  function selectByKey(index: number) {
+    ledBy = "keys";
+    setFocused(index);
+  }
+
+  function selectByPointer(index: number) {
+    const m = menu();
+    const item = m?.items[index];
+    if (!m || !item || item.disabled || item.note) return;
+    // The field a `keepFocus` menu opened over keeps the keyboard until an
+    // arrow key moves it into the menu.
+    if (m.keepFocus && focused() < 0) return;
+    ledBy = "pointer";
+    setFocused(index);
+  }
+
+  // WebKit reports a move for a pointer at rest when the arrow keys scroll rows
+  // under it. That pointer takes no selection back.
+  function handlePointerMove(event: PointerEvent, index: number) {
+    const was = pointerAt;
+    pointerAt = { x: event.clientX, y: event.clientY };
+    const moved = was !== null && (was.x !== event.clientX || was.y !== event.clientY);
+    if (moved || ledBy !== "keys") selectByPointer(index);
+  }
+
+  // A wheel brings rows under a pointer at rest, and Chromium reports that as
+  // an enter without a move.
+  function handlePointerEnter(index: number) {
+    if (ledBy === "pointer") selectByPointer(index);
   }
 
   // The menu closes before the row runs, never after. Closing restores the
@@ -212,14 +298,12 @@ export default function ContextMenu() {
         break;
       case "Home":
         event.preventDefault();
-        setFocused(focusableIndices(menu()?.items ?? [])[0] ?? -1);
+        selectByKey(edgeIndex(menu()?.items ?? [], false));
         break;
-      case "End": {
+      case "End":
         event.preventDefault();
-        const order = focusableIndices(menu()?.items ?? []);
-        setFocused(order[order.length - 1] ?? -1);
+        selectByKey(edgeIndex(menu()?.items ?? [], true));
         break;
-      }
       case "Enter":
       case " ":
         event.preventDefault();
@@ -239,6 +323,9 @@ export default function ContextMenu() {
   createEffect(() => {
     const m = menu();
     if (!m) return;
+    ledBy = null;
+    pointerAt = null;
+    isPressSpent = true;
     setFocused(m.keepFocus ? -1 : edgeIndex(m.items, false));
   });
 
@@ -259,11 +346,18 @@ export default function ContextMenu() {
     );
   });
 
-  // Move DOM focus to follow the focused index.
+  // Move DOM focus to follow the selected row, or to the menu itself when no
+  // row is an action. A row the pointer is on stays where the pointer is.
   createEffect(() => {
+    const m = menu();
+    if (!m) return;
     const index = focused();
-    if (index < 0) return;
-    requestAnimationFrame(() => buttons[index]?.focus());
+    if (index < 0 && (m.keepFocus || edgeIndex(m.items, false) >= 0)) return;
+    const frame = requestAnimationFrame(() => {
+      const target = index < 0 ? menuRef : buttons[index];
+      target?.focus({ preventScroll: ledBy === "pointer" });
+    });
+    onCleanup(() => cancelAnimationFrame(frame));
   });
 
   // Register the outside-click dismisser only while the menu is open, and only
@@ -285,10 +379,37 @@ export default function ContextMenu() {
     });
   });
 
+  // A button that joins one already down sends no pointerdown, and a press whose
+  // pointerdown was cancelled sends no mousedown.
+  onMount(() => {
+    const presses = ["pointerdown", "mousedown"] as const;
+    const clicks = ["click", "dblclick"] as const;
+    for (const type of presses) document.addEventListener(type, handlePress, true);
+    document.addEventListener("mouseup", handleRelease, true);
+    for (const type of clicks) document.addEventListener(type, handleDocumentClick, true);
+    onCleanup(() => {
+      for (const type of presses) document.removeEventListener(type, handlePress, true);
+      document.removeEventListener("mouseup", handleRelease, true);
+      for (const type of clicks) document.removeEventListener(type, handleDocumentClick, true);
+    });
+  });
+
+  // A dialog that opens covers what the menu is for, and one that closes takes it
+  // away.
+  createEffect(
+    on(
+      modalOpenCount,
+      () => {
+        if (menu()) close();
+      },
+      { defer: true },
+    ),
+  );
+
   // Keys that reach the document while focus is outside the menu: a menu
   // opened from a focused element can lose focus, and a `keepFocus` menu never
-  // takes it. Escape closes the menu and is consumed. In a `keepFocus` menu a
-  // bare modifier leaves it open, ArrowDown/ArrowUp move focus to its
+  // takes it. Escape closes the menu and goes no further. In a `keepFocus` menu
+  // a bare modifier leaves it open, ArrowDown/ArrowUp move focus to its
   // first/last row, and any other key closes it and goes on to the focused
   // element. Any other menu closes on a printable key, Backspace or Enter and
   // lets the key through.
@@ -298,7 +419,7 @@ export default function ContextMenu() {
     if (!m) return;
     if (event.key === "Escape") {
       event.preventDefault();
-      if (m.keepFocus) event.stopPropagation();
+      event.stopPropagation();
       close();
       return;
     }
@@ -312,7 +433,7 @@ export default function ContextMenu() {
       if (index >= 0) {
         event.preventDefault();
         event.stopPropagation();
-        setFocused(index);
+        selectByKey(index);
         return;
       }
     }
@@ -375,8 +496,15 @@ export default function ContextMenu() {
         <div
           ref={(el) => (menuRef = el)}
           class="context-menu"
+          classList={{ "has-selection": focused() >= 0 }}
           role="menu"
+          tabindex={-1}
+          aria-describedby={edgeIndex(m().items, false) < 0 ? noteIds(m().items) : undefined}
+          data-jotra-focus-silent
           style={positionStyle(m())}
+          onWheel={() => {
+            ledBy = "pointer";
+          }}
           onClick={(e) => e.stopPropagation()}
           onMouseDown={(e) => {
             // WebView2 and WebKitGTK focus a button on mousedown.
@@ -396,14 +524,24 @@ export default function ContextMenu() {
                 <button
                   ref={(el) => (buttons[index()] = el)}
                   type="button"
+                  id={item.note ? noteId(index()) : undefined}
                   role={item.checked === undefined ? "menuitem" : "menuitemcheckbox"}
                   aria-checked={item.checked === undefined ? undefined : item.checked}
+                  aria-describedby={
+                    index() === edgeIndex(m().items, false) ? noteIds(m().items) : undefined
+                  }
                   tabindex={-1}
                   data-jotra-focus-silent
                   disabled={item.disabled || item.note}
                   class={`context-menu-item ${item.danger ? "context-menu-danger" : ""}`}
-                  classList={{ "context-menu-note": item.note === true }}
+                  classList={{
+                    "context-menu-note": item.note === true,
+                    "is-selected": focused() === index(),
+                  }}
                   onClick={() => activate(index())}
+                  onFocus={() => setFocused(index())}
+                  onPointerEnter={() => handlePointerEnter(index())}
+                  onPointerMove={(event) => handlePointerMove(event, index())}
                 >
                   {item.checked === true && <Icon name="check" />}
                   {item.checked === false && <span class="context-menu-check-space" aria-hidden="true" />}
