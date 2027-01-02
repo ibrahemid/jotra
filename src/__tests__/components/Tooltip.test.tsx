@@ -210,12 +210,22 @@ describe("Tooltip", () => {
   });
 });
 
-describe("Tooltip dark surface", () => {
-  const TOOLTIP_CSS = readFileSync(
-    resolve(process.cwd(), "src/components/Tooltip/Tooltip.css"),
-    "utf8",
-  );
+const TOOLTIP_CSS = readFileSync(
+  resolve(process.cwd(), "src/components/Tooltip/Tooltip.css"),
+  "utf8",
+);
 
+describe("Tooltip with a long label", () => {
+  it("breaks into lines inside the window, a name without spaces included", () => {
+    const body = /^\.jotra-tooltip\s*\{([^}]*)\}/m.exec(TOOLTIP_CSS)?.[1] ?? "";
+    expect(body).toMatch(/max-width:[^;]*100vw/);
+    expect(body).toMatch(/width:\s*max-content/);
+    expect(body).toMatch(/overflow-wrap:\s*anywhere/);
+    expect(body).not.toMatch(/white-space:\s*nowrap/);
+  });
+});
+
+describe("Tooltip dark surface", () => {
   afterEach(() => {
     themeStore.setAppearance({
       polarity: "light",
