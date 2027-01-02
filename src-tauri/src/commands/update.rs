@@ -693,7 +693,8 @@ mod tests {
     #[test]
     fn visibility_policy_covers_every_outcome() {
         // (answer, shown at the end of a check nobody asked for)
-        let cases: [(fn() -> Answer<()>, bool); 3] = [
+        type Case = (fn() -> Answer<()>, bool);
+        let cases: [Case; 3] = [
             (|| Ok(Some(offer())), true),
             (|| Ok(None), false),
             (|| Err("network down".to_string()), false),
