@@ -22,7 +22,9 @@ fn one_invalid_value_keeps_the_valid_tables_and_the_rest_of_its_own() {
     let read = JotraConfig::parse_lenient(text);
 
     assert_eq!(read.diagnostics.len(), 1, "{:?}", read.diagnostics);
-    let ConfigDiagnostic { key, line, message } = &read.diagnostics[0];
+    let ConfigDiagnostic {
+        key, line, message, ..
+    } = &read.diagnostics[0];
     assert_eq!(key, "editor.font_size");
     assert_eq!(*line, 2);
     assert!(!message.is_empty());

@@ -393,11 +393,12 @@ fn panel_state_round_trips_through_toml() {
 }
 
 /// The live config as it stands after the commands that own these fields have
-/// written them: a consent, an approved program, a word added to the
-/// dictionary, and the folders picked through a dialog.
+/// written them: a consent, a local provider's saved key, an approved program,
+/// a word added to the dictionary, and the folders picked through a dialog.
 fn live_with_rust_owned() -> JotraConfig {
     let mut live = JotraConfig::default();
     live.ai.consented_hosts = vec!["api.deepseek.com".to_string()];
+    live.ai.local_keys = vec!["jan".to_string()];
     live.dictation.consented_hosts = vec!["api.groq.com".to_string()];
     live.mcp.approved_clients = vec![ClientApproval {
         name: "Zed".to_string(),
@@ -426,6 +427,7 @@ fn a_stale_copy_carries_the_fields_only_rust_writes() {
     stale.carry_rust_owned(&live);
 
     assert_eq!(stale.ai.consented_hosts, ["api.deepseek.com"]);
+    assert_eq!(stale.ai.local_keys, ["jan"]);
     assert_eq!(stale.dictation.consented_hosts, ["api.groq.com"]);
     assert_eq!(stale.mcp.approved_clients.len(), 1);
     assert_eq!(stale.spelling.ignored_words, ["jotra"]);

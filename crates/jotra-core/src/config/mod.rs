@@ -30,7 +30,7 @@ pub use ai::{AiChatConfig, AiConfig, AiConfigOnDisk, AiRewriteConfig};
 pub use apps::{AppId, AppsConfig};
 pub use dictation::{effective_engine, DictationConfig, DictationEngine, DictationProvider};
 pub use files::{FileExtension, FilesConfig, ImageFolder, ImageFolderError};
-pub use lenient::{ConfigDiagnostic, LenientConfig};
+pub use lenient::{ConfigDiagnostic, ConfigText, LenientConfig};
 pub use mcp::{ClientApproval, McpConfig};
 pub use notes::{NotesConfig, NotesRootEditError};
 pub use preview::{DefaultLayout, MarkdownLayout, PreviewConfig};
@@ -38,6 +38,7 @@ pub use spelling::SpellingConfig;
 
 use serde::de::IntoDeserializer;
 use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::Value;
 use std::collections::HashMap;
 
 fn default_hotkey_toggle() -> String {
@@ -887,14 +888,38 @@ impl JotraConfig {
             .collect()
     }
 
-    /// Carries the fields only Rust writes onto a copy that may predate them.
+    /// This config with what `changed` holds differently from `base`, the copy
+    /// it was made from, put onto it: the change lands, and whatever moved here
+    /// since `base` stays.
     ///
-    /// The frontend holds the whole config and sends the whole of it back on
-    /// any change, so a field a command wrote between that copy's last read and
-    /// its next write would be replaced by the value it held before: a
-    /// recorded consent, an approved program, a word added to the dictionary,
-    /// or a folder picked through a dialog. Those are listed here rather than
-    /// trusted to arrive, so the write of a window size cannot undo one.
+    /// Settings are compared one by one as they serialize, so a new one needs
+    /// nothing here. A list is one setting and goes whole. `mergeChanges`
+    /// (`src/lib/merge-changes.ts`) is the same merge in the window.
+    ///
+    /// # Errors
+    ///
+    /// When the settings put together do not read back as a config.
+    pub fn with_changes(
+        &self,
+        base: &JotraConfig,
+        changed: &JotraConfig,
+    ) -> Result<JotraConfig, serde_json::Error> {
+        let mut merged = serde_json::to_value(self)?;
+        put_changes(
+            &mut merged,
+            &serde_json::to_value(base)?,
+            serde_json::to_value(changed)?,
+        );
+        serde_json::from_value(merged)
+    }
+
+    /// Carries the fields only Rust writes onto a copy the frontend sent.
+    ///
+    /// The frontend sends the whole config on any change. What it did not
+    /// change is left out by [`JotraConfig::with_changes`]; what only a command
+    /// may write is left out here, whatever was sent: a recorded consent, an
+    /// approved program, a word added to the dictionary, or a folder picked
+    /// through a dialog.
     ///
     /// Named field by field on purpose. `spelling.enabled`, `spelling.dialect`,
     /// `inbox.focus`, `mcp.enabled`, `first_run.hint_dismissed` and the
@@ -913,9 +938,182 @@ impl JotraConfig {
     }
 }
 
+/// Puts onto `onto` each value `changed` holds differently from `base`, table
+/// by table, and takes out each key `base` has and `changed` does not.
+fn put_changes(onto: &mut Value, base: &Value, changed: Value) {
+    if *base == changed {
+        return;
+    }
+    match (onto, changed) {
+        (Value::Object(fields), Value::Object(changed)) => {
+            if let Some(base) = base.as_object() {
+                fields.retain(|key, _| changed.contains_key(key) || !base.contains_key(key));
+            }
+            for (key, value) in changed {
+                let before = base.get(&key).unwrap_or(&Value::Null);
+                if let Some(held) = fields.get_mut(&key) {
+                    put_changes(held, before, value);
+                } else if *before != value {
+                    fields.insert(key, value);
+                }
+            }
+        }
+        (onto, changed) => *onto = changed,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A config with a value of its own in every table, apart from what
+    /// [`JotraConfig::parse`] gives the rest.
+    fn config_of_ones_own() -> JotraConfig {
+        let text = r#"
+            keybindings = { "tab.new" = "CmdOrCtrl+T", "tab.close" = "F4" }
+            [hotkey]
+            toggle = "F5"
+            [sidebar]
+            width = 300
+            hidden = ["inbox"]
+            collapsed = ["folder"]
+            [panel]
+            open = true
+            [chat_panel]
+            width = 400
+            [first_run]
+            hint_dismissed = true
+            [editor]
+            font_size = 20
+            reading_measure = "wide"
+            [files]
+            default_extension = "md"
+            image_folder = "media"
+            [window]
+            x = -20
+            y = 40
+            [history]
+            max_entries = 9
+            [theme]
+            preset = "warp-dark"
+            overrides = { "--bg" = "red" }
+            [appearance]
+            polarity = "dark"
+            interface_text_size = 15
+            [preview]
+            default_layout_html = "preview"
+            [workspace]
+            root = "/work"
+            [notes]
+            root = "/notes"
+            [inbox]
+            path = "/in"
+            focus = false
+            [updater]
+            auto_check = false
+            [ai]
+            provider = "groq"
+            model = "llama"
+            consented_hosts = ["api.groq.com"]
+            local_keys = ["jan"]
+            [ai.chat]
+            enabled = true
+            model = "qwen"
+            model_provider = "groq"
+            [mcp]
+            enabled = true
+            [[mcp.approved_clients]]
+            name = "Zed"
+            first_seen = "2026-01-01T00:00:00Z"
+            read = true
+            write = false
+            context = true
+            review = true
+            [spelling]
+            enabled = true
+            dialect = "british"
+            ignored_words = ["jotra"]
+            [dictation]
+            enabled = true
+            engine = "api"
+            provider = "groq"
+            [apps]
+            tags = true
+            offered = ["graph"]
+            [general]
+            launch_at_login = true
+        "#;
+        JotraConfig::parse(text).expect("the config reads")
+    }
+
+    #[test]
+    fn a_config_nothing_changed_in_comes_through_as_it_is() {
+        for live in [config_of_ones_own(), JotraConfig::default()] {
+            let base = JotraConfig::default();
+            assert_eq!(live.with_changes(&base, &base).unwrap(), live);
+            assert_eq!(live.with_changes(&live, &live).unwrap(), live);
+            // All of it changed is all of it taken.
+            assert_eq!(base.with_changes(&base, &live).unwrap(), live);
+            assert_eq!(live.with_changes(&live, &base).unwrap(), base);
+        }
+    }
+
+    #[test]
+    fn a_change_lands_beside_what_moved_since_its_base() {
+        let base = JotraConfig::default();
+        let mut live = base.clone();
+        live.editor.font_size = 20;
+        live.sidebar.width = 300;
+        let mut changed = base.clone();
+        changed.editor.tab_size = 8;
+        changed.sidebar.width = 260;
+
+        let merged = live.with_changes(&base, &changed).unwrap();
+
+        let mut expected = base;
+        expected.editor.font_size = 20;
+        expected.editor.tab_size = 8;
+        expected.sidebar.width = 260;
+        assert_eq!(merged, expected, "the change wins where both hold one");
+    }
+
+    #[test]
+    fn a_list_goes_whole_and_a_name_in_a_table_goes_alone() {
+        let named = |names: &[(&str, &str)]| JotraConfig {
+            keybindings: names
+                .iter()
+                .map(|(id, keys)| (id.to_string(), keys.to_string()))
+                .collect(),
+            ..JotraConfig::default()
+        };
+        let mut base = named(&[("gone", "1"), ("left", "1"), ("both", "1")]);
+        base.apps.offered = vec![AppId::Graph];
+        let mut changed = named(&[("left", "1"), ("both", "1"), ("mine", "1")]);
+        changed.apps.offered = vec![AppId::Graph, AppId::Tags];
+        let mut live = named(&[("gone", "1"), ("both", "2"), ("theirs", "1")]);
+        live.apps.offered = vec![AppId::Chat];
+
+        let merged = live.with_changes(&base, &changed).unwrap();
+
+        let expected = named(&[("both", "2"), ("mine", "1"), ("theirs", "1")]);
+        assert_eq!(merged.keybindings, expected.keybindings);
+        assert_eq!(merged.apps.offered, changed.apps.offered);
+    }
+
+    #[test]
+    fn a_setting_cleared_in_the_change_is_cleared_and_one_set_since_stays() {
+        let mut base = JotraConfig::default();
+        base.appearance.interface_text_size = Some(15);
+        let mut live = base.clone();
+        live.window.x = Some(4);
+        let mut changed = base.clone();
+        changed.appearance.interface_text_size = None;
+
+        let merged = live.with_changes(&base, &changed).unwrap();
+
+        assert_eq!(merged.appearance.interface_text_size, None);
+        assert_eq!(merged.window.x, Some(4));
+    }
 
     #[test]
     fn the_chat_column_starts_closed_and_wider_than_the_panel() {
