@@ -18,6 +18,11 @@ function pages(dir: string): string[] {
 const isKeycap = (node: Node | undefined): node is ElementNode =>
   node?.type === ELEMENT_NODE && node.name === 'kbd' && /(^|\s)kc(\s|$)/.test(node.attributes.class ?? '');
 
+const textOf = (node: Node): string => ('children' in node ? node.children.map(textOf).join('') : node.value);
+
+const isChord = (node: Node): node is ElementNode =>
+  node.type === ELEMENT_NODE && node.name === 'span' && /(^|\s)chord(\s|$)/.test(node.attributes.class ?? '');
+
 beforeAll(() => {
   expect(existsSync(DIST), 'dist/ is missing. This suite runs after `pnpm build`.').toBe(true);
 });
@@ -31,11 +36,25 @@ describe('keycaps as built', () => {
         const children: Node[] = node.children;
         children.forEach((child, i) => {
           if (!isKeycap(child) || !isKeycap(children[i + 1])) return;
-          const inChord = node.name === 'span' && /(^|\s)chord(\s|$)/.test(node.attributes.class ?? '');
-          if (!inChord) loose.push(`${relative(DIST, file)}: ${child.children.map((c: { value?: string }) => c.value ?? '').join('')}`);
+          if (!isChord(node)) loose.push(`${relative(DIST, file)}: ${textOf(child)}`);
         });
       });
     }
     expect(loose).toEqual([]);
+  });
+
+  it('name every chord in words, since a screen reader has no words for the glyphs', () => {
+    const names: string[] = [];
+    const unnamed: string[] = [];
+    for (const file of pages(DIST)) {
+      walkSync(parse(readFileSync(file, 'utf8')), (node) => {
+        if (!isChord(node)) return;
+        const name = node.attributes['aria-label'] ?? '';
+        if (node.attributes.role === 'img' && /^[A-Za-z0-9]+( [A-Za-z0-9]+)*$/.test(name)) names.push(name);
+        else unnamed.push(`${relative(DIST, file)}: ${textOf(node)}`);
+      });
+    }
+    expect(unnamed).toEqual([]);
+    expect(names).toEqual(expect.arrayContaining(['Command Shift Space', 'Control Shift Space']));
   });
 });
