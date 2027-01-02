@@ -653,6 +653,7 @@ pub fn run() {
             commands::window::compute_window_placement,
             commands::window::set_caption_button_metrics,
             commands::window::title_bar_double_click,
+            commands::window::quit_app,
             commands::transforms::list_transforms,
             commands::transforms::apply_transform,
             commands::prompt::prompt_estimate_tokens,

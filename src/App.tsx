@@ -50,6 +50,7 @@ import { workspaceStore } from "./stores/global/workspace";
 import { inboxStore } from "./stores/global/inbox";
 import { updateStore } from "./stores/global/update";
 import { linkStore } from "./stores/global/link";
+import { osWindowStore } from "./stores/global/os-window";
 import { windowRegistry } from "./stores/global/window-registry";
 import { findStore } from "./stores/global/find-store";
 import { editorZoom } from "./stores/global/editor-zoom";
@@ -153,6 +154,15 @@ function activeNotePath(): string | null {
   return bufferRegistry.activeTabs().find((b) => b.id === id)?.source_path ?? null;
 }
 
+/**
+ * Whether running `id` counts toward its place in the palette. Quit does not:
+ * it ends the session, so it would be first under Recent in the next one,
+ * already selected.
+ */
+function isRankedByUse(id: string): boolean {
+  return id !== "app.quit";
+}
+
 /** Reads the shortcut overrides and starts answering chords. */
 function installKeyboard(): Unlisten {
   const loadedKeybindings = configStore.config().keybindings;
@@ -171,6 +181,21 @@ function AppShell() {
   const boot = createBootStore();
   const unlisteners: Unlisten[] = [];
   let disposed = false;
+
+  // The macOS menu bar has a Quit of its own. Registered in the body, ahead of
+  // the effects and boot steps that register the rest: of two commands that
+  // hold a chord the later one runs, so one the person gave Ctrl+Q keeps it.
+  if (resolvePlatform() !== "mac") {
+    registerCommand({
+      id: "app.quit",
+      label: "Quit Jotra",
+      keywords: ["exit"],
+      keybinding: "CmdOrCtrl+Q",
+      scope: "app",
+      global: true,
+      execute: () => void osWindowStore.quit(),
+    });
+  }
 
   // Registered here rather than with the rest: the label names the app the
   // folder opens in, and that word comes from Rust with the first-run state,
@@ -866,10 +891,13 @@ function AppShell() {
         "command usage",
         async () => {
           await commandUsageStore.load();
-          setExecuteListener((id) => commandUsageStore.record(id));
-          commandUsageStore.prune(
-            new Set([...getAllCommands().map((c) => c.id), ...definedAppCommandIds()]),
-          );
+          setExecuteListener((id) => {
+            if (isRankedByUse(id)) commandUsageStore.record(id);
+          });
+          // The palette counts the commands chosen in it, so a Quit chosen
+          // there is forgotten here, on the next launch.
+          const ids = [...getAllCommands().map((c) => c.id), ...definedAppCommandIds()];
+          commandUsageStore.prune(new Set(ids.filter(isRankedByUse)));
         },
       ],
       // The commands registered since the keyboard handler was installed.

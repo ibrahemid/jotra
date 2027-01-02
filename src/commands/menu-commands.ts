@@ -56,8 +56,8 @@ export function menuCommandsFor(platform: Platform): readonly MenuCommandEntry[]
 
 /**
  * The chords the macOS menu bar's own items hold: Quit, Hide, the Window and
- * Edit items AppKit provides. They are no commands, so the list above cannot
- * carry them; `src-tauri/src/menu.rs` reads the same file, and the shortcut
+ * Edit items AppKit provides. They are no commands on macOS, so the list above
+ * leaves them out there; `src-tauri/src/menu.rs` reads the same file, and the shortcut
  * editor counts them as taken on macOS.
  */
 export const NATIVE_MENU_CHORDS: readonly { chord: string; label: string }[] = nativeChords;

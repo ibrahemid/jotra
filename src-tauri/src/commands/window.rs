@@ -26,6 +26,15 @@ pub fn confirm_quit_flush(state: tauri::State<'_, AppState>) -> Result<(), Strin
     Ok(())
 }
 
+/// Quits Jotra, on Windows and Linux, where no menu bar has a Quit item.
+///
+/// The exit is asked for the way the macOS item asks for it, so the exit
+/// request has the window write what it holds first ([`crate::quit`]).
+#[tauri::command]
+pub fn quit_app(app: AppHandle) {
+    app.exit(0);
+}
+
 /// Brings the window up after the frontend's first paint.
 ///
 /// The frontend does not show the window itself: the timer in setup shows the
@@ -196,4 +205,23 @@ pub async fn title_bar_double_click(window: tauri::WebviewWindow) -> Result<(), 
     title_bar_double_click_inner(&window, &preference)
         .map(|_| ())
         .map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn quitting_is_a_command_that_exits_as_the_macos_item_does() {
+        const LIB_RS: &str = include_str!("../lib.rs");
+        const APP_MENU_RS: &str = include_str!("../app_menu.rs");
+        const WINDOW_RS: &str = include_str!("window.rs");
+
+        assert!(LIB_RS.contains("commands::window::quit_app,"));
+        let command = WINDOW_RS
+            .split("pub fn quit_app(")
+            .nth(1)
+            .expect("the command");
+        let command = &command[..command.find("\n}\n").expect("its end")];
+        assert!(command.contains("app.exit(0);"));
+        assert!(APP_MENU_RS.contains("app_handle.exit(0);"));
+    }
 }

@@ -502,9 +502,17 @@ mod tests {
         assert!(menu_commands().len() > 10);
     }
 
+    /// The commands the macOS bar draws. Only its clicks are routed: on Windows
+    /// and Linux the titlebar menu runs the command itself.
+    fn bar_commands() -> impl Iterator<Item = &'static MenuCommand> {
+        menu_commands()
+            .iter()
+            .filter(|command| command.is_offered_on(MenuPlatform::Mac))
+    }
+
     #[test]
     fn every_id_routes_and_every_route_is_an_id() {
-        for command in menu_commands() {
+        for command in bar_commands() {
             let action = menu_action_for_id(&command.id)
                 .unwrap_or_else(|| panic!("{} is in the menu with no route", command.id));
             assert_eq!(
@@ -515,12 +523,31 @@ mod tests {
             );
         }
 
-        let ids: HashSet<&str> = menu_commands().iter().map(|c| c.id.as_str()).collect();
+        let ids: HashSet<&str> = bar_commands().map(|c| c.id.as_str()).collect();
         for action in MenuAction::ALL {
             assert!(
                 ids.contains(action.command_id()),
                 "{action:?} routes to a command no menu item raises"
             );
+        }
+    }
+
+    #[test]
+    fn quit_is_the_one_command_the_bar_leaves_to_an_item_of_its_own() {
+        let left_out: Vec<&MenuCommand> = menu_commands()
+            .iter()
+            .filter(|command| !command.is_offered_on(MenuPlatform::Mac))
+            .collect();
+        let [quit] = left_out.as_slice() else {
+            panic!("the bar leaves out more than Quit: {left_out:?}");
+        };
+        assert_eq!(quit.id, "app.quit");
+        assert!(native_menu_chords().iter().any(|native| {
+            native.label == quit.label && Some(&native.chord) == quit.accelerator.as_ref()
+        }));
+        for platform in [MenuPlatform::Win, MenuPlatform::Linux] {
+            let last = commands_in(MenuSection::App, platform, &BTreeSet::new()).last();
+            assert_eq!(last.map(|command| command.id.as_str()), Some("app.quit"));
         }
     }
 
@@ -710,7 +737,7 @@ mod tests {
     #[test]
     fn with_no_override_every_item_carries_the_list_chord() {
         let plan = plan_with(&[]);
-        for command in menu_commands() {
+        for command in bar_commands() {
             let expected = command
                 .accelerator
                 .as_deref()
@@ -966,7 +993,7 @@ mod tests {
             .collect();
         assert!(native.contains("CmdOrCtrl+Q"));
         assert!(native.contains("CmdOrCtrl+H"));
-        for command in menu_commands() {
+        for command in bar_commands() {
             if let Some(accelerator) = command.accelerator.as_deref() {
                 assert!(
                     !native.contains(accelerator),

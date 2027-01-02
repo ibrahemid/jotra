@@ -5,7 +5,7 @@
 //! expected to provide, and its `CmdOrCtrl` accelerators are correct there. On
 //! Windows/Linux the window runs with `decorations: false`, so this menu would
 //! be invisible chrome while its accelerators collide with the platform
-//! translator. Every command in the list is offered on all three platforms —
+//! translator. Every command in the list is offered on Windows and Linux too:
 //! `AppMenu.tsx` carries the same list into the titlebar menu button — so
 //! gating this off those platforms removes chrome, never an action.
 //!
@@ -81,8 +81,9 @@ mod imp {
     };
     use tauri::{AppHandle, Manager, Wry};
 
-    /// The Quit item's id. Not in the shared command list: quitting is the
-    /// exit path's own business, not an action forwarded to the frontend.
+    /// The Quit item's id. The shared list carries Quit for Windows and Linux
+    /// only: here the item asks for the exit itself, and nothing is forwarded to
+    /// the frontend.
     pub(crate) const QUIT_MENU_ID: &str = "app.quit";
 
     /// Window > Zoom's id: the window's maximize toggle, made in Rust.
