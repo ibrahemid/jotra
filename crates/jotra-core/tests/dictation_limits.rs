@@ -1,6 +1,6 @@
 use jotra_core::dictation::{
-    samples_for_ms, DictationEvent, QuietWatch, SessionLimits, SpeechDetector, QUEUE_LIMIT_MS,
-    QUIET_STOP_MS,
+    samples_for_ms, Classified, DictationEvent, QuietWatch, SessionLimits, SpeechDetector,
+    QUEUE_LIMIT_MS, QUIET_STOP_MS,
 };
 
 const PER_MS: usize = 16;
@@ -27,6 +27,33 @@ fn fan(ms: usize) -> Vec<i16> {
             state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
             let unit = (state >> 8) as f32 / (1u32 << 24) as f32;
             ((unit * 2.0 - 1.0) * 319.0) as i16
+        })
+        .collect()
+}
+
+/// Key clicks five times a second over room noise at -60 dBFS. Each click is
+/// 2 ms long and its echo dies away by 60 dB over 300 ms.
+fn typing(ms: usize) -> Vec<i16> {
+    const CLICK_EVERY: usize = 200 * PER_MS;
+    const CLICK: usize = 2 * PER_MS;
+    const ECHO: usize = 300 * PER_MS;
+    let mut state: u32 = 0x1234_5677;
+    let echo_at = |since: usize| match since {
+        _ if since < CLICK => 0.3,
+        _ if since < ECHO => 0.1 * 10f32.powf(-3.0 * since as f32 / ECHO as f32),
+        _ => 0.0,
+    };
+    (0..ms * PER_MS)
+        .map(|i| {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let unit = (state >> 8) as f32 / (1u32 << 24) as f32 * 2.0 - 1.0;
+            let since = i % CLICK_EVERY;
+            let before = if i >= CLICK_EVERY {
+                echo_at(since + CLICK_EVERY)
+            } else {
+                0.0
+            };
+            (unit * (0.001_732 + echo_at(since) + before) * f32::from(i16::MAX)) as i16
         })
         .collect()
 }
@@ -67,6 +94,15 @@ fn steady_fan_noise_counts_as_quiet() {
 }
 
 #[test]
+fn key_clicks_with_a_room_echo_count_as_quiet() {
+    let mut watch = SessionLimits::default().quiet_watch();
+    let audio = typing(70_000);
+    let (before, after) = audio.split_at(59_000 * PER_MS);
+    assert!(!watch.push(before));
+    assert!(watch.push(after));
+}
+
+#[test]
 fn speech_starts_the_minute_again() {
     let mut watch = QuietWatch::new(60_000);
     assert!(!watch.push(&silence(50_000)));
@@ -95,11 +131,69 @@ fn the_chunk_size_does_not_change_when_the_watch_fires() {
     assert_eq!(fired_at(13), whole_frames);
 }
 
+/// What a detector of 30 ms frames makes of each frame of `audio`.
+fn classify(audio: &[i16]) -> Vec<Classified> {
+    let mut detector = SpeechDetector::new(30);
+    audio
+        .chunks(30 * PER_MS)
+        .map(|frame| detector.classify(frame))
+        .collect()
+}
+
 #[test]
 fn a_tone_after_digital_silence_is_speech() {
-    let mut detector = SpeechDetector::new(30);
-    assert!(!detector.classify(&silence(30)).1);
-    assert!(detector.classify(&tone(30)).1);
+    let heard = classify(&[silence(30), tone(90)].concat());
+    assert!(!heard[0].loud && !heard[0].speech);
+    // Loud at once, speech once its level has held for 80 ms.
+    assert!(heard[1].loud && !heard[1].speech);
+    assert!(heard[2].loud && !heard[2].speech);
+    assert!(heard[3].loud && heard[3].speech);
+}
+
+#[test]
+fn a_steady_stretch_settles_the_frames_up_to_300_ms_before_it() {
+    let heard = classify(&[silence(30), tone(90), silence(300)].concat());
+    let look_back = SpeechDetector::new(30).look_back();
+    // 300 ms, and the 80 ms of the stretch itself in whole frames.
+    assert_eq!(look_back, 10 + 3);
+    let earlier: Vec<usize> = heard.iter().map(|frame| frame.earlier).collect();
+    assert_eq!(earlier[..4], [0, 0, 0, look_back]);
+    assert!(earlier[4..].iter().all(|earlier| *earlier == 0));
+}
+
+#[test]
+fn a_loud_frame_up_to_300_ms_after_a_steady_stretch_is_speech() {
+    let click = || tone(30);
+    let near = classify(&[tone(90), silence(270), click()].concat());
+    assert!(near.last().is_some_and(|frame| frame.loud && frame.speech));
+    let far = classify(&[tone(90), silence(300), click()].concat());
+    assert!(far.last().is_some_and(|frame| frame.loud && !frame.speech));
+}
+
+#[test]
+fn a_level_that_fades_as_an_echo_does_is_not_a_steady_stretch() {
+    // A tone that falls by 60 dB over `over_ms`.
+    let fading = |over_ms: f32| -> Vec<i16> {
+        tone(300)
+            .iter()
+            .enumerate()
+            .map(|(i, sample)| {
+                let ms = i as f32 / PER_MS as f32;
+                (f32::from(*sample) * 10f32.powf(-3.0 * ms / over_ms)) as i16
+            })
+            .collect()
+    };
+    // Within 80 ms the slower ones move by less than 10 dB.
+    for over_ms in [200.0, 400.0, 600.0, 800.0] {
+        let heard = classify(&[silence(30), fading(over_ms)].concat());
+        assert!(heard[1].loud, "{over_ms} ms");
+        assert!(heard.iter().all(|frame| !frame.speech), "{over_ms} ms");
+    }
+    let heard = classify(&[silence(30), fading(3_000.0)].concat());
+    assert!(
+        heard.iter().any(|frame| frame.speech),
+        "a voice that trails off"
+    );
 }
 
 #[test]

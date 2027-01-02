@@ -1,21 +1,27 @@
 //! Dictation's mechanism: the on-device bridge ([`bridge`]), the session
-//! driver ([`session`]), what the main window ends ([`window`]) and the one
-//! live session the app allows.
+//! driver ([`session`]), what the main window and the screen end ([`window`],
+//! [`screen`]) and the one live session the app allows.
 //!
 //! What a session reports and when lives in `jotra_core::dictation`; the IPC
 //! surface is `commands::dictation`.
 
 pub mod bridge;
+pub mod screen;
 pub mod session;
 pub mod window;
 
+use std::future::Future;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Mutex;
 
 use jotra_core::dictation::DictationError;
+use tauri::async_runtime::JoinHandle;
+use tauri::{AppHandle, Manager, Runtime};
 
 use crate::poison::recover_poison;
+use screen::AwakeDisplay;
 use session::Controls;
+use window::SightWatch;
 
 struct Live {
     id: u32,
@@ -116,6 +122,24 @@ impl DictationState {
         let live = recover_poison(self.live.lock(), "dictation::live_controls");
         live.as_ref().map(|l| (l.id, l.controls.clone()))
     }
+}
+
+/// Runs session `session_id` in a task that, until `run` ends, holds the
+/// session's slot, watches that the main window can still be seen and keeps
+/// the display awake.
+pub fn spawn_watched<R: Runtime>(
+    app: &AppHandle<R>,
+    session_id: u32,
+    run: impl Future<Output = ()> + Send + 'static,
+) -> JoinHandle<()> {
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let slot = app.clone();
+        let _slot = ReleaseOnDrop::new(move || slot.state::<DictationState>().release(session_id));
+        let _watch = SightWatch::start(&app, session_id);
+        let _display = AwakeDisplay::hold();
+        run.await;
+    })
 }
 
 /// Runs `release` when dropped, so a session task that unwinds still frees

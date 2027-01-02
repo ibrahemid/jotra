@@ -363,6 +363,7 @@ fn every_error() -> Vec<DictationError> {
             host: host(),
             model: "whisper-9".to_string(),
         },
+        DictationError::EndpointNotFound { host: host() },
         DictationError::RateLimited { host: host() },
         DictationError::Server {
             host: host(),
@@ -413,6 +414,7 @@ fn every_error_has_its_own_code_matching_the_frontend_union() {
             "key_shared",
             "unauthorized",
             "model_not_found",
+            "endpoint_not_found",
             "rate_limited",
             "server",
             "refused",
@@ -444,6 +446,14 @@ fn errors_that_carry_a_host_name_it() {
         .message_on(Platform::Mac),
         "api.groq.com has no model named whisper-9."
     );
+    let missing = DictationError::EndpointNotFound {
+        host: "speech.example.com".to_string(),
+    };
+    assert_eq!(
+        missing.message_on(Platform::Mac),
+        "speech.example.com has no transcription service at this base URL."
+    );
+    assert!(!missing.is_transient());
     assert_eq!(
         DictationError::CaptureFailed("device unplugged".to_string()).message_on(Platform::Mac),
         "The microphone stopped: device unplugged."
@@ -489,6 +499,7 @@ fn settings_errors_offer_the_dictation_page() {
         DictationErrorCode::ConsentRequired,
         DictationErrorCode::Unauthorized,
         DictationErrorCode::ModelNotFound,
+        DictationErrorCode::EndpointNotFound,
         DictationErrorCode::EndpointNotAllowed,
         DictationErrorCode::ModelRequired,
         DictationErrorCode::UnsupportedOs,

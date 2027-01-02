@@ -1,19 +1,29 @@
 //! What the main window ends: hiding, minimizing or closing it, or hiding the
 //! application, stops the live session; a page load in it cancels a start in
-//! progress; and the watchdog that reads the window's state lives exactly as
-//! long as its session.
+//! progress; the watchdog that reads the window's state and the screen's lives
+//! exactly as long as its session; and a quit waits longer for a live one.
 
+#[path = "support/app_state.rs"]
+mod app_state;
+
+use std::future::{pending, ready, Ready};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
+use app_state::AppStateBuilder;
+use jotra_core::events::bus::JotraEvent;
+use jotra_core::recovery::{quit_flush_limit, QUIT_FLUSH_TIMEOUT};
+use jotra_tauri_lib::dictation::screen::{AwakeDisplay, ScreenReader, ScreenState};
 use jotra_tauri_lib::dictation::session::Controls;
 use jotra_tauri_lib::dictation::window::{
     cancel_on_page_load, read_on_main_thread, read_window_state, sight_after, stop_after,
     stop_when_gone, stop_when_out_of_sight, Sight, SightWatch, WindowState, MAIN_WINDOW,
     WATCH_PERIOD,
 };
-use jotra_tauri_lib::dictation::DictationState;
+use jotra_tauri_lib::dictation::{spawn_watched, DictationState};
+use jotra_tauri_lib::quit::{flush_limit, QuitState};
+use jotra_tauri_lib::relaunch::{shut_down_for_relaunch, RelaunchShutdown};
 use tauri::test::{mock_builder, mock_context, noop_assets, MockRuntime};
 use tauri::webview::PageLoadEvent;
 use tauri::{Manager, PhysicalSize, WindowEvent};
@@ -170,13 +180,37 @@ async fn wait_for(what: &str, done: impl Fn() -> bool) {
 fn reader(
     hidden: &Arc<AtomicBool>,
     reads: &Arc<AtomicUsize>,
-) -> impl Fn() -> std::future::Ready<Option<Option<WindowState>>> + Send + 'static {
+) -> impl Fn() -> Ready<Option<Option<WindowState>>> + Send + Sync + 'static {
     let (hidden, reads) = (Arc::clone(hidden), Arc::clone(reads));
     move || {
         reads.fetch_add(1, Ordering::SeqCst);
         let app_hidden = hidden.load(Ordering::SeqCst);
-        std::future::ready(Some(Some((Some(true), Some(false), Some(app_hidden)))))
+        ready(Some(Some((Some(true), Some(false), Some(app_hidden)))))
     }
+}
+
+/// A main window on screen in an application that is not hidden.
+fn window_on_screen() -> Ready<Option<Option<WindowState>>> {
+    ready(Some(Some((Some(true), Some(false), Some(false)))))
+}
+
+/// A screen the person is at.
+const IN_USE: ScreenState = ScreenState {
+    locked: Some(false),
+    in_front: Some(true),
+    asleep: Some(false),
+};
+
+fn screen_in_use() -> Ready<ScreenState> {
+    ready(IN_USE)
+}
+
+/// Waits for the watchdog to end by itself.
+async fn until_ended(watch: &mut SightWatch) {
+    tokio::time::timeout(Duration::from_secs(5), &mut watch.0)
+        .await
+        .expect("the watchdog ends")
+        .expect("the watchdog ran to its end");
 }
 
 #[test]
@@ -184,18 +218,117 @@ fn the_watchdog_stops_its_session_once_the_window_leaves_the_screen() {
     let app = app_with_window(MAIN_WINDOW);
     let (id, controls) = live_session(&app);
     let (hidden, reads) = (Arc::new(AtomicBool::new(false)), Arc::default());
-    let mut watch = SightWatch::with_reader(app.handle(), id, TICK, reader(&hidden, &reads));
+    let window = reader(&hidden, &reads);
+    let mut watch = SightWatch::with_readers(app.handle(), id, TICK, window, screen_in_use);
     tauri::async_runtime::block_on(async {
         wait_for("three reads", || reads.load(Ordering::SeqCst) >= 3).await;
         assert!(!controls.stop.is_cancelled(), "on screen keeps the session");
         hidden.store(true, Ordering::SeqCst);
-        tokio::time::timeout(Duration::from_secs(5), &mut watch.0)
-            .await
-            .expect("the watchdog ends")
-            .expect("the watchdog ran to its end");
+        until_ended(&mut watch).await;
     });
     assert!(controls.stop.is_cancelled());
     assert!(!controls.cancel.is_cancelled(), "a stop, not a cancel");
+}
+
+#[test]
+fn a_screen_nobody_can_be_at_stops_the_session_over_a_visible_window() {
+    for (what, screen) in [
+        (
+            "locked",
+            ScreenState {
+                locked: Some(true),
+                ..IN_USE
+            },
+        ),
+        (
+            "left to another user",
+            ScreenState {
+                in_front: Some(false),
+                ..IN_USE
+            },
+        ),
+        (
+            "asleep",
+            ScreenState {
+                asleep: Some(true),
+                ..IN_USE
+            },
+        ),
+    ] {
+        let app = app_with_window(MAIN_WINDOW);
+        let (id, controls) = live_session(&app);
+        let mut watch =
+            SightWatch::with_readers(app.handle(), id, TICK, window_on_screen, move || {
+                ready(screen)
+            });
+        tauri::async_runtime::block_on(until_ended(&mut watch));
+        assert!(controls.stop.is_cancelled(), "{what}");
+        assert!(!controls.cancel.is_cancelled(), "a stop, not a cancel");
+    }
+}
+
+#[test]
+fn a_screen_in_use_or_one_that_was_not_read_keeps_the_session() {
+    for screen in [IN_USE, ScreenState::default()] {
+        let app = app_with_window(MAIN_WINDOW);
+        let (id, controls) = live_session(&app);
+        let reads = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&reads);
+        let _watch =
+            SightWatch::with_readers(app.handle(), id, TICK, window_on_screen, move || {
+                counted.fetch_add(1, Ordering::SeqCst);
+                ready(screen)
+            });
+        tauri::async_runtime::block_on(wait_for("three reads", || {
+            reads.load(Ordering::SeqCst) >= 3
+        }));
+        assert!(!controls.stop.is_cancelled(), "{screen:?}");
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn the_lock_is_read_as_the_console_reports_it() {
+    let root = std::process::Command::new("/usr/sbin/ioreg")
+        .args(["-n", "Root", "-d1"])
+        .output()
+        .expect("ioreg runs");
+    let root = String::from_utf8_lossy(&root.stdout).into_owned();
+    let console = ["Yes", "No"]
+        .into_iter()
+        .find(|value| root.contains(&format!("\"IOConsoleLocked\" = {value}")));
+    let read = tauri::async_runtime::block_on(ScreenReader::default().read());
+    // A process outside a graphical session reads neither.
+    if let (Some(console), Some(locked)) = (console, read.locked) {
+        assert_eq!(locked, console == "Yes");
+    }
+}
+
+#[test]
+fn neither_read_waits_for_the_other_to_answer() {
+    let locked = ScreenState {
+        locked: Some(true),
+        ..IN_USE
+    };
+    let app = app_with_window(MAIN_WINDOW);
+    let (id, controls) = live_session(&app);
+    let mut watch =
+        SightWatch::with_readers(app.handle(), id, TICK, pending, move || ready(locked));
+    tauri::async_runtime::block_on(until_ended(&mut watch));
+    assert!(
+        controls.stop.is_cancelled(),
+        "locked while the main thread hangs"
+    );
+
+    app.state::<DictationState>().release(id);
+    let (id, controls) = live_session(&app);
+    let gone = || ready(Some(None));
+    let mut watch = SightWatch::with_readers(app.handle(), id, TICK, gone, pending);
+    tauri::async_runtime::block_on(until_ended(&mut watch));
+    assert!(
+        controls.stop.is_cancelled(),
+        "no window while the system does not answer"
+    );
 }
 
 #[test]
@@ -210,13 +343,9 @@ fn the_watchdog_ends_when_its_session_ends_or_is_asked_to_end() {
         let (id, _) = live_session(&app);
         let (hidden, reads) = (Arc::new(AtomicBool::new(false)), Arc::default());
         end(&app.state::<DictationState>(), id);
-        let mut watch = SightWatch::with_reader(app.handle(), id, TICK, reader(&hidden, &reads));
-        tauri::async_runtime::block_on(async {
-            tokio::time::timeout(Duration::from_secs(5), &mut watch.0)
-                .await
-                .expect("the watchdog ends")
-                .expect("the watchdog ran to its end");
-        });
+        let window = reader(&hidden, &reads);
+        let mut watch = SightWatch::with_readers(app.handle(), id, TICK, window, screen_in_use);
+        tauri::async_runtime::block_on(until_ended(&mut watch));
         assert_eq!(
             reads.load(Ordering::SeqCst),
             0,
@@ -230,7 +359,8 @@ fn dropping_the_watchdog_ends_it() {
     let app = app_with_window(MAIN_WINDOW);
     let (id, controls) = live_session(&app);
     let (hidden, reads) = (Arc::new(AtomicBool::new(false)), Arc::default());
-    let watch = SightWatch::with_reader(app.handle(), id, TICK, reader(&hidden, &reads));
+    let window = reader(&hidden, &reads);
+    let watch = SightWatch::with_readers(app.handle(), id, TICK, window, screen_in_use);
     tauri::async_runtime::block_on(async {
         wait_for("a read", || reads.load(Ordering::SeqCst) >= 1).await;
         drop(watch);
@@ -247,7 +377,15 @@ fn dropping_the_watchdog_ends_it() {
 fn the_watchdog_reads_on_its_period_and_ends_with_the_session() {
     let app = app_with_window(MAIN_WINDOW);
     let (id, controls) = live_session(&app);
-    let mut watch = SightWatch::start(app.handle(), id);
+    let window = app.handle().clone();
+    let mut watch = SightWatch::with_readers(
+        app.handle(),
+        id,
+        WATCH_PERIOD,
+        move || read_on_main_thread(window.clone()),
+        // The screen of the machine that runs the tests may be locked.
+        screen_in_use,
+    );
     tauri::async_runtime::block_on(async {
         tokio::time::sleep(WATCH_PERIOD + WATCH_PERIOD / 2).await;
         assert!(
@@ -260,6 +398,150 @@ fn the_watchdog_reads_on_its_period_and_ends_with_the_session() {
             .expect("the watchdog ends")
             .expect("the watchdog ran to its end");
     });
+}
+
+/// One watched session at a time keeps the display awake, so what `pmset`
+/// lists for this process is that session's.
+static WATCHED: Mutex<()> = Mutex::new(());
+
+#[test]
+fn a_watched_session_with_no_main_window_ends_and_frees_its_slot() {
+    let _watched = WATCHED.lock().unwrap_or_else(PoisonError::into_inner);
+    let app = app_with_window("capture");
+    let (id, controls) = live_session(&app);
+    let stop = controls.stop.clone();
+    let task = spawn_watched(app.handle(), id, async move { stop.cancelled().await });
+    tauri::async_runtime::block_on(async {
+        tokio::time::timeout(Duration::from_secs(3), task)
+            .await
+            .expect("the watchdog stops the session")
+            .expect("the session ran to its end");
+    });
+    assert!(!controls.cancel.is_cancelled(), "a stop, not a cancel");
+    assert!(!app.state::<DictationState>().is_busy(), "the slot is free");
+}
+
+#[test]
+fn a_watched_session_that_panics_frees_its_slot() {
+    let _watched = WATCHED.lock().unwrap_or_else(PoisonError::into_inner);
+    let app = app_with_window(MAIN_WINDOW);
+    let (id, _) = live_session(&app);
+    let task = spawn_watched(app.handle(), id, async { panic!("the session failed") });
+    assert!(tauri::async_runtime::block_on(task).is_err());
+    assert!(!app.state::<DictationState>().is_busy());
+}
+
+#[test]
+fn the_system_answers_for_the_screen_and_takes_a_hold_on_its_display() {
+    let _watched = WATCHED.lock().unwrap_or_else(PoisonError::into_inner);
+    let screen = ScreenReader::default();
+    let display = AwakeDisplay::hold();
+    tauri::async_runtime::block_on(async {
+        for read in ["first", "second"] {
+            tokio::time::timeout(Duration::from_secs(10), screen.read())
+                .await
+                .unwrap_or_else(|_| panic!("the {read} read was not answered"));
+        }
+    });
+    drop(display);
+}
+
+/// Whether macOS lists this process among what keeps the display awake.
+#[cfg(target_os = "macos")]
+fn keeps_the_display_awake() -> bool {
+    let listed = std::process::Command::new("/usr/bin/pmset")
+        .args(["-g", "assertions"])
+        .output()
+        .expect("pmset runs");
+    let own = format!("pid {}(", std::process::id());
+    String::from_utf8_lossy(&listed.stdout)
+        .lines()
+        .any(|line| line.contains(&own) && line.contains("PreventUserIdleDisplaySleep"))
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn the_display_stays_awake_until_the_session_ends() {
+    let _watched = WATCHED.lock().unwrap_or_else(PoisonError::into_inner);
+    let app = app_with_window(MAIN_WINDOW);
+    let (id, _) = live_session(&app);
+    let (end, ended) = tokio::sync::oneshot::channel::<()>();
+    tauri::async_runtime::block_on(async {
+        let let_go = || !keeps_the_display_awake();
+        wait_for("an earlier session to let the display go", let_go).await;
+        let task = spawn_watched(app.handle(), id, async move {
+            let _ = ended.await;
+        });
+        wait_for("the display to be kept awake", keeps_the_display_awake).await;
+        end.send(()).expect("the session still runs");
+        task.await.expect("the session ran to its end");
+        wait_for("the display to be let go", let_go).await;
+    });
+}
+
+#[test]
+fn a_quit_waits_longer_while_a_session_is_live() {
+    let app = app_with_window(MAIN_WINDOW);
+    assert_eq!(flush_limit(app.handle()), quit_flush_limit(false));
+    let (id, _) = live_session(&app);
+    assert_eq!(flush_limit(app.handle()), quit_flush_limit(true));
+    app.state::<DictationState>().release(id);
+    assert_eq!(flush_limit(app.handle()), quit_flush_limit(false));
+}
+
+/// Confirms the flush later than a quit with nothing dictated would wait.
+fn confirm_late(quit: &Arc<QuitState>) {
+    let window = Arc::clone(quit);
+    std::thread::spawn(move || {
+        std::thread::sleep(QUIT_FLUSH_TIMEOUT + Duration::from_millis(200));
+        window.confirm_flush();
+    });
+}
+
+#[test]
+fn a_window_that_waited_for_the_session_still_answers_the_quit() {
+    let app = app_with_window(MAIN_WINDOW);
+    let _live = live_session(&app);
+    let quit = Arc::new(QuitState::new());
+    let limit = flush_limit(app.handle());
+    confirm_late(&quit);
+    assert!(quit.wait_for_flush(limit));
+}
+
+#[test]
+fn each_quit_reads_its_limit_before_it_asks_the_window() {
+    // Both paths need a running app, so their order is read from the source.
+    for source in [
+        include_str!("../src/lib.rs"),
+        include_str!("../src/quit_macos.rs"),
+    ] {
+        let (_, after) = source
+            .split_once("quit::flush_limit(")
+            .expect("the limit is read");
+        let (_, after) = after
+            .split_once("JotraEvent::FlushBeforeQuit")
+            .expect("then the window is asked");
+        assert!(after.contains(".wait_for_flush(flush_limit)"));
+    }
+}
+
+#[test]
+fn a_relaunch_waits_for_the_window_as_long_as_it_is_told() {
+    let dir = tempfile::tempdir().expect("a folder");
+    let state = AppStateBuilder::new(dir.path()).build();
+    state.frontend_ready.store(true, Ordering::SeqCst);
+    let quit = Arc::clone(&state.quit);
+    state.event_bus.subscribe(move |event| {
+        if matches!(event, JotraEvent::FlushBeforeQuit) {
+            confirm_late(&quit);
+        }
+    });
+    let mut flushed = false;
+    let outcome = shut_down_for_relaunch(&state, quit_flush_limit(true), || {
+        flushed = state.quit.wait_for_flush(Duration::ZERO);
+    });
+    assert_eq!(outcome, RelaunchShutdown::Finished);
+    assert!(flushed, "the window had not answered yet");
 }
 
 #[cfg(target_os = "macos")]

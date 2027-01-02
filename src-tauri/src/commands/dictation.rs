@@ -20,24 +20,25 @@ use jotra_core::dictation::on_device::BRIDGE_LANGUAGE_UNSUPPORTED;
 use jotra_core::dictation::platform::mic_settings_uri;
 use jotra_core::dictation::{
     error_from_bridge, key_account, on_device_locale, DictationConfig, DictationEngine,
-    DictationError, DictationEvent, DictationFailure, Segmenter, SegmenterParams, SessionLimits,
-    LANGUAGES,
+    DictationError, DictationEvent, DictationFailure, DictationProvider, Segmenter,
+    SegmenterParams, SessionLimits, LANGUAGES,
 };
 use jotra_core::polish;
 use serde::Serialize;
 use tauri::ipc::Channel;
-use tauri::{AppHandle, Manager, State};
+use tauri::{AppHandle, Manager, Runtime, State};
 use tokio::sync::mpsc;
 
-use super::ai::{key_for, key_state_for, AiKeyState, AiState};
+use super::ai::{
+    clear_api_key_inner, key_for, key_state_for, set_api_key_inner, AiKeyState, AiState,
+};
 use super::config::mutate_config;
 use super::offload::{run_blocking, ERR_COMMAND_STOPPED};
 use crate::dictation::bridge::{self, MicStatus};
 use crate::dictation::session::{
     self, AiCleanUp, ApiSession, ApiTranscriber, CleanUp, Emitter, OnDeviceSession,
 };
-use crate::dictation::window::SightWatch;
-use crate::dictation::{DictationState, ReleaseOnDrop};
+use crate::dictation::{spawn_watched, DictationState};
 use crate::events::{emit_event, JotraFrontendEvent};
 use crate::poison::recover_poison;
 use crate::state::AppState;
@@ -80,10 +81,13 @@ pub struct DictationSession {
 
 /// The answer to a consent request for an endpoint on this machine.
 const LOCAL_ENDPOINT: &str = "This endpoint is on your machine; nothing is sent.";
+/// The answer to a key command for a service the config no longer names.
+const SERVICE_CHANGED: &str = "Dictation uses another provider or base URL now.";
+
 /// The answer to opening microphone settings where the system has none.
 const NO_MIC_SETTINGS: &str = "This system has no microphone settings page.";
 
-fn read_config(app: &AppHandle, location: &'static str) -> JotraConfig {
+fn read_config<R: Runtime>(app: &AppHandle<R>, location: &'static str) -> JotraConfig {
     let state = app.state::<AppState>();
     let guard = recover_poison(state.config.lock(), location);
     guard.clone()
@@ -128,6 +132,25 @@ fn own_key_account(d: &DictationConfig, ai: &AiConfig) -> Result<String, Dictati
         return Err(DictationError::KeyShared);
     }
     own_account(d).ok_or(DictationError::EndpointNotAllowed)
+}
+
+/// The account of the service the settings page shows: `provider`, and
+/// `base_url` for a custom server. Refused once the config names another, since
+/// the key typed is for the one shown.
+fn shown_key_account(
+    provider: DictationProvider,
+    base_url: String,
+    config: &JotraConfig,
+) -> Result<String, String> {
+    let shown = DictationConfig {
+        provider,
+        base_url,
+        ..DictationConfig::default()
+    };
+    if own_account(&shown) != own_account(&config.dictation) {
+        return Err(SERVICE_CHANGED.to_string());
+    }
+    own_key_account(&config.dictation, &config.ai).map_err(|e| e.to_string())
 }
 
 /// The on-device locale a start runs in, or why there is none.
@@ -180,9 +203,9 @@ fn apply_audio_consent(d: &mut DictationConfig) -> Result<bool, String> {
     }
 }
 
-/// Tells the frontend the `[dictation]` section changed, so its next settings
-/// write does not send back a copy read before this one.
-fn announce_dictation_config(app: &AppHandle) {
+/// Tells the frontend the `[dictation]` section changed, so the window shows
+/// it.
+fn announce_dictation_config<R: Runtime>(app: &AppHandle<R>) {
     if let Err(error) = emit_event(
         app,
         JotraFrontendEvent::ConfigChanged {
@@ -220,23 +243,28 @@ pub fn dictation_languages() -> Vec<DictationLanguageDto> {
 
 /// IPC: where the transcription endpoint points and what it still needs.
 #[tauri::command]
-pub fn dictation_endpoint_state(
-    app: AppHandle,
-    ai: State<'_, AiState>,
+pub async fn dictation_endpoint_state<R: Runtime>(
+    app: AppHandle<R>,
 ) -> Result<DictationEndpointState, String> {
-    let config = read_config(&app, "commands::dictation::dictation_endpoint_state");
-    Ok(transcription::endpoint_state(
-        &config.dictation,
-        &config.ai,
-        |account| ai.key_state(account),
-    ))
+    let task_app = app.clone();
+    run_blocking(app, ERR_COMMAND_STOPPED, move |_| {
+        let config = read_config(&task_app, "commands::dictation::dictation_endpoint_state");
+        Ok(transcription::endpoint_state(
+            &config.dictation,
+            &config.ai,
+            |account| key_state_for(&task_app, account),
+        ))
+    })
+    .await
 }
 
 /// IPC: allows audio to go to the host the transcription endpoint reaches.
 /// The host is resolved here, so consent is stored under the exact string
 /// the session's check reads.
 #[tauri::command]
-pub async fn dictation_consent_host(app: AppHandle) -> Result<DictationEndpointState, String> {
+pub async fn dictation_consent_host<R: Runtime>(
+    app: AppHandle<R>,
+) -> Result<DictationEndpointState, String> {
     let task_app = app.clone();
     run_blocking(app, ERR_COMMAND_STOPPED, move |state| {
         if consent_to_endpoint(state)? {
@@ -252,33 +280,48 @@ pub async fn dictation_consent_host(app: AppHandle) -> Result<DictationEndpointS
     .await
 }
 
-/// IPC: stores dictation's own key. Refused while it reads the AI
-/// connection's key.
+/// IPC: stores dictation's own key for the service the page shows. Refused
+/// while it reads the AI connection's key, and once the config names another
+/// service.
 #[tauri::command]
-pub fn dictation_set_key(
-    app: AppHandle,
-    ai: State<'_, AiState>,
+pub async fn dictation_set_key<R: Runtime>(
+    app: AppHandle<R>,
+    provider: DictationProvider,
+    base_url: String,
     key: String,
 ) -> Result<AiKeyState, String> {
     let config = read_config(&app, "commands::dictation::dictation_set_key");
-    let account = own_key_account(&config.dictation, &config.ai).map_err(|e| e.to_string())?;
-    ai.set_key(&account, &key)
+    let account = shown_key_account(provider, base_url, &config)?;
+    let task_app = app.clone();
+    run_blocking(app, ERR_COMMAND_STOPPED, move |state| {
+        set_api_key_inner(&task_app.state::<AiState>(), state, &account, &key)
+    })
+    .await
 }
 
-/// IPC: removes dictation's own key. Refused while it reads the AI
-/// connection's key.
+/// IPC: removes dictation's own key for the service the page shows. Refused as
+/// [`dictation_set_key`] is. Fails, with the key still set, when the key store
+/// does not delete it.
 #[tauri::command]
-pub fn dictation_clear_key(app: AppHandle, ai: State<'_, AiState>) -> Result<AiKeyState, String> {
+pub async fn dictation_clear_key<R: Runtime>(
+    app: AppHandle<R>,
+    provider: DictationProvider,
+    base_url: String,
+) -> Result<AiKeyState, String> {
     let config = read_config(&app, "commands::dictation::dictation_clear_key");
-    let account = own_key_account(&config.dictation, &config.ai).map_err(|e| e.to_string())?;
-    Ok(ai.clear_key(&account))
+    let account = shown_key_account(provider, base_url, &config)?;
+    let task_app = app.clone();
+    run_blocking(app, ERR_COMMAND_STOPPED, move |state| {
+        clear_api_key_inner(&task_app.state::<AiState>(), state, &account)
+    })
+    .await
 }
 
 /// IPC: starts a session. Every check runs before the microphone opens; the
 /// session then reports over `on_event` until one terminal event.
 #[tauri::command]
-pub async fn dictation_start(
-    app: AppHandle,
+pub async fn dictation_start<R: Runtime>(
+    app: AppHandle<R>,
     on_event: Channel<DictationEvent>,
 ) -> Result<DictationSession, DictationFailure> {
     start_session(app, on_event).await.map_err(|error| {
@@ -337,9 +380,32 @@ async fn open_microphone() -> Result<(Recorder, mpsc::Receiver<AudioFrame>), Dic
     started.map_err(DictationError::from)
 }
 
+/// Runs the part of a start that reads the key store on the blocking pool,
+/// because a locked store waits for its password (ADR-047).
+async fn with_keys<R: Runtime, T: Send + 'static>(
+    app: &AppHandle<R>,
+    work: impl FnOnce(&AppHandle<R>) -> Result<T, DictationError> + Send + 'static,
+) -> Result<T, DictationError> {
+    let task_app = app.clone();
+    run_blocking(app.clone(), ERR_COMMAND_STOPPED, move |_| {
+        Ok(work(&task_app))
+    })
+    .await
+    .unwrap_or_else(|_| {
+        tracing::error!("a dictation start died reading its keys");
+        Err(DictationError::CaptureFailed(
+            "dictation did not start".to_string(),
+        ))
+    })
+}
+
 /// The clean-up pass the session runs, when it is on. The connection's key is
 /// read now, so no segment waits on the key store.
-fn clean_up_for(app: &AppHandle, d: &DictationConfig, ai: &AiConfig) -> Option<Arc<dyn CleanUp>> {
+fn clean_up_for<R: Runtime>(
+    app: &AppHandle<R>,
+    d: &DictationConfig,
+    ai: &AiConfig,
+) -> Option<Arc<dyn CleanUp>> {
     if !d.clean_up {
         return None;
     }
@@ -357,8 +423,8 @@ fn needs_locales(d: &DictationConfig) -> bool {
     d.engine != Some(DictationEngine::Api)
 }
 
-async fn start_session(
-    app: AppHandle,
+async fn start_session<R: Runtime>(
+    app: AppHandle<R>,
     on_event: Channel<DictationEvent>,
 ) -> Result<DictationSession, DictationError> {
     let config = read_config(&app, "commands::dictation::dictation_start");
@@ -378,23 +444,23 @@ async fn start_session(
     let engine = d.effective_engine(!supported(&locales).is_empty());
     let silence_check = cfg!(target_os = "macos");
     let out = Emitter::logging_failures(session_id, move |event| on_event.send(event));
-    let task_app = app.clone();
-    let release_slot = move || task_app.state::<DictationState>().release(session_id);
-    let watch_app = app.clone();
 
     let locale = match engine {
         DictationEngine::Api => {
-            let prepared =
-                prepare_transcription(&d, &ai, !supported(&locales).is_empty(), |account| {
-                    key_for(&app, account)
+            let on_device_supported = !supported(&locales).is_empty();
+            let (prepared, clean_up) = with_keys(&app, move |app| {
+                let prepared = prepare_transcription(&d, &ai, on_device_supported, |account| {
+                    key_for(app, account)
                 })?;
-            let client = build_client_for(prepared.is_private_network()).map_err(|error| {
+                Ok((prepared, clean_up_for(app, &d, &ai)))
+            })
+            .await?;
+            let client = build_client_for(prepared.goes_direct()).map_err(|error| {
                 tracing::error!(error = %error, "the transcription client could not be built");
                 DictationError::Network {
                     host: prepared.host.clone(),
                 }
             })?;
-            let clean_up = clean_up_for(&app, &d, &ai);
             ensure_mic().await?;
             let (recorder, frames) = open_microphone().await?;
             let session = ApiSession {
@@ -407,16 +473,12 @@ async fn start_session(
                 silence_check,
                 limits: SessionLimits::default(),
             };
-            tauri::async_runtime::spawn(async move {
-                let _slot = ReleaseOnDrop::new(release_slot);
-                let _watch = SightWatch::start(&watch_app, session_id);
-                session::run_api(session, controls, out).await;
-            });
+            spawn_watched(&app, session_id, session::run_api(session, controls, out));
             None
         }
         DictationEngine::OnDevice => {
             let locale = on_device_start_locale(&d, &locales, &bridge::system_locale())?;
-            let clean_up = clean_up_for(&app, &d, &ai);
+            let clean_up = with_keys(&app, move |app| Ok(clean_up_for(app, &d, &ai))).await?;
             ensure_mic().await?;
             let (recorder, frames) = open_microphone().await?;
             let (recognizer, events) = bridge::start(&locale);
@@ -431,11 +493,11 @@ async fn start_session(
                 silence_check,
                 limits: SessionLimits::default(),
             };
-            tauri::async_runtime::spawn(async move {
-                let _slot = ReleaseOnDrop::new(release_slot);
-                let _watch = SightWatch::start(&watch_app, session_id);
-                session::run_on_device(session, controls, out).await;
-            });
+            spawn_watched(
+                &app,
+                session_id,
+                session::run_on_device(session, controls, out),
+            );
             Some(locale)
         }
     };
@@ -451,7 +513,7 @@ async fn start_session(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use jotra_core::dictation::{DictationErrorCode, DictationProvider};
+    use jotra_core::dictation::DictationErrorCode;
 
     fn enabled() -> DictationConfig {
         DictationConfig {
@@ -540,6 +602,81 @@ mod tests {
         );
     }
 
+    /// A config whose Dictation goes to `provider`, beside an AI connection
+    /// that shares no key with it.
+    fn going_to(provider: DictationProvider, base_url: &str) -> JotraConfig {
+        JotraConfig {
+            dictation: DictationConfig {
+                provider,
+                base_url: base_url.to_string(),
+                ..enabled()
+            },
+            ai: ai("anthropic"),
+            ..JotraConfig::default()
+        }
+    }
+
+    const ONE: &str = "https://one.example.com/v1";
+
+    #[test]
+    fn a_key_command_is_refused_once_the_config_names_another_service() {
+        use DictationProvider::{Custom, Groq, OpenAi};
+        for (shown, base_url, config) in [
+            (OpenAi, "", going_to(Groq, "")),
+            (OpenAi, "", going_to(Custom, ONE)),
+            (Groq, ONE, going_to(Custom, ONE)),
+            (Custom, ONE, going_to(OpenAi, ONE)),
+            (Custom, ONE, going_to(Custom, "https://two.example.com/v1")),
+            (
+                Custom,
+                ONE,
+                going_to(Custom, "https://one.example.com:8443/v1"),
+            ),
+            (Custom, ONE, going_to(Custom, "http://one.example.com/v1")),
+            (Custom, ONE, going_to(Custom, "")),
+            (Custom, "not a url", going_to(Custom, ONE)),
+        ] {
+            assert_eq!(
+                shown_key_account(shown, base_url.to_string(), &config),
+                Err(SERVICE_CHANGED.to_string()),
+                "{shown:?} {base_url} under {:?}",
+                config.dictation
+            );
+        }
+    }
+
+    #[test]
+    fn a_key_command_reaches_the_service_shown_and_the_config_name() {
+        use DictationProvider::{Custom, Groq};
+        // A base URL left in the file names nothing for a preset, and the
+        // paths of one server share its key.
+        for (shown, base_url, config, account) in [
+            (Groq, "", going_to(Groq, ONE), "dictation.groq"),
+            (
+                Custom,
+                "https://one.example.com:443/v2",
+                going_to(Custom, ONE),
+                "dictation.custom.https://one.example.com",
+            ),
+        ] {
+            assert_eq!(
+                shown_key_account(shown, base_url.to_string(), &config).as_deref(),
+                Ok(account)
+            );
+        }
+        assert_eq!(
+            shown_key_account(Custom, "not a url".to_string(), &going_to(Custom, "")),
+            Err(DictationError::EndpointNotAllowed.to_string())
+        );
+
+        let mut shared = going_to(Groq, "");
+        shared.ai = ai("groq");
+        assert_eq!(
+            shown_key_account(Groq, String::new(), &shared),
+            Err(DictationError::KeyShared.to_string())
+        );
+    }
+
     #[test]
     fn a_shared_key_is_neither_set_nor_cleared_here() {
         let store = AiState::with_store(Box::<jotra_ai::keys::MemoryKeyStore>::default());
@@ -550,13 +687,13 @@ mod tests {
         };
         let shared = own_key_account(&d, &ai("openai"));
         assert!(shared.is_err());
-        assert_eq!(store.key("openai").as_deref(), Some("ai-key"));
+        assert_eq!(store.key("openai", true).as_deref(), Some("ai-key"));
 
         let own = own_key_account(&d, &ai("anthropic")).expect("own account");
         store.set_key(&own, "dictation-key").expect("stores");
-        assert_eq!(store.key("openai").as_deref(), Some("ai-key"));
+        assert_eq!(store.key("openai", true).as_deref(), Some("ai-key"));
         assert_eq!(
-            store.key("dictation.openai").as_deref(),
+            store.key("dictation.openai", true).as_deref(),
             Some("dictation-key")
         );
     }

@@ -1,7 +1,8 @@
 //! What the main window ends: hiding the application, or hiding, minimizing
 //! or closing the window, stops the live session, and a page load in it
 //! cancels the session the old page started. A window that is only covered,
-//! on another Space or unfocused keeps it.
+//! on another Space or unfocused keeps it. Locking the screen, switching to
+//! another user and a sleeping display stop it too.
 //!
 //! The window's own events carry no hide or minimize: on macOS both arrive
 //! only as a loss of focus, elsewhere also as a resize, so those events read
@@ -10,8 +11,10 @@
 //! miniaturize notification stops the session instead ([`observe_minimize`]),
 //! as its application-hide notification does ([`observe_app_hide`]). Whatever
 //! raises neither is left to a watchdog ([`SightWatch`]) that reads the same
-//! state once a second while a session is live. A minimize under Wayland is
-//! not detected: GDK never reports it, so the window reads as on screen.
+//! state once a second while a session is live, and beside it the screen
+//! ([`super::screen`]), which needs no answer from the main thread. A minimize
+//! under Wayland is not detected: GDK never reports it, so the window reads as
+//! on screen.
 
 use std::future::Future;
 use std::time::Duration;
@@ -19,6 +22,7 @@ use std::time::Duration;
 use tauri::webview::PageLoadEvent;
 use tauri::{AppHandle, Manager, Runtime, WindowEvent};
 
+use super::screen::{ScreenReader, ScreenState};
 use super::DictationState;
 
 /// The label of the window dictation inserts into.
@@ -44,8 +48,8 @@ pub fn sight_after(event: &WindowEvent) -> Sight {
     }
 }
 
-/// How often the watchdog reads the main window's state while a session is
-/// live.
+/// How often the watchdog reads the main window and the screen while a session
+/// is live.
 pub const WATCH_PERIOD: Duration = Duration::from_secs(1);
 
 /// Whether a window with this state is off the screen: hidden, minimized or
@@ -157,54 +161,87 @@ pub fn stop_after<R: Runtime>(
 }
 
 /// The watchdog of one session: stops it when a periodic read finds the main
-/// window off the screen. It ends when the session ends and is aborted when
-/// dropped, so it lives exactly as long as the session's task holds it. The
-/// handle resolves when the watchdog ends.
+/// window off the screen, or the screen locked, left to another user or
+/// asleep. It ends when the session ends and is aborted when dropped, so it
+/// lives exactly as long as the session's task holds it. The handle resolves
+/// when the watchdog ends.
 pub struct SightWatch(pub tauri::async_runtime::JoinHandle<()>);
 
 impl SightWatch {
-    /// Watches session `session_id`, reading the state on the main thread
-    /// every [`WATCH_PERIOD`].
+    /// Watches session `session_id` every [`WATCH_PERIOD`], reading the
+    /// window on the main thread and the screen off it.
     pub fn start<R: Runtime>(app: &AppHandle<R>, session_id: u32) -> Self {
-        let reader = app.clone();
-        Self::with_reader(app, session_id, WATCH_PERIOD, move || {
-            read_on_main_thread(reader.clone())
-        })
+        let window = app.clone();
+        let screen = ScreenReader::default();
+        Self::with_readers(
+            app,
+            session_id,
+            WATCH_PERIOD,
+            move || read_on_main_thread(window.clone()),
+            move || {
+                let screen = screen.clone();
+                async move { screen.read().await }
+            },
+        )
     }
 
-    /// Watches session `session_id`, calling `read` every `period`; a read
-    /// that gives `None` is skipped.
-    pub fn with_reader<R, F, Read>(
+    /// Watches session `session_id`, calling `read_window` and `read_screen`
+    /// every `period`, neither waiting for the other. A window read that gives
+    /// `None` is skipped.
+    pub fn with_readers<R, W, S>(
         app: &AppHandle<R>,
         session_id: u32,
         period: Duration,
-        read: Read,
+        read_window: impl Fn() -> W + Send + Sync + 'static,
+        read_screen: impl Fn() -> S + Send + Sync + 'static,
     ) -> Self
     where
         R: Runtime,
-        F: Future<Output = Option<Option<WindowState>>> + Send + 'static,
-        Read: Fn() -> F + Send + 'static,
+        W: Future<Output = Option<Option<WindowState>>> + Send + 'static,
+        S: Future<Output = ScreenState> + Send + 'static,
     {
         let app = app.clone();
         Self(tauri::async_runtime::spawn(async move {
-            loop {
-                tokio::time::sleep(period).await;
-                if !is_watched(&app, session_id) {
-                    return;
+            let window = stop_once(&app, session_id, period, || {
+                let read = read_window();
+                async move {
+                    let gone = read.await.is_some_and(leaves_screen);
+                    gone.then_some("the window left the screen")
                 }
-                let Some(state) = read().await else {
-                    continue;
-                };
-                if leaves_screen(state) && is_watched(&app, session_id) {
-                    app.state::<DictationState>().stop(session_id);
-                    tracing::info!(
-                        session = session_id,
-                        "dictation: the window left the screen, stopping"
-                    );
-                    return;
-                }
+            });
+            let screen = stop_once(&app, session_id, period, || {
+                let read = read_screen();
+                async move { read.await.out_of_sight() }
+            });
+            tokio::select! {
+                () = window => {}
+                () = screen => {}
             }
         }))
+    }
+}
+
+/// Asks `out_of_sight` every `period` and stops session `session_id` once it
+/// names a reason. Returns then, or when the session ends.
+async fn stop_once<R: Runtime, F: Future<Output = Option<&'static str>>>(
+    app: &AppHandle<R>,
+    session_id: u32,
+    period: Duration,
+    out_of_sight: impl Fn() -> F,
+) {
+    loop {
+        tokio::time::sleep(period).await;
+        if !is_watched(app, session_id) {
+            return;
+        }
+        let Some(reason) = out_of_sight().await else {
+            continue;
+        };
+        if is_watched(app, session_id) {
+            app.state::<DictationState>().stop(session_id);
+            tracing::info!(session = session_id, "dictation: {reason}, stopping");
+            return;
+        }
     }
 }
 

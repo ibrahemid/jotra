@@ -1,16 +1,17 @@
 //! Cutting a stream of 16 kHz samples into segments at pauses.
 //!
-//! Frames are told apart as speech or not by a [`SpeechDetector`]. A segment
-//! opens on speech with the frames just before it, closes after a pause once
-//! it holds enough speech, and is cut at its quietest recent frame when it
-//! reaches the length limit. A segment with too little speech is dropped.
+//! Frames are told apart as speech or not by a [`SpeechDetector`], which can
+//! settle a frame a little after it came. A segment opens on speech with the
+//! frames just before it, closes after a pause once it holds enough speech,
+//! and is cut in its longest recent pause when it reaches the length limit. A
+//! segment with too little speech is dropped.
 
 use std::collections::VecDeque;
 
 use super::samples_for_ms;
 use super::speech::SpeechDetector;
 
-/// The hard cut looks for its quietest frame in this much recent audio.
+/// The hard cut looks for a pause in this much recent audio.
 const CUT_WINDOW_MS: u32 = 5_000;
 /// The shortest frame the segmenter works with.
 const MIN_FRAME_MS: u32 = 10;
@@ -61,7 +62,21 @@ pub struct Segment {
 struct Frame {
     samples: Vec<i16>,
     db: f32,
+    loud: bool,
     speech: bool,
+}
+
+/// Marks the loud frames among the last `earlier` of `frames` as speech.
+/// Answers how many it marked.
+fn mark_speech<'a>(frames: impl DoubleEndedIterator<Item = &'a mut Frame>, earlier: usize) -> u32 {
+    let mut marked = 0;
+    for frame in frames.rev().take(earlier) {
+        if frame.loud && !frame.speech {
+            frame.speech = true;
+            marked += 1;
+        }
+    }
+    marked
 }
 
 #[derive(Debug, Default)]
@@ -108,6 +123,9 @@ pub struct Segmenter {
     cut_window_frames: usize,
     detector: SpeechDetector,
     pending: Vec<i16>,
+    /// The frames before the next speech. Any of them may still turn out to
+    /// be speech, so it holds the pre-roll and as many as the detector looks
+    /// back on.
     pre_roll: VecDeque<Frame>,
     open: Option<OpenSegment>,
     speech_frames_total: u32,
@@ -166,19 +184,16 @@ impl Segmenter {
     /// speech frame and the tail.
     pub fn finish(mut self) -> Option<Segment> {
         let pending = std::mem::take(&mut self.pending);
-        let mut open = self.open.take()?;
+        let mut open = self.open.take();
         if !pending.is_empty() {
-            let frame = self.classify(pending);
+            let (frame, earlier) = self.classify(pending);
             if frame.speech {
-                if open.skipping {
-                    open.frames.extend(self.pre_roll.drain(..));
-                    open.skipping = false;
-                }
-                open.push_speech(frame);
-            } else if !open.skipping {
+                open = Some(self.add_speech(open, frame, earlier));
+            } else if let Some(open) = open.as_mut().filter(|open| !open.skipping) {
                 open.frames.push(frame);
             }
         }
+        let mut open = open?;
         let end = (open.last_speech + 1 + self.tail_frames).min(open.frames.len());
         open.frames.truncate(end);
         self.segment_from(open.frames)
@@ -189,38 +204,28 @@ impl Segmenter {
         self.speech_frames_total * self.params.frame_ms >= self.params.min_speech_ms.max(1)
     }
 
-    fn classify(&mut self, samples: Vec<i16>) -> Frame {
-        let (db, speech) = self.detector.classify(&samples);
-        if speech {
-            self.speech_frames_total += 1;
-        }
-        Frame {
+    /// The next frame, and how far back it makes loud frames speech.
+    fn classify(&mut self, samples: Vec<i16>) -> (Frame, usize) {
+        let heard = self.detector.classify(&samples);
+        let frame = Frame {
             samples,
-            db,
-            speech,
-        }
+            db: heard.db,
+            loud: heard.loud,
+            speech: heard.speech,
+        };
+        (frame, heard.earlier)
     }
 
     fn process(&mut self, samples: Vec<i16>, out: &mut Vec<Segment>) {
-        let frame = self.classify(samples);
-        let Some(mut open) = self.open.take() else {
-            if frame.speech {
-                let mut frames: Vec<Frame> = self.pre_roll.drain(..).collect();
-                frames.push(frame);
-                self.open = Some(OpenSegment::from_frames(frames));
-            } else {
-                self.remember(frame);
-            }
-            return;
-        };
-
-        if frame.speech {
-            if open.skipping {
-                open.frames.extend(self.pre_roll.drain(..));
-                open.skipping = false;
-            }
-            open.push_speech(frame);
+        let (frame, earlier) = self.classify(samples);
+        let open = self.open.take();
+        let open = if frame.speech {
+            self.add_speech(open, frame, earlier)
         } else {
+            let Some(mut open) = open else {
+                self.remember(frame);
+                return;
+            };
             open.silence_run += 1;
             let can_close = open.speech_frames >= self.min_close_speech_frames;
             if !can_close && open.silence_run > self.close_frames {
@@ -234,7 +239,8 @@ impl Segmenter {
                 self.close(open, out);
                 return;
             }
-        }
+            open
+        };
 
         if open.frames.len() >= self.max_frames {
             self.cut(open, out);
@@ -243,12 +249,45 @@ impl Segmenter {
         }
     }
 
-    fn remember(&mut self, frame: Frame) {
-        if self.pre_roll_frames == 0 {
-            return;
+    /// Adds a speech frame, and the speech it reveals among the `earlier`
+    /// frames before it, to the open segment or to a new one.
+    fn add_speech(
+        &mut self,
+        open: Option<OpenSegment>,
+        frame: Frame,
+        earlier: usize,
+    ) -> OpenSegment {
+        let held = self.pre_roll.len();
+        let found = mark_speech(self.pre_roll.iter_mut(), earlier);
+        let mut open = open.unwrap_or_default();
+        let found_open = mark_speech(open.frames.iter_mut(), earlier.saturating_sub(held));
+        // Speech already in the segment runs on into the frames held since.
+        if found_open == 0 {
+            self.trim_pre_roll();
         }
+        open.frames.extend(self.pre_roll.drain(..));
+        open.skipping = false;
+        open.speech_frames += found + found_open;
+        open.push_speech(frame);
+        self.speech_frames_total += found + found_open + 1;
+        open
+    }
+
+    /// Drops what the pre-roll holds from further back than it keeps before
+    /// its first speech, or before the frame about to follow it.
+    fn trim_pre_roll(&mut self) {
+        let first = self
+            .pre_roll
+            .iter()
+            .position(|frame| frame.speech)
+            .unwrap_or(self.pre_roll.len());
+        self.pre_roll
+            .drain(..first.saturating_sub(self.pre_roll_frames));
+    }
+
+    fn remember(&mut self, frame: Frame) {
         self.pre_roll.push_back(frame);
-        while self.pre_roll.len() > self.pre_roll_frames {
+        while self.pre_roll.len() > self.pre_roll_frames + self.detector.look_back() {
             self.pre_roll.pop_front();
         }
     }
@@ -263,11 +302,7 @@ impl Segmenter {
     }
 
     fn cut(&mut self, mut open: OpenSegment, out: &mut Vec<Segment>) {
-        let len = open.frames.len();
-        let start = len.saturating_sub(self.cut_window_frames).max(1);
-        let at = (start..len)
-            .min_by(|a, b| open.frames[*a].db.total_cmp(&open.frames[*b].db))
-            .unwrap_or(len);
+        let at = self.cut_point(&open.frames);
         let rest = open.frames.split_off(at);
         out.extend(self.segment_from(open.frames));
         let rest = OpenSegment::from_frames(rest);
@@ -278,6 +313,34 @@ impl Segmenter {
         } else {
             self.open = Some(rest);
         }
+    }
+
+    /// Where a full segment is cut: the middle of the longest pause in its
+    /// last frames, the later of two as long, or the quietest frame where
+    /// there is no pause.
+    fn cut_point(&self, frames: &[Frame]) -> usize {
+        let len = frames.len();
+        let start = len.saturating_sub(self.cut_window_frames).max(1);
+        // A loud frame this late may still turn out to be speech.
+        let settled = len.saturating_sub(self.detector.look_back());
+        let mut longest = start..start;
+        let mut pause = start..start;
+        for (at, frame) in frames.iter().enumerate().skip(start) {
+            if frame.speech || (frame.loud && at >= settled) {
+                pause = at + 1..at + 1;
+                continue;
+            }
+            pause.end = at + 1;
+            if pause.len() >= longest.len() {
+                longest = pause.clone();
+            }
+        }
+        if !longest.is_empty() {
+            return longest.start + longest.len() / 2;
+        }
+        (start..len)
+            .min_by(|a, b| frames[*a].db.total_cmp(&frames[*b].db))
+            .unwrap_or(len)
     }
 
     fn segment_from(&self, frames: Vec<Frame>) -> Option<Segment> {

@@ -498,6 +498,48 @@ mod tests {
 
     #[cfg(jotra_on_device_bridge)]
     #[test]
+    fn a_reserved_language_not_in_use_makes_room_for_another() {
+        use std::ffi::{c_char, CString};
+
+        extern "C" {
+            fn jotra_dictation_reservation_to_release(
+                reserved: *const *const c_char,
+                count: isize,
+                wanted: *const c_char,
+                system: *const c_char,
+            ) -> i32;
+        }
+        let release = |reserved: &[&str], wanted: &str, system: &str| {
+            let c = |text: &str| CString::new(text).unwrap();
+            let reserved: Vec<CString> = reserved.iter().map(|id| c(id)).collect();
+            let pointers: Vec<*const c_char> = reserved.iter().map(|id| id.as_ptr()).collect();
+            let (wanted, system) = (c(wanted), c(system));
+            // SAFETY: every string is live for the call, and `pointers` holds
+            // as many as it is said to.
+            unsafe {
+                jotra_dictation_reservation_to_release(
+                    pointers.as_ptr(),
+                    pointers.len() as isize,
+                    wanted.as_ptr(),
+                    system.as_ptr(),
+                )
+            }
+        };
+        let five = ["en-US", "fr-FR", "de-DE", "es-ES", "it-IT"];
+        assert_eq!(release(&five, "ja-JP", "en-US"), 1);
+        assert_eq!(release(&five, "ja-JP", "ko-KR"), 0);
+        assert_eq!(release(&five, "en-US", "fr-FR"), 2);
+        // The same language and region under another name is the same one.
+        assert_eq!(release(&["en_US", "zh-CN"], "ja-JP", "en-Latn-US"), 1);
+        assert_eq!(release(&["zh-Hans-CN", "en-US"], "zh-CN", "ja-JP"), 1);
+        // Another region is another language to the speech model.
+        assert_eq!(release(&["en-US", "en-GB"], "ja-JP", "en-US"), 1);
+        assert_eq!(release(&["en-US", "ja-JP"], "ja-JP", "en-US"), -1);
+        assert_eq!(release(&[], "ja-JP", "en-US"), -1);
+    }
+
+    #[cfg(jotra_on_device_bridge)]
+    #[test]
     fn the_bridge_reads_the_running_system() {
         use jotra_core::dictation::on_device::BRIDGE_UNSUPPORTED;
 

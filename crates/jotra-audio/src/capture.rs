@@ -1,9 +1,10 @@
 //! The default input device, read on its own thread.
 //!
-//! The device callback downmixes each buffer to mono and hands it to a
-//! bounded queue without blocking. A worker thread resamples to 16 kHz, cuts
-//! 20 ms frames and sends them on. The cpal stream stays on the thread that
-//! built it, since it cannot move between threads on every platform.
+//! The device callback copies each buffer into a bounded queue without
+//! blocking ([`ChunkFeed`]). A worker thread mixes it to mono, resamples to
+//! 16 kHz, cuts 20 ms frames and sends them on. The cpal stream stays on the
+//! thread that built it, since it cannot move between threads on every
+//! platform.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender, TrySendError};
@@ -24,6 +25,10 @@ pub const FRAME_SAMPLES: usize = samples_for_ms(FRAME_MS);
 
 /// Device buffers held while the worker is busy, about 20 s of audio.
 const QUEUE_CHUNKS: usize = 1_000;
+/// Emptied buffers kept for the device's callback to fill again.
+const SPARE_CHUNKS: usize = 8;
+/// How much audio each of them starts with room for.
+const SPARE_MS: u32 = 100;
 /// Frames held for a consumer that has not read them yet.
 const FRAME_QUEUE: usize = 1_000;
 
@@ -201,13 +206,15 @@ fn run_capture(
     }
 }
 
-type Opened = (cpal::Stream, JoinHandle<()>, Arc<AtomicU64>);
+/// A stream, the converter thread it feeds, and the count of buffers that
+/// found the converter's queue full.
+type Running<S> = (S, JoinHandle<()>, Arc<AtomicU64>);
 
 fn open_stream(
     stream_control: Sender<Control>,
     frames: tokio::sync::mpsc::Sender<AudioFrame>,
     failure: &Arc<Mutex<Option<CaptureError>>>,
-) -> Result<Opened, CaptureError> {
+) -> Result<Running<cpal::Stream>, CaptureError> {
     let host = cpal::default_host();
     let device = host
         .default_input_device()
@@ -216,7 +223,7 @@ fn open_stream(
     let format = supported.sample_format();
     check_sample_format(format)?;
     let config: StreamConfig = supported.config();
-    let converter = Converter::new(config.sample_rate, 1)?;
+    let converter = Converter::new(config.sample_rate, config.channels)?;
     tracing::info!(
         rate = config.sample_rate,
         channels = config.channels,
@@ -224,28 +231,25 @@ fn open_stream(
         "audio capture: opening the default input"
     );
 
-    let dropped = Arc::new(AtomicU64::new(0));
-    let sink = StreamSink {
-        dropped: Arc::clone(&dropped),
+    let errors = StreamErrors {
         control: stream_control,
         failure: Arc::clone(failure),
     };
-    let (stream, worker) = spawn_worker_then(converter, frames, |chunks| match format {
-        SampleFormat::I8 => build::<i8>(&device, &config, chunks, sink),
-        SampleFormat::I16 => build::<i16>(&device, &config, chunks, sink),
-        SampleFormat::I24 => build::<cpal::I24>(&device, &config, chunks, sink),
-        SampleFormat::I32 => build::<i32>(&device, &config, chunks, sink),
-        SampleFormat::I64 => build::<i64>(&device, &config, chunks, sink),
-        SampleFormat::U8 => build::<u8>(&device, &config, chunks, sink),
-        SampleFormat::U16 => build::<u16>(&device, &config, chunks, sink),
-        SampleFormat::U24 => build::<cpal::U24>(&device, &config, chunks, sink),
-        SampleFormat::U32 => build::<u32>(&device, &config, chunks, sink),
-        SampleFormat::U64 => build::<u64>(&device, &config, chunks, sink),
-        SampleFormat::F32 => build::<f32>(&device, &config, chunks, sink),
-        SampleFormat::F64 => build::<f64>(&device, &config, chunks, sink),
+    spawn_worker_then(converter, frames, |feed| match format {
+        SampleFormat::I8 => build::<i8>(&device, &config, feed, errors),
+        SampleFormat::I16 => build::<i16>(&device, &config, feed, errors),
+        SampleFormat::I24 => build::<cpal::I24>(&device, &config, feed, errors),
+        SampleFormat::I32 => build::<i32>(&device, &config, feed, errors),
+        SampleFormat::I64 => build::<i64>(&device, &config, feed, errors),
+        SampleFormat::U8 => build::<u8>(&device, &config, feed, errors),
+        SampleFormat::U16 => build::<u16>(&device, &config, feed, errors),
+        SampleFormat::U24 => build::<cpal::U24>(&device, &config, feed, errors),
+        SampleFormat::U32 => build::<u32>(&device, &config, feed, errors),
+        SampleFormat::U64 => build::<u64>(&device, &config, feed, errors),
+        SampleFormat::F32 => build::<f32>(&device, &config, feed, errors),
+        SampleFormat::F64 => build::<f64>(&device, &config, feed, errors),
         other => Err(unsupported_format(other)),
-    })?;
-    Ok((stream, worker, dropped))
+    })
 }
 
 /// Fails for a sample format this crate cannot read, before any thread starts.
@@ -271,21 +275,27 @@ fn unsupported_format(format: SampleFormat) -> CaptureError {
     CaptureError::Unsupported(format!("the input uses the {format} sample format"))
 }
 
-/// Starts the converter thread, then hands `build` the only sender of its
-/// queue. Whatever `build` does not keep is dropped when it returns, so a
-/// failed build always ends the thread before it is joined.
+/// Starts the converter thread, then hands `build` the only feed of its queue.
+/// Whatever `build` does not keep is dropped when it returns, so a failed
+/// build always ends the thread before it is joined.
 fn spawn_worker_then<S>(
     converter: Converter,
     frames: tokio::sync::mpsc::Sender<AudioFrame>,
-    build: impl FnOnce(SyncSender<Vec<f32>>) -> Result<S, CaptureError>,
-) -> Result<(S, JoinHandle<()>), CaptureError> {
-    let (chunk_tx, chunk_rx) = mpsc::sync_channel::<Vec<f32>>(QUEUE_CHUNKS);
+    build: impl FnOnce(ChunkFeed) -> Result<S, CaptureError>,
+) -> Result<Running<S>, CaptureError> {
+    let (chunks, chunk_rx) = mpsc::sync_channel::<Vec<f32>>(QUEUE_CHUNKS);
+    let (emptied, spare) = mpsc::sync_channel::<Vec<f32>>(SPARE_CHUNKS);
+    for _ in 0..SPARE_CHUNKS {
+        let _ = emptied.try_send(Vec::with_capacity(converter.input_samples(SPARE_MS)));
+    }
+    let feed = ChunkFeed::new(chunks, spare);
+    let dropped = Arc::clone(&feed.dropped);
     let worker = std::thread::Builder::new()
         .name("jotra-audio-convert".to_string())
-        .spawn(move || convert_chunks(chunk_rx, converter, frames))
+        .spawn(move || convert_chunks(chunk_rx, emptied, converter, frames))
         .map_err(|e| CaptureError::Backend(e.to_string()))?;
-    match build(chunk_tx) {
-        Ok(stream) => Ok((stream, worker)),
+    match build(feed) {
+        Ok(stream) => Ok((stream, worker, dropped)),
         Err(error) => {
             let _ = worker.join();
             Err(error)
@@ -293,9 +303,56 @@ fn spawn_worker_then<S>(
     }
 }
 
-/// What the device callbacks report to.
-struct StreamSink {
+/// The device's side of the converter's queue. It runs on the device's own
+/// thread, which may not wait: each buffer is copied into a `Vec` the
+/// converter has emptied and sent back. Nothing is allocated or freed there
+/// but for a buffer longer than [`SPARE_MS`], or when the converter is more
+/// than [`SPARE_CHUNKS`] buffers behind.
+struct ChunkFeed {
+    chunks: SyncSender<Vec<f32>>,
+    spare: Receiver<Vec<f32>>,
+    /// The `Vec` a full queue handed back.
+    kept: Option<Vec<f32>>,
     dropped: Arc<AtomicU64>,
+}
+
+impl ChunkFeed {
+    fn new(chunks: SyncSender<Vec<f32>>, spare: Receiver<Vec<f32>>) -> Self {
+        Self {
+            chunks,
+            spare,
+            kept: None,
+            dropped: Arc::new(AtomicU64::new(0)),
+        }
+    }
+
+    /// Queues one buffer of interleaved samples. One that finds the queue full
+    /// is dropped and counted.
+    fn push<T>(&mut self, data: &[T])
+    where
+        T: SizedSample,
+        f32: cpal::FromSample<T>,
+    {
+        let mut chunk = self
+            .kept
+            .take()
+            .or_else(|| self.spare.try_recv().ok())
+            .unwrap_or_default();
+        chunk.clear();
+        chunk.extend(data.iter().map(|s| s.to_sample::<f32>()));
+        match self.chunks.try_send(chunk) {
+            Ok(()) => {}
+            Err(TrySendError::Full(chunk)) => {
+                self.dropped.fetch_add(1, Ordering::Relaxed);
+                self.kept = Some(chunk);
+            }
+            Err(TrySendError::Disconnected(chunk)) => self.kept = Some(chunk),
+        }
+    }
+}
+
+/// What the device's error callback reports to.
+struct StreamErrors {
     control: Sender<Control>,
     failure: Arc<Mutex<Option<CaptureError>>>,
 }
@@ -303,32 +360,15 @@ struct StreamSink {
 fn build<T>(
     device: &cpal::Device,
     config: &StreamConfig,
-    chunks: SyncSender<Vec<f32>>,
-    sink: StreamSink,
+    mut feed: ChunkFeed,
+    errors: StreamErrors,
 ) -> Result<cpal::Stream, CaptureError>
 where
     T: SizedSample,
     f32: cpal::FromSample<T>,
 {
-    let channels = usize::from(config.channels.max(1));
-    let scale = 1.0 / channels as f32;
-    let StreamSink {
-        dropped,
-        control,
-        failure,
-    } = sink;
-    let on_data = move |data: &[T], _: &cpal::InputCallbackInfo| {
-        let mono: Vec<f32> = data
-            .chunks_exact(channels)
-            .map(|frame| frame.iter().map(|s| s.to_sample::<f32>()).sum::<f32>() * scale)
-            .collect();
-        match chunks.try_send(mono) {
-            Ok(()) | Err(TrySendError::Disconnected(_)) => {}
-            Err(TrySendError::Full(_)) => {
-                dropped.fetch_add(1, Ordering::Relaxed);
-            }
-        }
-    };
+    let StreamErrors { control, failure } = errors;
+    let on_data = move |data: &[T], _: &cpal::InputCallbackInfo| feed.push(data);
     let on_error = move |error: cpal::Error| report_stream_error(&error, &failure, &control);
     device
         .build_input_stream::<T, _, _>(*config, on_data, on_error, None)
@@ -364,6 +404,7 @@ fn record_failure(failure: &Mutex<Option<CaptureError>>, error: CaptureError) ->
 
 fn convert_chunks(
     chunks: Receiver<Vec<f32>>,
+    emptied: SyncSender<Vec<f32>>,
     mut converter: Converter,
     frames: tokio::sync::mpsc::Sender<AudioFrame>,
 ) {
@@ -376,6 +417,7 @@ fn convert_chunks(
             }
             delivered += 1;
         }
+        let _ = emptied.try_send(chunk);
     }
     let mut last = framer.push(&converter.finish());
     last.extend(framer.finish());
@@ -446,16 +488,90 @@ mod tests {
     fn a_built_stream_feeds_the_converter() {
         let (frames, mut frame_rx) = tokio::sync::mpsc::channel(FRAME_QUEUE);
         let converter = Converter::new(48_000, 1).expect("converter");
-        let (chunks, worker) =
+        let (mut feed, worker, dropped) =
             spawn_worker_then(converter, frames, Ok::<_, CaptureError>).expect("starts");
-        chunks.send(vec![0.25; 48_000]).expect("queued");
-        drop(chunks);
+        feed.push(&[0.25f32; 48_000]);
+        drop(feed);
         worker.join().expect("the converter ends");
+        assert_eq!(dropped.load(Ordering::Relaxed), 0);
         let mut samples = 0;
         while let Ok(frame) = frame_rx.try_recv() {
             samples += frame.samples.len();
         }
         assert!((15_000..=16_500).contains(&samples), "{samples} samples");
+    }
+
+    /// A feed over queues of these lengths, with the ends the converter holds.
+    #[allow(clippy::type_complexity)]
+    fn feed_over(
+        queued: usize,
+        spares: Vec<Vec<f32>>,
+    ) -> (ChunkFeed, Receiver<Vec<f32>>, SyncSender<Vec<f32>>) {
+        let (chunks, chunk_rx) = mpsc::sync_channel(queued);
+        let (emptied, spare) = mpsc::sync_channel(SPARE_CHUNKS);
+        for vec in spares {
+            emptied.try_send(vec).expect("the spares fit");
+        }
+        (ChunkFeed::new(chunks, spare), chunk_rx, emptied)
+    }
+
+    #[test]
+    fn a_buffer_the_converter_emptied_is_filled_again() {
+        let (mut feed, chunks, emptied) = feed_over(4, vec![Vec::with_capacity(4)]);
+        feed.push(&[i16::MAX, 0, i16::MIN]);
+        let first = chunks.try_recv().expect("queued");
+        assert_eq!(first.len(), 3);
+        let allocation = first.as_ptr();
+        emptied.try_send(first).expect("handed back");
+
+        feed.push(&[0i16, 0]);
+        let second = chunks.try_recv().expect("queued");
+        assert_eq!(second, [0.0, 0.0], "nothing of the first buffer is left");
+        assert_eq!(second.as_ptr(), allocation, "a new buffer was allocated");
+    }
+
+    #[test]
+    fn a_buffer_a_full_queue_refuses_is_kept_for_the_next() {
+        let (mut feed, chunks, _emptied) =
+            feed_over(1, vec![Vec::with_capacity(4), Vec::with_capacity(4)]);
+        feed.push(&[0.1f32]);
+        feed.push(&[0.2f32]);
+        assert_eq!(feed.dropped.load(Ordering::Relaxed), 1);
+        let refused = feed.kept.as_ref().map(|kept| kept.as_ptr());
+        assert!(refused.is_some(), "the refused buffer was freed");
+
+        assert_eq!(chunks.try_recv().expect("the first"), [0.1]);
+        feed.push(&[0.3f32]);
+        let next = chunks.try_recv().expect("the third");
+        assert_eq!(next, [0.3]);
+        assert_eq!(Some(next.as_ptr()), refused);
+        assert_eq!(feed.dropped.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn a_feed_with_no_spare_buffer_still_queues_the_audio() {
+        let (mut feed, chunks, _emptied) = feed_over(2, Vec::new());
+        feed.push(&[0.1f32, 0.2]);
+        assert_eq!(chunks.try_recv().expect("queued"), [0.1, 0.2]);
+    }
+
+    #[test]
+    fn the_converter_hands_back_each_buffer_it_has_emptied() {
+        let (frames, _frame_rx) = tokio::sync::mpsc::channel(FRAME_QUEUE);
+        let converter = Converter::new(16_000, 2).expect("converter");
+        let (mut feed, worker, _) =
+            spawn_worker_then(converter, frames, Ok::<_, CaptureError>).expect("starts");
+        for _ in 0..SPARE_CHUNKS {
+            feed.push(&[0.25f32; 640]);
+        }
+        for _ in 0..SPARE_CHUNKS {
+            let spare = feed.spare.recv_timeout(Duration::from_secs(10));
+            let spare = spare.expect("every buffer comes back");
+            assert_eq!(spare.len(), 640, "a buffer that was never filled");
+            assert_eq!(spare.capacity(), 3_200, "100 ms of two inputs at 16 kHz");
+        }
+        drop(feed);
+        worker.join().expect("the converter ends");
     }
 
     #[test]
