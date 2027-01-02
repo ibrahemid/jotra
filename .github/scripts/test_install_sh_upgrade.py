@@ -10,7 +10,7 @@ Each assets folder holds that release's AppImage, its .sig, SHA256SUMS.txt and
 SHA256SUMS.txt.minisig. A stub curl answers both scripts from those folders, so
 each script checks its own release's signatures with the key it carries.
 INSTALL_SH_SCRIPT runs another script in place of the repository's install.sh;
-INSTALL_SH_PUBKEY replaces the key in the copy of it that runs. Without the
+INSTALL_SH_PUBKEY replaces the keys in the copy of it that runs. Without the
 five variables the tests are skipped. Run as a script, a skipped test fails the
 run.
 """
@@ -31,7 +31,7 @@ from check_process import ImmediateTextResult, run_bounded
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 DEFAULT_SCRIPT = REPO_ROOT / "install.sh"
-KEY_LINE = re.compile(r'^MINISIGN_PUBKEY="[A-Za-z0-9+/=]+"$', re.MULTILINE)
+KEY_LINE = re.compile(r'^MINISIGN_PUBKEYS="[A-Za-z0-9+/=]+(?: [A-Za-z0-9+/=]+)*"$', re.MULTILINE)
 PREVIOUS_SCRIPT_VARIABLE = "INSTALL_SH_PREVIOUS_SCRIPT"
 PREVIOUS_ASSETS_VARIABLE = "INSTALL_SH_PREVIOUS_ASSETS"
 PREVIOUS_VERSION_VARIABLE = "INSTALL_SH_PREVIOUS_VERSION"
@@ -115,9 +115,9 @@ def asset_name(product: str, version: str) -> str:
 
 
 def with_pubkey(script: str, pubkey: str) -> str:
-    replaced, count = KEY_LINE.subn(f'MINISIGN_PUBKEY="{pubkey}"', script, count=1)
+    replaced, count = KEY_LINE.subn(f'MINISIGN_PUBKEYS="{pubkey}"', script, count=1)
     if count != 1:
-        raise InstallCheckError("the install script has no MINISIGN_PUBKEY line to replace")
+        raise InstallCheckError("the install script has no MINISIGN_PUBKEYS line to replace")
     return replaced
 
 
@@ -201,9 +201,11 @@ class ParseTests(unittest.TestCase):
         with self.assertRaises(InstallCheckError):
             parse_wrapper('#!/bin/sh\nJOTRA_GUI_BIN="/a"\n')
 
-    def test_the_key_line_is_replaced_once(self) -> None:
-        script = 'REPO="x"\nMINISIGN_PUBKEY="RWQold+/="\nother\n'
-        self.assertEqual(with_pubkey(script, "RWQnew"), 'REPO="x"\nMINISIGN_PUBKEY="RWQnew"\nother\n')
+    def test_the_listed_keys_are_replaced_with_the_one_given(self) -> None:
+        for listed in ("RWQold+/=", "RWQold+/= RWQnext+/="):
+            with self.subTest(listed=listed):
+                script = f'REPO="x"\nMINISIGN_PUBKEYS="{listed}"\nother\n'
+                self.assertEqual(with_pubkey(script, "RWQnew"), 'REPO="x"\nMINISIGN_PUBKEYS="RWQnew"\nother\n')
         with self.assertRaises(InstallCheckError):
             with_pubkey("no key here\n", "RWQnew")
 

@@ -82,7 +82,7 @@ If these filenames change, update `.github/workflows/packages.yml` and the three
 
 ## Post-release bump workflow
 
-`.github/workflows/packages.yml` fires on `release: published`. It:
+`.github/workflows/packages.yml` fires on `release: published`. A published candidate changes no package manifest: the workflow skips a pre-release, and refuses a tag that is not `v<major>.<minor>.<patch>`. For a final release it:
 
 1. Downloads the release artifacts from GitHub Releases using `gh release download`.
 2. Computes `sha256sum` for each artifact that a manifest needs.
@@ -94,7 +94,7 @@ If these filenames change, update `.github/workflows/packages.yml` and the three
 
 The PR is NOT auto-merged. A human reviews the numbers before merging. After the PR merges, each channel takes the step in the table above.
 
-The workflow also accepts `workflow_dispatch` with a `tag` input for replays and for bumping against a past release if the automatic run failed.
+The workflow also accepts `workflow_dispatch` with a `tag` input, the tag of a final release, for replays and for bumping against a past release if the automatic run failed.
 
 ## Rewrite scripts
 

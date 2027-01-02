@@ -12,7 +12,7 @@ at their release URLs until the release is published. makepkg refuses a hyphen
 in pkgver, so a candidate such as 1.1.0-1 is built as pkgver 1.1.0rc1 from the
 candidate's own assets. AUR_PKGBUILD and
 AUR_LICENSE replace the repository's PKGBUILD and LICENSE; AUR_MINISIGN_PUBKEY
-replaces the key in the new PKGBUILD only; AUR_IMAGE names the Arch image.
+replaces the keys in the new PKGBUILD only; AUR_IMAGE names the Arch image.
 Without the six variables the tests are skipped. Run as a script, a skipped
 test fails the run.
 """
@@ -47,7 +47,7 @@ PACKAGE = "writ-bin"
 OPT = "/opt/jotra"
 LEGACY_OPT = "/opt/writ"
 SOURCE_ARRAY = re.compile(r"^source=\([^)]*\)", re.MULTILINE)
-PUBKEY_LINE = re.compile(r"^_minisign_pubkey='[^']*'$", re.MULTILINE)
+PUBKEY_LINE = re.compile(r"^_minisign_pubkeys=\(([^)]*)\)$", re.MULTILINE)
 FINAL_VERSION = re.compile(r"\d+\.\d+\.\d+", re.ASCII)
 CANDIDATE_VERSION = re.compile(r"(?P<final>\d+\.\d+\.\d+)-(?P<number>\d+)", re.ASCII)
 REQUIRED = ("AUR_APPIMAGE", "AUR_APPIMAGE_SIG", "AUR_VERSION")
@@ -120,9 +120,9 @@ def localize_pkgbuild(text: str, release: Release) -> tuple[str, list[str]]:
     local = " ".join(f'"{entry.split("::", 1)[0]}"' for entry in entries)
     text = SOURCE_ARRAY.sub(lambda _: f"source=({local})", text, count=1)
     if release.pubkey:
-        text, count = PUBKEY_LINE.subn(f"_minisign_pubkey='{release.pubkey}'", text, count=1)
+        text, count = PUBKEY_LINE.subn(f"_minisign_pubkeys=('{release.pubkey}')", text, count=1)
         if count != 1:
-            raise AurCheckError("the PKGBUILD has no _minisign_pubkey line to replace")
+            raise AurCheckError("the PKGBUILD has no _minisign_pubkeys array to replace")
     return text, names
 
 
@@ -190,7 +190,7 @@ class ParseTests(unittest.TestCase):
         return Release(version, DEFAULT_PKGBUILD, appimage, signature, DEFAULT_LICENSE, pubkey)
 
     def read_with_bash(self, pkgbuild: pathlib.Path) -> list[str]:
-        script = 'source "$1"; printf "%s\\n" "$pkgver" "$_minisign_pubkey" "${source[@]}" "${sha256sums[@]}"'
+        script = 'source "$1"; printf "%s\\n" "$pkgver" "${_minisign_pubkeys[*]}" "${source[@]}" "${sha256sums[@]}"'
         result = subprocess.run(["bash", "-c", script, "bash", str(pkgbuild)], capture_output=True, text=True, check=True)
         return result.stdout.splitlines()
 
@@ -240,12 +240,24 @@ class ParseTests(unittest.TestCase):
             with self.subTest(version=version), self.assertRaises(AurCheckError):
                 get_pkgver(version)
 
-    def test_the_key_stays_when_no_override_is_given(self) -> None:
+    def test_the_keys_stay_when_no_override_is_given(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
             root = pathlib.Path(folder)
             stage_build(root / "build", self.make_release(root))
-            key = re.search(r"^_minisign_pubkey='([^']*)'$", DEFAULT_PKGBUILD.read_text(), re.MULTILINE).group(1)
-            self.assertEqual(self.read_with_bash(root / "build/PKGBUILD")[1], key)
+            listed = PUBKEY_LINE.search(DEFAULT_PKGBUILD.read_text())
+            self.assertIsNotNone(listed, f"{DEFAULT_PKGBUILD} has no _minisign_pubkeys array")
+            keys = shlex.split(listed.group(1))  # type: ignore[union-attr]
+            self.assertEqual(self.read_with_bash(root / "build/PKGBUILD")[1], " ".join(keys))
+
+    def test_an_override_replaces_every_listed_key(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            root = pathlib.Path(folder)
+            release = self.make_release(root, "RWQtestkey")
+            text = PUBKEY_LINE.sub("_minisign_pubkeys=('RWQold'\n                   'RWQnew')", DEFAULT_PKGBUILD.read_text())
+            localized, _ = localize_pkgbuild(text, release)
+            self.assertIn("\n_minisign_pubkeys=('RWQtestkey')\n", localized)
+            self.assertNotIn("RWQold", localized)
+            self.assertNotIn("RWQnew", localized)
 
     def test_a_previous_pkgbuild_keeps_its_own_file_names(self) -> None:
         text = DEFAULT_PKGBUILD.read_text().replace("_pkgname=jotra", "_pkgname=writ").replace("Jotra_", "Writ_")

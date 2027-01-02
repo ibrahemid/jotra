@@ -128,7 +128,9 @@ class ParsingTests(unittest.TestCase):
 
     def test_install_sh_embeds_the_shipped_updater_key(self) -> None:
         key = release_signing.public_key_from_config(REPO_ROOT / "src-tauri" / "tauri.conf.json")
-        self.assertIn(f'MINISIGN_PUBKEY="{key.line}"', (REPO_ROOT / "install.sh").read_text())
+        listed = re.search(r'^MINISIGN_PUBKEYS="([^"]+)"$', (REPO_ROOT / "install.sh").read_text(), re.MULTILINE)
+        self.assertIsNotNone(listed, "install.sh has no MINISIGN_PUBKEYS line")
+        self.assertIn(key.line, listed.group(1).split())  # type: ignore[union-attr]
 
     def test_the_trusted_comment_is_the_one_tauri_writes(self) -> None:
         comment = release_signing.trusted_comment("Jotra_0.6.0_amd64.deb", "0.6.0", timestamp=1791801688)
@@ -392,6 +394,32 @@ class SigningTests(unittest.TestCase):
                 self.assertEqual(result.returncode, 0, result.stderr)
                 output += result.stdout + result.stderr
         self.assertNotIn(key.password, output)
+
+
+class KeyMoveRunbookTests(unittest.TestCase):
+    """docs/RELEASING.md 1.5 on a computer whose ~/.tauri/writ.key is the old key."""
+
+    def test_the_line_for_the_key_lists_comes_from_the_new_key(self) -> None:
+        runbook = (REPO_ROOT / "docs" / "RELEASING.md").read_text()
+        steps = " ".join(runbook.split("\n### 1.5 ", 1)[1].split("\n## ", 1)[0].split())
+        generated = re.search(r"signer generate -w ~/([^`\s]+)`", steps)
+        printed = re.search(r"`(base64 --decode < [^`]+)`", steps)
+        self.assertIsNotNone(generated, "no step writes the new key to a file of its own")
+        self.assertIsNotNone(printed, "no step prints the line the lists hold")
+        new_key = generated.group(1)  # type: ignore[union-attr]
+        self.assertNotEqual(new_key, ".tauri/writ.key", "the new key replaces the one still signing")
+        with scratch() as home:
+            for key, line in ((".tauri/writ.key", "RWQold"), (new_key, "RWQnew")):
+                public = home / f"{key}.pub"
+                public.parent.mkdir(exist_ok=True)
+                public.write_text(base64.b64encode(f"untrusted comment: x\n{line}\n".encode()).decode("ascii"))
+            ran = subprocess.run(
+                ["sh", "-c", printed.group(1)],  # type: ignore[union-attr]
+                env={**os.environ, "HOME": str(home)},
+                capture_output=True,
+                text=True,
+            )
+        self.assertEqual((ran.returncode, ran.stdout), (0, "RWQnew\n"), ran.stderr)
 
 
 @requires_minisign

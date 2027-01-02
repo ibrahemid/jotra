@@ -24,17 +24,25 @@ sha256sums=('2460ca68a428babfcb70bad35b89c17d2a8df0e1777e6909b64e7584c54ea539'
             'SKIP'
             'd957c6cfd8292045eb7bc6710d60e059830bb814d29d8b096cf350f2246adaf6')
 
-# Base64-decoded from the updater pubkey at src-tauri/tauri.conf.json ("plugins.updater.pubkey").
-_minisign_pubkey='RWT2Ic6WHdF65qf9kASdZd1XZWkUJbTZGCCEcnYK5DlCSDbKNEQX/OHk'
+# The Base64-decoded updater pubkeys a release may be signed with. The one at
+# src-tauri/tauri.conf.json ("plugins.updater.pubkey") is always among them.
+_minisign_pubkeys=('RWT2Ic6WHdF65qf9kASdZd1XZWkUJbTZGCCEcnYK5DlCSDbKNEQX/OHk')
 
 prepare() {
-    base64 -d < "${srcdir}/${_pkgname}-${pkgver}.AppImage.minisign" \
-        > "${srcdir}/${_pkgname}-${pkgver}.AppImage.minisig"
-    minisign -V -P "${_minisign_pubkey}" \
-        -m "${srcdir}/${_pkgname}-${pkgver}.AppImage" \
-        -x "${srcdir}/${_pkgname}-${pkgver}.AppImage.minisig"
-    chmod +x "${srcdir}/${_pkgname}-${pkgver}.AppImage"
-    "${srcdir}/${_pkgname}-${pkgver}.AppImage" --appimage-extract >/dev/null
+    local appimage="${srcdir}/${_pkgname}-${pkgver}.AppImage" key verified=0
+    base64 -d < "${appimage}.minisign" > "${appimage}.minisig"
+    for key in "${_minisign_pubkeys[@]}"; do
+        if minisign -V -P "${key}" -m "${appimage}" -x "${appimage}.minisig"; then
+            verified=1
+            break
+        fi
+    done
+    if [ "${verified}" -eq 0 ]; then
+        echo "no key in _minisign_pubkeys verifies ${appimage##*/}" >&2
+        return 1
+    fi
+    chmod +x "${appimage}"
+    "${appimage}" --appimage-extract >/dev/null
 }
 
 package() {

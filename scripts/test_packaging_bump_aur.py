@@ -4,6 +4,7 @@ import os
 import pathlib
 import platform
 import re
+import shlex
 import shutil
 import subprocess
 import tempfile
@@ -22,6 +23,13 @@ REPO_PKGBUILD = ROOT / "packaging/aur/writ-bin/PKGBUILD"
 SHA = "a" * 64
 LICENSE_SHA = "b" * 64
 BASH = shutil.which("bash")
+
+
+def read_listed_keys(path: pathlib.Path, pattern: str) -> list[str]:
+    match = re.search(pattern, path.read_text(), re.MULTILINE)
+    if match is None:
+        raise AssertionError(f"{path.name} has no line matching {pattern}")
+    return shlex.split(match.group(1))
 
 
 class RewritePkgbuildTests(unittest.TestCase):
@@ -116,16 +124,22 @@ class RewritePkgbuildTests(unittest.TestCase):
 
 
 class PkgbuildKeyTests(unittest.TestCase):
-    def test_the_pkgbuild_checks_against_the_key_install_sh_trusts(self) -> None:
-        pkgbuild_key = re.search(r"^_minisign_pubkey='([^']+)'$", REPO_PKGBUILD.read_text(), re.MULTILINE)
-        install_key = re.search(r'^MINISIGN_PUBKEY="([^"]+)"$', (ROOT / "install.sh").read_text(), re.MULTILINE)
-        self.assertIsNotNone(pkgbuild_key)
-        self.assertIsNotNone(install_key)
-        self.assertEqual(pkgbuild_key.group(1), install_key.group(1))  # type: ignore[union-attr]
+    def test_the_pkgbuild_checks_against_the_keys_install_sh_trusts(self) -> None:
+        pkgbuild_keys = read_listed_keys(REPO_PKGBUILD, r"^_minisign_pubkeys=\(([^)]*)\)$")
+        install_keys = read_listed_keys(ROOT / "install.sh", r'^MINISIGN_PUBKEYS="([^"]+)"$')
+        self.assertTrue(pkgbuild_keys)
+        self.assertEqual(pkgbuild_keys, install_keys)
+        self.assertEqual(len(set(pkgbuild_keys)), len(pkgbuild_keys), "a key is listed twice")
 
 
+# Logs each call. With MINISIGN_ACCEPTS set, only that key passes; otherwise every
+# call exits with MINISIGN_EXIT.
 MINISIGN_STUB = """#!/bin/sh
-printf '%s\\n' "$*" > "$MINISIGN_LOG"
+printf '%s\\n' "$*" >> "$MINISIGN_LOG"
+if [ -n "${MINISIGN_ACCEPTS:-}" ]; then
+  [ "$3" = "$MINISIGN_ACCEPTS" ]
+  exit
+fi
 exit "$MINISIGN_EXIT"
 """
 
@@ -172,14 +186,17 @@ class PkgbuildFixture(unittest.TestCase):
             "MINISIGN_LOG": str(self.minisign_log),
         }
 
-    def run_function(self, name: str, minisign_exit: int = 0) -> subprocess.CompletedProcess[str]:
+    def run_function(
+        self, name: str, minisign_exit: int = 0, keys: tuple[str, ...] = (), accepted_key: str = ""
+    ) -> subprocess.CompletedProcess[str]:
+        listed = f"_minisign_pubkeys=({shlex.join(keys)}); " if keys else ""
         command = (
             f'set -e; srcdir="{self.srcdir}"; pkgdir="{self.pkgdir}"; '
-            f'source "{REPO_PKGBUILD}"; cd "$srcdir"; {name}'
+            f'source "{REPO_PKGBUILD}"; {listed}cd "$srcdir"; {name}'
         )
         return subprocess.run(
             [BASH, "-c", command],
-            env={**self.env, "MINISIGN_EXIT": str(minisign_exit)},
+            env={**self.env, "MINISIGN_EXIT": str(minisign_exit), "MINISIGN_ACCEPTS": accepted_key},
             capture_output=True,
             text=True,
         )
@@ -244,10 +261,26 @@ class PkgbuildFunctionTests(PkgbuildFixture):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertTrue((self.srcdir / "squashfs-root" / "extracted").exists())
         call = self.minisign_log.read_text()
-        key = re.search(r"^_minisign_pubkey='([^']+)'$", REPO_PKGBUILD.read_text(), re.MULTILINE).group(1)  # type: ignore[union-attr]
+        key = read_listed_keys(REPO_PKGBUILD, r"^_minisign_pubkeys=\(([^)]*)\)$")[0]
         self.assertIn(f"-V -P {key}", call)
         self.assertIn(f"-m {self.srcdir}/jotra-{self.version}.AppImage", call)
         self.assertTrue((self.srcdir / f"jotra-{self.version}.AppImage.minisig").read_text().startswith("untrusted comment:"))
+
+    def test_prepare_passes_an_appimage_the_second_listed_key_verifies(self) -> None:
+        result = self.run_function("prepare", keys=("RWQold", "RWQnew"), accepted_key="RWQnew")
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue((self.srcdir / "squashfs-root" / "extracted").exists())
+
+    def test_prepare_refuses_an_appimage_no_listed_key_verifies(self) -> None:
+        result = self.run_function("prepare", keys=("RWQold", "RWQnew"), accepted_key="RWQother")
+
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse((self.srcdir / "squashfs-root").exists())
+        self.assertIn(f"jotra-{self.version}.AppImage", result.stderr)
+        self.assertEqual(
+            re.findall(r"^-V -P (\S+)", self.minisign_log.read_text(), re.MULTILINE), ["RWQold", "RWQnew"]
+        )
 
     def test_the_command_keeps_a_gui_path_the_person_set(self) -> None:
         self.assert_gui_variable_precedence("jotra")
