@@ -382,9 +382,9 @@ pub fn resolve_proposal_path<'a>(
 /// The one attached note whose name is the `path` value exactly as written,
 /// its character references left alone.
 ///
-/// An earlier turn spells a name plainly, so a name that itself holds a
-/// reference (`a&amp;b.md`) can come back without the escape the prompt gives
-/// it, and undoing that reference names no note.
+/// A reply can write a name plainly rather than copy the escape the prompt
+/// gives it. For a name that itself holds a reference (`a&amp;b.md`), undoing
+/// that reference then names no note.
 fn shown_as_written<'a>(info: &str, context: &'a [AttachedNote]) -> Option<&'a AttachedNote> {
     let written = attribute(info, "path")?;
     one_note(context, &mut false, |note| {
