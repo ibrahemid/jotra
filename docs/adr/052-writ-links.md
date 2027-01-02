@@ -19,4 +19,4 @@ Other apps, agents and MCP answers had no way to point at a file or a line in Wr
 ## Consequences
 
 - Links work in installed builds on macOS, Windows and Linux. The `.deb` and `.rpm` entry (`src-tauri/linux/jotra.desktop`) claims both schemes with `Exec=... %U`, so a launcher hands the link over. A release AppImage writes a hidden `jotra-links.desktop` to the user's applications folder at each launch, starting the image with `%u` and claiming both schemes, and sets it as a scheme's handler through `xdg-mime` only while no program handles that scheme, so an installed package keeps its claim. A dev build registers no scheme.
-- `fuzz/fuzz_targets/writ_link_parser.rs` and a stable property test hold the grammar's invariants.
+- `fuzz/checks/jotra_link_parser.rs` holds the grammar's invariants; the fuzz target `fuzz/fuzz_targets/jotra_link_parser.rs` and the test `crates/jotra-core/tests/fuzz_checks.rs` both run it.

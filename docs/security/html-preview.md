@@ -148,8 +148,8 @@ The boundary is proven in-repo. The unit suites below run in the required CI
 checks on every PR that changes code. The engine probe runs there too, as its
 own job; it is not a required check until all three of its legs have passed.
 The URL parser's fuzz target runs locally with `cargo fuzz` on a nightly
-toolchain; no CI job runs it, and the property test below holds its
-invariants as a merge gate.
+toolchain; no CI job runs it, and the tests below run the same checks as a
+merge gate.
 
 - **A real engine enforcing it: the exfil probe.**
   `src-tauri/tests/engine_probe.rs` builds the shipped topology in a real
@@ -236,12 +236,12 @@ invariants as a merge gate.
   app subscribes; and reopens a tab whose file another program changed, and
   asks for Today's note on a changed file, both of which answer and turn the
   file's scripts off.
-- **Parser fuzzing.** `fuzz/fuzz_targets/preview_url_parser.rs` fuzzes
-  `parse` for "never panics" and "no traversal survives into an accepted
-  request." A stable-toolchain property test
-  (`crates/jotra-core/tests/preview_url_parser_property.rs`) enforces the
-  same invariants over the committed seed corpus and a generated adversarial
-  bank, so the guarantee is a green merge gate, not only a local fuzz run.
+- **Parser fuzzing.** `fuzz/checks/preview_url_parser.rs` asserts that `parse`
+  and `split_asset_request` never panic and that no traversal survives into an
+  accepted request. `fuzz/fuzz_targets/preview_url_parser.rs` fuzzes it. Two
+  tests in `crates/jotra-core/tests` run it as a merge gate: `fuzz_checks.rs`
+  over the committed seeds and `preview_url_parser_property.rs` over a generated
+  adversarial set.
 
 ## Residual risks, explicitly accepted
 
