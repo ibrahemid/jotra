@@ -1,11 +1,12 @@
 import { fileURLToPath } from "node:url";
 import { defineConfig } from "vite";
 import solidPlugin from "vite-plugin-solid";
+import { katexWoff2Fonts } from "./vite.katex-fonts.ts";
 
 export default defineConfig({
   root: fileURLToPath(new URL("./demo", import.meta.url)),
   base: "/demo/",
-  plugins: [solidPlugin()],
+  plugins: [solidPlugin(), katexWoff2Fonts()],
   server: {
     port: 1430,
     strictPort: true,
