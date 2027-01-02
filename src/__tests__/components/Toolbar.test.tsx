@@ -128,7 +128,7 @@ describe("Toolbar shape", () => {
   it("is a toolbar with a name", () => {
     const { container } = render(() => <Toolbar />);
     expect(bar(container).getAttribute("role")).toBe("toolbar");
-    expect(bar(container).getAttribute("aria-label")).toBe("File actions");
+    expect(bar(container).getAttribute("aria-label")).toBe("Main");
   });
 
   it("carries the sidebar toggle, New note, connections and search", () => {
