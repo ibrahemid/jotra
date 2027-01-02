@@ -1,6 +1,7 @@
 use jotra_core::file_ops::arg_paths_from_iter;
-use jotra_core::startup::{is_login_launch, LOGIN_LAUNCH_ARG};
+use jotra_core::startup::{args_read_in, is_login_launch, second_launch_asks, LOGIN_LAUNCH_ARG};
 use std::ffi::OsString;
+use std::path::Path;
 
 #[test]
 fn the_login_item_launch_is_recognised() {
@@ -16,6 +17,32 @@ fn an_ordinary_launch_is_not_a_login_launch() {
     assert!(!is_login_launch(Vec::<OsString>::new()));
     assert!(!is_login_launch(["/tmp/a.txt"]));
     assert!(!is_login_launch(["--login=1", "login"]));
+}
+
+#[test]
+fn a_second_launch_asks_for_the_window_unless_the_login_item_made_it() {
+    assert!(!second_launch_asks([LOGIN_LAUNCH_ARG]));
+    assert!(!second_launch_asks(["/tmp/a.txt", LOGIN_LAUNCH_ARG]));
+    assert!(second_launch_asks(Vec::<OsString>::new()));
+    assert!(second_launch_asks(["/tmp/a.txt"]));
+}
+
+#[test]
+fn a_relative_path_is_read_in_the_folder_its_launch_ran_in() {
+    let cwd = Path::new("/work/project");
+    let as_given = [
+        "/tmp/a.txt",
+        LOGIN_LAUNCH_ARG,
+        "-psn_0_12345",
+        "",
+        "file:///tmp/b.txt",
+        "jotra://open?path=c.md",
+    ];
+    assert_eq!(args_read_in(cwd, as_given.map(OsString::from)), as_given);
+    assert_eq!(
+        args_read_in(cwd, ["plan.md", "../notes", "."].map(OsString::from)),
+        [cwd.join("plan.md"), cwd.join("../notes"), cwd.join(".")]
+    );
 }
 
 #[test]

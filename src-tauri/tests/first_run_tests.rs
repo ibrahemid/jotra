@@ -2,17 +2,39 @@
 //! folder, the format the screen records, the file, the one line, and what the
 //! file's first line may do to the file's name.
 
-use std::sync::Mutex as StdMutex;
+use std::path::PathBuf;
+use std::sync::mpsc;
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::{Duration, Instant};
 
 use chrono::{DateTime, TimeZone, Utc};
+use jotra_core::buffer::document::{BufferDocument, BufferStatus};
+use jotra_core::buffer::manager::BufferManager;
 use jotra_core::config::{AppId, FileExtension, JotraConfig, SidebarSection};
-use jotra_tauri_lib::commands::buffer::save_buffer_content_inner;
+use jotra_core::events::bus::JotraEvent;
+use jotra_core::notes::containment::lookup;
+use jotra_core::notes::{name_is_taken, NAME_IS_EMPTY};
+use jotra_storage::buffer_store::{BufferStore, MovedFile};
+use jotra_storage::errors::StorageError;
+use jotra_storage::notes_index;
+use jotra_tauri_lib::commands::buffer::{
+    close_buffer_inner, close_buffers_inner, decide_create_buffer, save_buffer_content_inner,
+    save_in_turn, save_note_to_inner, CreateDecision,
+};
 #[cfg(unix)]
 use jotra_tauri_lib::commands::buffer::{ERR_FOLDER_NOT_WRITABLE, ERR_PERMISSION_DENIED};
+use jotra_tauri_lib::commands::file::open_file_from_path;
 use jotra_tauri_lib::commands::first_run::{
-    auto_retitle_note_inner, dismiss_first_run_hint_inner, first_run_state_inner, RetitleOutcome,
+    auto_retitle_note_inner, dismiss_first_run_hint_inner, first_run_state_inner,
+    name_files_left_at_quit, retitle_left_note_inner, RetitleOutcome,
 };
+use jotra_tauri_lib::commands::notes::{
+    move_notes_folder_to, new_note_in_folder_inner, new_note_inner, rename_note_inner,
+    rename_note_recording, rename_note_with_undo, todays_note_inner, use_notes_folder_at,
+};
+use jotra_tauri_lib::commands::spelling::add_ignored_word_to_state;
 use jotra_tauri_lib::first_run::{finish_first_run_inner, ERR_FIRST_FILE};
+use jotra_tauri_lib::startup::open_launch_folder;
 use jotra_tauri_lib::state::AppState;
 
 // `AppState::initialize` reads `JOTRA_DATA_DIR` and `JOTRA_NOTES_DIR`; the tests
@@ -129,6 +151,24 @@ fn a_file_minted_the_minute_before_the_check_still_carries_a_minted_name() {
         minted_stems(since, until),
         vec![stem(since), stem(since + minute), stem(until)]
     );
+}
+
+/// Opens a tab with no file yet, as New file leaves one.
+fn blank_tab(state: &AppState) -> BufferDocument {
+    let mut mgr = BufferManager::new();
+    let store = state.lock_store();
+    match decide_create_buffer(&store, &mut mgr, None).expect("a tab") {
+        CreateDecision::Reuse(doc) => doc,
+        CreateDecision::Create(doc) => {
+            store.insert(&doc).expect("its row");
+            doc
+        }
+    }
+}
+
+/// The row of `note` as it stands now.
+fn row_of(state: &AppState, note: &BufferDocument) -> BufferDocument {
+    state.lock_store().get(&note.id).expect("its row")
 }
 
 /// Every file and folder directly inside the notes folder, sorted.
@@ -268,6 +308,51 @@ fn answering_the_screen_twice_mints_one_file_and_records_one_answer() {
     assert_eq!(opened_path(&first).file_name(), Some(name.as_ref()));
 }
 
+/// The next launch asks its question again for as long as there is no config
+/// file, so a change made while the screen is up waits for the answer.
+#[test]
+fn a_change_made_before_the_answer_is_written_with_it() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let words = |state: &AppState| state.config.lock().unwrap().spelling.ignored_words.clone();
+
+    let left_unanswered = launch(dir.path());
+    add_ignored_word_to_state(&left_unanswered, "jotra".to_string()).expect("the change");
+    assert_eq!(words(&left_unanswered), ["jotra"], "the change applies");
+    assert!(!config_file(dir.path()).exists(), "nothing is written yet");
+    drop(left_unanswered);
+
+    let answered = launch(dir.path());
+    assert!(answered.first_run, "the next launch asks again");
+    add_ignored_word_to_state(&answered, "plaintext".to_string()).expect("the change");
+    finish(&answered).expect("the first launch opens a file");
+    drop(answered);
+
+    let later = launch(dir.path());
+    assert!(!later.first_run);
+    assert_eq!(words(&later), ["plaintext"]);
+}
+
+#[test]
+fn a_folder_opened_before_the_answer_is_open_after_it_and_after_a_restart() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let folder = tempfile::tempdir().expect("a folder");
+    let open = |state: &AppState| state.workspace_root.lock().unwrap().clone();
+
+    let state = launch(dir.path());
+    assert!(open_launch_folder(
+        &state,
+        Some(folder.path().to_path_buf())
+    ));
+    let opened = open(&state);
+    assert!(opened.is_some());
+    assert!(!config_file(dir.path()).exists(), "nothing is written yet");
+
+    finish(&state).expect("the first launch opens a file");
+    assert_eq!(open(&state), opened);
+    drop(state);
+    assert_eq!(open(&launch(dir.path())), opened);
+}
+
 #[test]
 fn a_run_that_could_not_record_the_answer_can_be_answered_again() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -389,6 +474,7 @@ fn the_first_launch_state_carries_the_hint_until_it_is_dismissed() {
     assert!(!before.hint_dismissed);
     assert!(["Finder", "File Explorer", "Files"].contains(&before.file_manager.as_str()));
 
+    finish(&state);
     dismiss_first_run_hint_inner(&state).expect("dismiss");
     let after = first_run_state_inner(&state).expect("first-run state");
     assert!(after.hint_dismissed, "the line does not come back");
@@ -434,6 +520,786 @@ fn a_first_line_renames_the_file_it_was_typed_in_and_keeps_its_format() {
         auto_retitle_note_inner(&state, &renamed.id).expect("retitle"),
         RetitleOutcome::Skipped
     ));
+}
+
+#[test]
+fn a_first_line_still_being_typed_leaves_the_file_its_name() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let state = launch(dir.path());
+    let since = Utc::now();
+    let note = finish(&state).expect("a file");
+
+    for so_far in ["#", "# ", "# Bud", "# Budget"] {
+        type_into(&state, &note, so_far);
+        let outcome = auto_retitle_note_inner(&state, &note.id).expect("retitle");
+        assert!(
+            matches!(outcome, RetitleOutcome::NotYet),
+            "{so_far:?}: {outcome:?}"
+        );
+    }
+    minted_file(&state, since, "txt", "a pause is not the end of the line");
+
+    type_into(&state, &note, "# Budget plan\n");
+    let outcome = auto_retitle_note_inner(&state, &note.id).expect("retitle");
+    assert!(
+        matches!(outcome, RetitleOutcome::Renamed { .. }),
+        "{outcome:?}"
+    );
+    assert_eq!(
+        notes_folder_entries(&state),
+        vec!["Budget plan.txt".to_string()]
+    );
+}
+
+#[test]
+fn a_file_of_one_line_is_named_when_its_tab_is_left() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let state = launch(dir.path());
+    let since = Utc::now();
+    let note = finish(&state).expect("a file");
+
+    type_into(&state, &note, "- ");
+    let outcome = retitle_left_note_inner(&state, &note.id).expect("retitle");
+    assert!(matches!(outcome, RetitleOutcome::NotYet), "{outcome:?}");
+    minted_file(&state, since, "txt", "a marker alone names nothing yet");
+
+    type_into(&state, &note, "- Buy milk");
+    let outcome = retitle_left_note_inner(&state, &note.id).expect("retitle");
+    assert!(
+        matches!(outcome, RetitleOutcome::Renamed { .. }),
+        "{outcome:?}"
+    );
+    assert_eq!(
+        notes_folder_entries(&state),
+        vec!["Buy milk.txt".to_string()]
+    );
+}
+
+#[test]
+fn a_first_line_is_a_title_and_the_format_stays_wherever_the_file_is() {
+    for is_folder_left in [true, false] {
+        for (line, name) in [
+            ("Call the bank.", "Call the bank.txt"),
+            ("Milk/eggs", "Milk eggs.txt"),
+            (".env", "env.txt"),
+            ("Read README.md", "Read README.md.txt"),
+        ] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let elsewhere = tempfile::tempdir().expect("another folder");
+            let state = launch(dir.path());
+            let folder = state.notes_root();
+            let note = finish(&state).expect("a file");
+            if is_folder_left {
+                use_notes_folder_at(&state, elsewhere.path()).expect("the other folder");
+            }
+
+            type_into(&state, &note, &format!("{line}\n"));
+            let outcome = auto_retitle_note_inner(&state, &note.id);
+
+            let why = format!("{line:?}, folder left: {is_folder_left}: {outcome:?}");
+            assert!(
+                matches!(outcome, Ok(RetitleOutcome::Renamed { .. })),
+                "{why}"
+            );
+            let path = opened_path(&row_of(&state, &note));
+            assert_eq!(path, folder.join(name), "{why}");
+            assert_eq!(
+                std::fs::read_to_string(&path).expect("the file"),
+                format!("{line}\n")
+            );
+        }
+    }
+}
+
+#[test]
+fn the_name_offered_for_a_file_in_the_folder_left_can_be_taken() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let elsewhere = tempfile::tempdir().expect("another folder");
+    let state = launch(dir.path());
+    let left = state.notes_root();
+    let note = finish(&state).expect("a file");
+    state.retitle_watch.changed_outside(&opened_path(&note));
+    use_notes_folder_at(&state, elsewhere.path()).expect("the other folder");
+
+    type_into(&state, &note, "Milk/eggs.\n");
+    let outcome = auto_retitle_note_inner(&state, &note.id).expect("retitle");
+
+    let RetitleOutcome::Ask { title } = outcome else {
+        panic!("a file something else has touched is asked about: {outcome:?}");
+    };
+    assert_eq!(title, "Milk eggs.txt");
+    let renamed = rename_note_inner(&state, &note.id, &title).expect("the offer is taken");
+    assert_eq!(opened_path(&renamed), left.join("Milk eggs.txt"));
+}
+
+#[test]
+fn a_file_nobody_named_takes_its_first_line_after_its_folder_moved() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let elsewhere = tempfile::tempdir().expect("another folder");
+    let state = launch(dir.path());
+    let note = finish(&state).expect("a file");
+    let closing = new_note_inner(&state).expect("another");
+    type_into(&state, &note, "Budget");
+    type_into(&state, &closing, "Buy milk");
+
+    move_notes_folder_to(&state, &elsewhere.path().join("Moved")).expect("the move");
+
+    type_into(&state, &note, "Budget\n");
+    let outcome = auto_retitle_note_inner(&state, &note.id).expect("retitle");
+    assert!(
+        matches!(outcome, RetitleOutcome::Renamed { .. }),
+        "{outcome:?}"
+    );
+    close_buffer_inner(&state, &closing.id).expect("close");
+    assert_eq!(
+        notes_folder_entries(&state),
+        vec!["Budget.txt".to_string(), "Buy milk.txt".to_string()]
+    );
+    assert_eq!(
+        opened_path(&row_of(&state, &note)),
+        state.notes_root().join("Budget.txt")
+    );
+}
+
+#[test]
+fn a_tab_nothing_was_typed_in_has_no_file_to_name() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let state = launch(dir.path());
+    let tab = blank_tab(&state);
+
+    for outcome in [
+        auto_retitle_note_inner(&state, &tab.id),
+        retitle_left_note_inner(&state, &tab.id),
+    ] {
+        let outcome = outcome.expect("nothing to read");
+        assert!(matches!(outcome, RetitleOutcome::NotYet), "{outcome:?}");
+    }
+    close_buffer_inner(&state, &tab.id).expect("close");
+    assert!(notes_folder_entries(&state).is_empty());
+}
+
+#[test]
+fn a_tab_with_no_file_gets_a_minted_one_and_then_its_first_lines_name() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let state = launch(dir.path());
+    let since = Utc::now();
+    let tab = blank_tab(&state);
+    assert!(
+        minted_stems(since, Utc::now()).contains(&tab.title),
+        "{} is no minted name",
+        tab.title
+    );
+
+    type_into(&state, &tab, "Bud");
+    let name = minted_file(&state, since, "txt", "the first save makes the file");
+    assert_eq!(
+        name,
+        format!("{}.txt", tab.title),
+        "the name the tab showed"
+    );
+    assert_eq!(row_of(&state, &tab).title, name);
+
+    type_into(&state, &tab, "Budget\n\nrent\n");
+    let outcome = auto_retitle_note_inner(&state, &tab.id).expect("retitle");
+    assert!(
+        matches!(outcome, RetitleOutcome::Renamed { .. }),
+        "{outcome:?}"
+    );
+    assert_eq!(notes_folder_entries(&state), vec!["Budget.txt".to_string()]);
+}
+
+/// The name a tab shows for `note`, whose file is plain text.
+fn shown_name(note: &BufferDocument) -> &str {
+    note.title.strip_suffix(".txt").unwrap_or(&note.title)
+}
+
+#[test]
+fn files_nobody_named_keep_clear_of_the_name_on_a_tab_with_no_file() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let state = launch(dir.path());
+    let folder = state.notes_root().join("Work");
+    std::fs::create_dir_all(&folder).expect("a folder");
+    let tab = blank_tab(&state);
+
+    let made = [
+        new_note_inner(&state),
+        new_note_inner(&state),
+        new_note_in_folder_inner(&state, &folder.to_string_lossy()),
+    ]
+    .map(|note| note.expect("a new file"));
+
+    let names = made.each_ref().map(shown_name);
+    for name in names {
+        assert!(jotra_core::notes::is_minted_stem(name), "{name}");
+        assert_ne!(name, tab.title);
+    }
+    assert_ne!(names[0], names[1]);
+
+    type_into(&state, &tab, "Budget");
+    assert_eq!(
+        opened_path(&row_of(&state, &tab)),
+        state.notes_root().join(format!("{}.txt", tab.title)),
+        "the name the tab showed"
+    );
+}
+
+/// A folder that lists nothing says which names it holds only by refusing them.
+#[cfg(unix)]
+#[test]
+fn a_file_nobody_named_keeps_clear_of_the_files_other_programs_made() {
+    use std::os::unix::fs::PermissionsExt;
+
+    for (mode, what) in [(0o755, "listed"), (0o300, "not listed")] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state = launch(dir.path());
+        let root = state.notes_root();
+        let now = Utc::now();
+        let theirs: Vec<PathBuf> = minted_stems(now, now + chrono::Duration::seconds(60))
+            .iter()
+            .flat_map(|stem| [format!("{stem}.txt"), format!("{stem}-2.txt")])
+            .map(|name| root.join(name))
+            .collect();
+        for path in &theirs {
+            std::fs::write(path, "theirs").expect("their file");
+        }
+
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(mode)).expect("chmod");
+        let made = new_note_inner(&state);
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+
+        let made = made.unwrap_or_else(|error| panic!("{what}: {error}"));
+        assert!(made.title.ends_with("-3.txt"), "{what}: {}", made.title);
+        assert_eq!(notes_folder_entries(&state).len(), theirs.len() + 1);
+        for path in &theirs {
+            assert_eq!(std::fs::read_to_string(path).expect("their file"), "theirs");
+        }
+    }
+}
+
+#[test]
+fn a_tab_with_no_file_keeps_clear_of_the_names_files_have() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let state = launch(dir.path());
+    let open = new_note_inner(&state).expect("a new file");
+    let closed = new_note_inner(&state).expect("another");
+    close_buffer_inner(&state, &closed.id).expect("close");
+
+    let tab = blank_tab(&state);
+
+    assert!(
+        jotra_core::notes::is_minted_stem(&tab.title),
+        "{}",
+        tab.title
+    );
+    for file in [&open, &closed] {
+        assert_ne!(tab.title, shown_name(file));
+    }
+    type_into(&state, &tab, "Budget");
+    assert_eq!(
+        opened_path(&row_of(&state, &tab)),
+        state.notes_root().join(format!("{}.txt", tab.title)),
+        "the name the tab showed"
+    );
+}
+
+#[test]
+fn todays_file_is_never_the_file_of_a_tab_nobody_named() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let state = launch(dir.path());
+    let tab = blank_tab(&state);
+    type_into(&state, &tab, "Budget");
+
+    let now = Utc::now();
+    let today = todays_note_inner(&state, now).expect("today's file");
+
+    let day = jotra_core::notes::date_stem(now);
+    let path = PathBuf::from(&today.path);
+    assert_eq!(
+        path.file_name(),
+        Some(format!("{day}.txt").as_ref()),
+        "the dated name"
+    );
+    assert_ne!(row_of(&state, &tab).source_path, Some(today.path));
+    assert_eq!(std::fs::read_to_string(&path).expect("today's file"), "");
+}
+
+#[test]
+fn todays_file_is_the_tab_that_holds_its_text_once_the_file_was_deleted() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let state = launch(dir.path());
+    let now = Utc::now();
+    let today = todays_note_inner(&state, now).expect("today's file");
+    let tab = today.opened.doc.expect("its tab");
+    type_into(&state, &tab, "Budget\n");
+    std::fs::remove_file(&today.path).expect("delete");
+
+    let again = todays_note_inner(&state, now).expect("today's file again");
+
+    assert_eq!(again.opened.doc.expect("a tab").id, tab.id);
+    assert_eq!(again.path, today.path);
+    assert!(
+        !PathBuf::from(&today.path).exists(),
+        "the tab asks what becomes of its file"
+    );
+}
+
+#[test]
+fn a_file_saved_under_a_chosen_name_is_shown_by_it() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let state = launch(dir.path());
+    let tab = blank_tab(&state);
+    let chosen = state.notes_root().join("Plans.md");
+
+    save_note_to_inner(&state, &tab.id, "Budget\n", &chosen.to_string_lossy()).expect("save");
+
+    assert_eq!(row_of(&state, &tab).title, "Plans.md");
+    let outcome = auto_retitle_note_inner(&state, &tab.id).expect("retitle");
+    assert!(matches!(outcome, RetitleOutcome::Skipped), "{outcome:?}");
+    assert_eq!(notes_folder_entries(&state), vec!["Plans.md".to_string()]);
+}
+
+#[test]
+fn a_tab_with_no_file_is_named_by_making_its_file() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let state = launch(dir.path());
+    let tab = blank_tab(&state);
+
+    let named = rename_note_with_undo(&state, &tab.id, "Ideas").expect("the name");
+
+    let doc = named.doc.expect("the tab's row");
+    let path = state.notes_root().join("Ideas.txt");
+    assert_eq!(doc.id, tab.id);
+    assert_eq!(doc.title, "Ideas.txt");
+    assert_eq!(opened_path(&doc), path);
+    assert_eq!(named.path, path.to_string_lossy());
+    assert_eq!(named.undo_token, None, "it had no name to go back to");
+    assert_eq!(notes_folder_entries(&state), vec!["Ideas.txt".to_string()]);
+
+    // What was typed before the name and had not been saved goes into it, and
+    // the name a person gave stays whatever the first line says.
+    type_into(&state, &tab, "Budget\n");
+    assert_eq!(
+        std::fs::read_to_string(&path).expect("the file"),
+        "Budget\n"
+    );
+    let outcome = auto_retitle_note_inner(&state, &tab.id).expect("retitle");
+    assert!(matches!(outcome, RetitleOutcome::Skipped), "{outcome:?}");
+    assert_eq!(notes_folder_entries(&state), vec!["Ideas.txt".to_string()]);
+}
+
+#[test]
+fn a_tab_with_no_file_keeps_the_format_its_name_spells() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let state = launch(dir.path());
+    let tab = blank_tab(&state);
+
+    let named = rename_note_with_undo(&state, &tab.id, " Ideas.MD ").expect("the name");
+
+    assert_eq!(named.doc.expect("its row").title, "Ideas.md");
+    assert_eq!(notes_folder_entries(&state), vec!["Ideas.md".to_string()]);
+}
+
+#[test]
+fn a_name_a_tab_with_no_file_cannot_have_makes_nothing() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let state = launch(dir.path());
+    let tab = blank_tab(&state);
+    let taken = state.notes_root().join("Ideas.txt");
+    std::fs::write(&taken, "somebody else's\n").expect("the file in the way");
+
+    for (typed, refusal) in [
+        ("  ", NAME_IS_EMPTY.to_string()),
+        ("///", NAME_IS_EMPTY.to_string()),
+        ("Ideas", name_is_taken("Ideas.txt")),
+        ("ideas.txt", name_is_taken("ideas.txt")),
+    ] {
+        let error = rename_note_with_undo(&state, &tab.id, typed).expect_err("refused");
+        assert_eq!(error, refusal, "{typed:?}");
+    }
+
+    let row = row_of(&state, &tab);
+    assert_eq!((row.source_path, row.title), (None, tab.title.clone()));
+    assert_eq!(notes_folder_entries(&state), vec!["Ideas.txt".to_string()]);
+    assert_eq!(
+        std::fs::read_to_string(&taken).expect("the file in the way"),
+        "somebody else's\n"
+    );
+}
+
+#[test]
+fn a_tab_with_no_file_cannot_take_the_name_of_a_tab_whose_file_is_gone() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let state = launch(dir.path());
+    let gone = state.notes_root().join("Gone.txt");
+    std::fs::write(&gone, "gone\n").expect("a file");
+    let on_it = open_file_from_path(&state, &gone.to_string_lossy())
+        .expect("open")
+        .doc
+        .expect("its tab");
+    std::fs::remove_file(&gone).expect("the file goes");
+    let tab = blank_tab(&state);
+
+    for typed in ["Gone", "gone.txt"] {
+        let error = rename_note_with_undo(&state, &tab.id, typed).expect_err("a tab is on it");
+        assert_eq!(
+            error, "Pick another name: \"Gone.txt\" is open in a tab.",
+            "{typed:?}"
+        );
+    }
+    assert!(notes_folder_entries(&state).is_empty());
+    let row = row_of(&state, &tab);
+    assert_eq!((row.source_path, row.title), (None, tab.title.clone()));
+
+    close_buffer_inner(&state, &on_it.id).expect("close");
+    rename_note_inner(&state, &tab.id, "Gone").expect("the name is free");
+    assert_eq!(opened_path(&row_of(&state, &tab)), gone);
+}
+
+#[test]
+fn a_file_its_tab_could_not_take_is_not_left_in_the_folder() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let state = launch(dir.path());
+    let tab = blank_tab(&state);
+
+    let refuse = |_: &BufferStore, _: &str, _: &str, _: &str, _: &MovedFile, _: &str| {
+        Err(StorageError::Consistency {
+            message: "the row cannot be written".to_string(),
+        })
+    };
+    rename_note_recording(&state, &tab.id, "Ideas", &refuse).expect_err("the row");
+    assert!(notes_folder_entries(&state).is_empty());
+    assert_eq!(row_of(&state, &tab).source_path, None);
+
+    rename_note_inner(&state, &tab.id, "Ideas").expect("the name is free");
+    assert_eq!(notes_folder_entries(&state), vec!["Ideas.txt".to_string()]);
+}
+
+#[test]
+fn a_file_made_by_naming_its_tab_is_announced_once_the_index_holds_it() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let state = launch(dir.path());
+    let tab = blank_tab(&state);
+    let heard = Arc::new(StdMutex::new(Vec::new()));
+    let (sink, index) = (Arc::clone(&heard), state.notes_index.clone());
+    state.event_bus.subscribe(move |event| {
+        if let JotraEvent::NotesIndexed { paths, .. } = event {
+            let rows = index.note_paths().expect("the index");
+            sink.lock().expect("heard").push((paths.clone(), rows));
+        }
+    });
+
+    rename_note_with_undo(&state, &tab.id, "Ideas").expect("the name");
+
+    let key = notes_index::index_key(&state.notes_root().join("Ideas.txt"));
+    let heard = heard.lock().expect("heard");
+    let [(paths, rows)] = heard.as_slice() else {
+        panic!("one new file is one announcement: {heard:?}");
+    };
+    assert_eq!(paths, &vec![key.clone()]);
+    assert!(rows.contains(&key), "{rows:?}");
+}
+
+/// Waits until `count` pieces of work want `note`'s turn, the one that has it
+/// included.
+fn wait_for_turns(state: &AppState, note: &BufferDocument, count: u64) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while state.buffer_writes.outstanding(&note.id) < count {
+        assert!(Instant::now() < deadline, "nobody asked for the turn");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+#[test]
+fn a_name_typed_while_the_first_line_is_read_stays() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let state = Arc::new(launch(dir.path()));
+    let note = finish(&state).expect("a file");
+    type_into(&state, &note, "Budget\n");
+
+    let earlier = state.buffer_writes.turn(&note.id);
+    let typed = {
+        let (state, id) = (Arc::clone(&state), note.id.clone());
+        std::thread::spawn(move || rename_note_inner(&state, &id, "Plans"))
+    };
+    wait_for_turns(&state, &note, 2);
+    let automatic = {
+        let (state, id) = (Arc::clone(&state), note.id.clone());
+        std::thread::spawn(move || auto_retitle_note_inner(&state, &id))
+    };
+    wait_for_turns(&state, &note, 3);
+    drop(earlier);
+
+    typed.join().expect("no panic").expect("the typed name");
+    let outcome = automatic.join().expect("no panic").expect("retitle");
+    assert!(matches!(outcome, RetitleOutcome::Skipped), "{outcome:?}");
+    assert_eq!(notes_folder_entries(&state), vec!["Plans.txt".to_string()]);
+}
+
+#[test]
+fn closing_a_tab_names_a_file_of_one_line() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let state = launch(dir.path());
+    let note = finish(&state).expect("a file");
+    type_into(&state, &note, "Buy milk");
+
+    close_buffer_inner(&state, &note.id).expect("close");
+
+    let row = row_of(&state, &note);
+    assert_eq!(row.status, BufferStatus::History);
+    assert_eq!(row.title, "Buy milk.txt");
+    assert_eq!(opened_path(&row), state.notes_root().join("Buy milk.txt"));
+    assert_eq!(
+        notes_folder_entries(&state),
+        vec!["Buy milk.txt".to_string()]
+    );
+    assert!(
+        state.retitle_watch.answer(&opened_path(&note)).is_none()
+            && state.retitle_watch.answer(&opened_path(&row)).is_none(),
+        "it is answered for once"
+    );
+}
+
+#[test]
+fn closing_several_tabs_names_each_file_of_one_line() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let state = launch(dir.path());
+    let first = finish(&state).expect("a file");
+    let second = new_note_inner(&state).expect("another");
+    let blank = blank_tab(&state);
+    type_into(&state, &first, "Buy milk");
+    type_into(&state, &second, "Call the bank");
+
+    let ids = [first.id.clone(), second.id.clone(), blank.id.clone()];
+    close_buffers_inner(&state, &ids).expect("close");
+
+    assert_eq!(
+        notes_folder_entries(&state),
+        vec!["Buy milk.txt".to_string(), "Call the bank.txt".to_string()]
+    );
+}
+
+#[test]
+fn quitting_names_the_files_of_one_line_still_open() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let state = launch(dir.path());
+    let first = finish(&state).expect("a file");
+    let second = new_note_inner(&state).expect("another");
+    let blank = blank_tab(&state);
+    type_into(&state, &first, "Buy milk");
+    type_into(&state, &second, "Call the bank\nbefore noon");
+
+    name_files_left_at_quit(&state);
+
+    assert_eq!(
+        notes_folder_entries(&state),
+        vec!["Buy milk.txt".to_string(), "Call the bank.txt".to_string()]
+    );
+    let row = row_of(&state, &first);
+    assert_eq!(
+        (row.status, row.title.as_str()),
+        (BufferStatus::Active, "Buy milk.txt")
+    );
+    assert_eq!(row_of(&state, &blank).source_path, None);
+}
+
+#[test]
+fn quitting_does_not_wait_for_a_save_or_a_folder_that_never_answers() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let state = Arc::new(launch(dir.path()));
+    let note = finish(&state).expect("a file");
+    type_into(&state, &note, "Buy milk");
+    let quit = |state: &Arc<AppState>| {
+        let (done, quit) = mpsc::channel();
+        let naming = {
+            let state = Arc::clone(state);
+            std::thread::spawn(move || {
+                name_files_left_at_quit(&state);
+                let _ = done.send(());
+            })
+        };
+        (quit.recv_timeout(Duration::from_secs(5)), naming)
+    };
+
+    let saving = state.buffer_writes.turn(&note.id);
+    let (answer, naming) = quit(&state);
+    drop(saving);
+    naming.join().expect("no panic");
+    assert_eq!(answer, Ok(()), "the quit waited for the save");
+
+    let silent = lookup::stop_answering(&state.notes_root());
+    let (answer, naming) = quit(&state);
+    drop(silent);
+    naming.join().expect("no panic");
+    assert_eq!(answer, Ok(()), "the quit waited for the folder");
+
+    assert_eq!(row_of(&state, &note).source_path, note.source_path);
+    name_files_left_at_quit(&state);
+    assert_eq!(row_of(&state, &note).title, "Buy milk.txt");
+}
+
+#[test]
+fn quitting_names_a_file_after_the_line_its_last_save_brings() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let state = Arc::new(launch(dir.path()));
+    let note = finish(&state).expect("a file");
+    type_into(&state, &note, "Bud");
+
+    let saving = state.buffer_writes.turn(&note.id);
+    let quitting = {
+        let state = Arc::clone(&state);
+        std::thread::spawn(move || name_files_left_at_quit(&state))
+    };
+    wait_for_turns(&state, &note, 2);
+    save_in_turn(&state, &saving, "Budget for June").expect("the save");
+    drop(saving);
+    quitting.join().expect("no panic");
+
+    assert_eq!(
+        notes_folder_entries(&state),
+        vec!["Budget for June.txt".to_string()]
+    );
+}
+
+#[test]
+fn a_file_whose_save_does_not_land_holds_up_no_other() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let state = Arc::new(launch(dir.path()));
+    let stuck = finish(&state).expect("a file");
+    let landing = new_note_inner(&state).expect("another");
+    let saved = new_note_inner(&state).expect("a third");
+    type_into(&state, &stuck, "Buy milk");
+    type_into(&state, &landing, "Bud");
+    type_into(&state, &saved, "Call the bank");
+
+    let never_lands = state.buffer_writes.turn(&stuck.id);
+    let saving = state.buffer_writes.turn(&landing.id);
+    let quitting = {
+        let state = Arc::clone(&state);
+        std::thread::spawn(move || name_files_left_at_quit(&state))
+    };
+    wait_for_turns(&state, &stuck, 2);
+    save_in_turn(&state, &saving, "Budget for June").expect("the save");
+    drop(saving);
+    quitting.join().expect("no panic");
+    drop(never_lands);
+
+    assert_eq!(row_of(&state, &stuck).source_path, stuck.source_path);
+    assert_eq!(row_of(&state, &landing).title, "Budget for June.txt");
+    assert_eq!(row_of(&state, &saved).title, "Call the bank.txt");
+}
+
+#[test]
+fn a_file_closing_cannot_name_closes_under_the_name_it_has() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let state = launch(dir.path());
+    let touched = finish(&state).expect("a file");
+    type_into(&state, &touched, "Grocery list");
+    state.retitle_watch.changed_outside(&opened_path(&touched));
+    let unnameable = new_note_inner(&state).expect("another");
+    type_into(&state, &unnameable, "Buy milk");
+    std::fs::write(state.notes_root().join("Buy milk.txt"), "theirs\n").expect("in the way");
+
+    for note in [&touched, &unnameable] {
+        close_buffer_inner(&state, &note.id).expect("close");
+        let row = row_of(&state, note);
+        assert_eq!(row.status, BufferStatus::History);
+        assert_eq!(row.source_path, note.source_path);
+        assert!(opened_path(&row).is_file());
+    }
+}
+
+#[test]
+fn a_tab_closes_without_waiting_for_a_file_that_does_not_answer() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let state = Arc::new(launch(dir.path()));
+    let note = finish(&state).expect("a file");
+    type_into(&state, &note, "Buy milk");
+
+    let silent = lookup::stop_answering(&state.notes_root());
+    let (done, closed) = mpsc::channel();
+    let closing = {
+        let (state, id) = (Arc::clone(&state), note.id.clone());
+        std::thread::spawn(move || {
+            let _ = done.send(close_buffer_inner(&state, &id));
+        })
+    };
+    let answer = closed.recv_timeout(Duration::from_secs(5));
+    drop(silent);
+    closing.join().expect("no panic");
+
+    assert_eq!(answer, Ok(Ok(())), "the close waited for the folder");
+    assert_eq!(row_of(&state, &note).status, BufferStatus::History);
+}
+
+#[test]
+fn a_first_save_under_way_when_the_folder_changes_keeps_its_file() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let elsewhere = tempfile::tempdir().expect("another folder");
+    let state = Arc::new(launch(dir.path()));
+    let left = state.notes_root();
+    let tab = blank_tab(&state);
+
+    let silent = lookup::stop_answering(&left);
+    let saving = {
+        let (state, id) = (Arc::clone(&state), tab.id.clone());
+        std::thread::spawn(move || save_buffer_content_inner(&state, &id, "first\n"))
+    };
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while silent.waiting() == 0 {
+        assert!(
+            Instant::now() < deadline,
+            "the save never listed the folder"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    use_notes_folder_at(&state, elsewhere.path()).expect("the other folder");
+    drop(silent);
+
+    saving
+        .join()
+        .expect("no panic")
+        .expect("the save under way lands");
+    let path = opened_path(&row_of(&state, &tab));
+    assert!(path.starts_with(&left), "{} is not there", path.display());
+    type_into(&state, &tab, "second\n");
+    assert_eq!(
+        std::fs::read_to_string(&path).expect("its file"),
+        "second\n"
+    );
+    assert!(notes_folder_entries(&state).is_empty());
+}
+
+/// The folder takes files and lists none, so the first save tries a name that
+/// is another program's file.
+#[cfg(unix)]
+#[test]
+fn a_name_another_program_has_gives_no_permission_to_write_its_file() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let state = launch(dir.path());
+    let root = state.notes_root();
+    let tab = blank_tab(&state);
+    let theirs = root.join(format!("{}.txt", tab.title));
+    std::fs::write(&theirs, "theirs").expect("their file");
+
+    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o300)).expect("unlisted");
+    let saved = save_buffer_content_inner(&state, &tab.id, "ours");
+    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o755)).expect("listed");
+
+    saved.expect("the save lands");
+    assert_eq!(
+        std::fs::read_to_string(&theirs).expect("their file"),
+        "theirs"
+    );
+    let ours = opened_path(&row_of(&state, &tab));
+    assert_ne!(ours, theirs);
+    let may_write = |path: &std::path::Path| {
+        state
+            .authorized_paths
+            .is_blessed_source(&path.to_string_lossy())
+    };
+    assert!(may_write(&ours) && !may_write(&theirs));
 }
 
 #[test]

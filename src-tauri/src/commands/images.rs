@@ -4,13 +4,15 @@
 //! only as the Markdown that refers to it. Each file is typed by its leading
 //! bytes, capped, and either referred to where it is (inside the note's
 //! folder) or copied into the configured image folder through the atomic
-//! write, stamped for the watcher first.
+//! write, stamped for the watcher first. The copies of a tab that closed
+//! meanwhile are removed again.
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 
 use chrono::NaiveDateTime;
-use jotra_core::buffer::BufferStatus;
+use jotra_core::buffer::{BufferDocument, BufferStatus};
 use jotra_core::config::ImageFolder;
 use jotra_core::notes::image_import::{
     check_image_head, check_image_size, clipboard_image_name, image_destination,
@@ -18,7 +20,10 @@ use jotra_core::notes::image_import::{
     saved_image_reference, ImageImportError, ImagePlacement, IMAGE_MAX_BYTES, IMAGE_MAX_MB,
 };
 use jotra_core::preview::protocol::SNIFF_BYTES;
-use jotra_storage::image_store::{make_folder_within, save_image, ImageSaveError};
+use jotra_core::serial::{KeyedQueue, Turn};
+use jotra_storage::image_store::{
+    make_folder_within, missing_folders, save_image, take_back_images, ImageSaveError, WrittenImage,
+};
 use jotra_storage::paths::strip_verbatim_prefix;
 use serde::Serialize;
 use tauri::{AppHandle, Runtime};
@@ -38,6 +43,11 @@ const JPEG_QUALITY: u8 = 90;
 
 /// What a refusal calls a clipboard picture, which has no name of its own.
 const COPIED_PICTURE: &str = "the copied picture";
+
+/// One import at a time in each image folder. An import refers to a file that
+/// already holds its picture, and the one that wrote the file takes it back when
+/// its tab has closed, so the next waits until it is known which files stay.
+static IMPORTS: LazyLock<KeyedQueue> = LazyLock::new(KeyedQueue::new);
 
 /// What the system clipboard holds, in the order a paste looks for it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -352,16 +362,15 @@ pub fn paste_clipboard_images_inner(
             let Some(note) = note_target(state, buffer_id)? else {
                 return Ok(no_file_on_disk());
             };
-            let mut taken = Vec::new();
-            let mut notices = Vec::new();
+            let _folder = note.take_turn();
+            let mut taken = Taken::default();
             for file in &images {
-                match import_image_file(state, &note, file) {
-                    Ok(reference) => taken.push(reference),
-                    Err(err) => notices.push(err.to_string()),
-                }
+                taken.add(import_image_file(state, &note, file));
             }
-            notices.extend(not_images_notice(copied - images.len()));
-            Ok(paste_answer(buffer_id, taken, notices))
+            taken
+                .notices
+                .extend(not_images_notice(copied - images.len()));
+            paste_answer(state, buffer_id, taken)
         }
         ClipboardContents::Image(picture) => {
             let Some(note) = note_target(state, buffer_id)? else {
@@ -381,20 +390,18 @@ pub fn paste_clipboard_images_inner(
                             }
                         }
                     };
-                    return Ok(paste_answer(
-                        buffer_id,
-                        Vec::new(),
-                        vec![refusal.to_string()],
-                    ));
+                    let refused = Taken {
+                        notices: vec![refusal.to_string()],
+                        ..Taken::default()
+                    };
+                    return paste_answer(state, buffer_id, refused);
                 }
             };
             let name = clipboard_image_name(&note.stem, now, encoded.extension);
-            Ok(
-                match import_image_bytes(state, &note, &name, &encoded.bytes) {
-                    Ok(reference) => paste_answer(buffer_id, vec![reference], Vec::new()),
-                    Err(err) => paste_answer(buffer_id, Vec::new(), vec![err.to_string()]),
-                },
-            )
+            let _folder = note.take_turn();
+            let mut taken = Taken::default();
+            taken.add(import_image_bytes(state, &note, &name, &encoded.bytes));
+            paste_answer(state, buffer_id, taken)
         }
     }
 }
@@ -423,29 +430,28 @@ pub fn import_dropped_images_inner(
         return Ok(result);
     }
     let note = note_target(state, buffer_id)?;
-    let mut taken = Vec::new();
+    let _folder = note.as_ref().map(NoteTarget::take_turn);
+    let mut taken = Taken::default();
     for path in images {
         state.authorized_paths.consume_for_open(path);
-        let Some(note) = note.as_ref() else {
-            continue;
-        };
-        match import_image_file(state, note, Path::new(path)) {
-            Ok(reference) => taken.push(reference),
-            Err(err) => result.notices.push(err.to_string()),
+        if let Some(note) = note.as_ref() {
+            taken.add(import_image_file(state, note, Path::new(path)));
         }
     }
     if note.is_none() {
-        result
+        taken
             .notices
             .push(ImageImportError::NoFileOnDisk.to_string());
     }
+    let taken = taken.for_tab(state, buffer_id)?;
     info!(
         buffer_id,
-        taken = taken.len(),
+        taken = taken.references.len(),
         others = result.others.len(),
         "images dropped"
     );
-    result.markdown = references_markdown(&taken);
+    result.markdown = references_markdown(&taken.references);
+    result.notices = taken.notices;
     Ok(result)
 }
 
@@ -456,13 +462,82 @@ struct NoteTarget {
     folder: ImageFolder,
 }
 
+impl NoteTarget {
+    /// Waits for the imports before this one in the same image folder.
+    fn take_turn(&self) -> Turn {
+        IMPORTS.turn(&image_destination(&self.dir, &self.folder).to_string_lossy())
+    }
+}
+
+/// An image an import refers to, and what it put on disk for it.
+struct TakenImage {
+    reference: String,
+    /// The file, when the import wrote one.
+    written: Option<WrittenImage>,
+    /// The folders it made on the way there, innermost first.
+    folders: Vec<PathBuf>,
+}
+
+/// What an import has of the images it was given, in their order.
+#[derive(Default)]
+struct Taken {
+    references: Vec<String>,
+    /// One message per image not taken.
+    notices: Vec<String>,
+    written: Vec<WrittenImage>,
+    /// The folders made, innermost first.
+    folders: Vec<PathBuf>,
+}
+
+impl Taken {
+    fn add(&mut self, image: Result<TakenImage, ImageImportError>) {
+        match image {
+            Ok(image) => {
+                self.references.push(image.reference);
+                self.written.extend(image.written);
+                self.folders.extend(image.folders);
+            }
+            Err(err) => self.notices.push(err.to_string()),
+        }
+    }
+
+    /// What tab `buffer_id` is answered. One that closed while its images were
+    /// copied gets no references, and nothing it will never refer to stays on
+    /// disk.
+    fn for_tab(self, state: &AppState, buffer_id: &str) -> Result<Self, String> {
+        if self.references.is_empty() {
+            return Ok(self);
+        }
+        let is_open = open_row(state, buffer_id).map(|row| row.is_some());
+        if is_open != Ok(true) {
+            take_back_images(&self.written, &self.folders, ignore_unstamper(state));
+        }
+        if is_open? {
+            return Ok(self);
+        }
+        let notice = match self.references.len() {
+            1 => "The tab closed before the image was added",
+            _ => "The tab closed before the images were added",
+        };
+        Ok(Self {
+            notices: vec![notice.to_string()],
+            ..Self::default()
+        })
+    }
+}
+
+/// The row of `buffer_id` while that is an open tab.
+fn open_row(state: &AppState, buffer_id: &str) -> Result<Option<BufferDocument>, String> {
+    let row = state
+        .lock_store()
+        .find(buffer_id)
+        .map_err(|e| e.to_string())?;
+    Ok(row.filter(|row| row.status == BufferStatus::Active))
+}
+
 /// The note `buffer_id` is, or `None` for a tab with no file on disk.
 fn note_target(state: &AppState, buffer_id: &str) -> Result<Option<NoteTarget>, String> {
-    let row = {
-        let store = state.lock_store();
-        store.find(buffer_id).map_err(|e| e.to_string())?
-    };
-    let Some(row) = row.filter(|row| row.status == BufferStatus::Active) else {
+    let Some(row) = open_row(state, buffer_id)? else {
         warn!(buffer_id, "image import for a tab that is not open");
         return Err(ERR_TAB_NOT_OPEN.to_string());
     };
@@ -491,21 +566,30 @@ fn no_file_on_disk() -> ClipboardPasteResult {
     }
 }
 
-fn paste_answer(buffer_id: &str, taken: Vec<String>, notices: Vec<String>) -> ClipboardPasteResult {
+fn paste_answer(
+    state: &AppState,
+    buffer_id: &str,
+    taken: Taken,
+) -> Result<ClipboardPasteResult, String> {
+    let Taken {
+        references,
+        notices,
+        ..
+    } = taken.for_tab(state, buffer_id)?;
     info!(
         buffer_id,
-        taken = taken.len(),
+        taken = references.len(),
         not_taken = notices.len(),
         "images pasted"
     );
-    if taken.is_empty() {
+    Ok(if references.is_empty() {
         ClipboardPasteResult::Refused { notices }
     } else {
         ClipboardPasteResult::Inserted {
-            markdown: references_markdown(&taken),
+            markdown: references_markdown(&references),
             notices,
         }
-    }
+    })
 }
 
 fn references_markdown(references: &[String]) -> String {
@@ -543,7 +627,7 @@ fn import_image_file(
     state: &AppState,
     note: &NoteTarget,
     file: &Path,
-) -> Result<String, ImageImportError> {
+) -> Result<TakenImage, ImageImportError> {
     let name = display_name(file);
     let unreadable = || ImageImportError::Unreadable { name: name.clone() };
     let metadata = std::fs::metadata(file).map_err(|_| unreadable())?;
@@ -552,7 +636,11 @@ fn import_image_file(
     let mime = check_image_head(&name, &head)?;
     let file = canonical(file).ok_or_else(unreadable)?;
     match place_image_file(&note.dir, &note.folder, &file, mime) {
-        ImagePlacement::InPlace { reference } => Ok(reference),
+        ImagePlacement::InPlace { reference } => Ok(TakenImage {
+            reference,
+            written: None,
+            folders: Vec::new(),
+        }),
         ImagePlacement::Copy {
             name: copy_name, ..
         } => {
@@ -570,7 +658,7 @@ fn import_image_bytes(
     note: &NoteTarget,
     name: &str,
     bytes: &[u8],
-) -> Result<String, ImageImportError> {
+) -> Result<TakenImage, ImageImportError> {
     check_image_size(name, bytes.len() as u64)?;
     check_image_head(name, bytes)?;
     save_into_folder(state, note, name, bytes)
@@ -581,8 +669,9 @@ fn save_into_folder(
     note: &NoteTarget,
     name: &str,
     bytes: &[u8],
-) -> Result<String, ImageImportError> {
+) -> Result<TakenImage, ImageImportError> {
     let destination = image_destination(&note.dir, &note.folder);
+    let folders = missing_folders(&note.dir, &destination);
     let stamp = ignore_stamper(state);
     let unstamp = ignore_unstamper(state);
     let saved = make_folder_within(&note.dir, &destination).and_then(|resolved| {
@@ -595,7 +684,11 @@ fn save_into_folder(
         )
     });
     match saved {
-        Ok(saved) => Ok(saved_image_reference(&note.folder, saved.name())),
+        Ok(saved) => Ok(TakenImage {
+            reference: saved_image_reference(&note.folder, saved.name()),
+            written: saved.written(),
+            folders,
+        }),
         Err(error) => {
             let folder = image_folder_label(&note.folder);
             warn!(%error, folder = %folder, "image could not be saved");

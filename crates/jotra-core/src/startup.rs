@@ -7,8 +7,10 @@
 //! supplies the facts (the error text, the timestamp, the candidate
 //! directories) and performs the I/O.
 
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, PoisonError};
 
 use chrono::{DateTime, Utc};
 
@@ -28,6 +30,11 @@ pub enum StartupStage {
     DataDirectoryLocation,
     /// Opening the data directory, database, and settings.
     AppState,
+    /// Opening a database that a newer Jotra has written to, which this one
+    /// cannot read.
+    NewerDatabase,
+    /// Opening the notes folder, with no other one left to use.
+    NotesFolder,
     /// Creating the window and the system web view it draws with.
     Window,
 }
@@ -39,6 +46,8 @@ impl StartupStage {
             StartupStage::DataDirectory => "resolving the data directory",
             StartupStage::DataDirectoryLocation => "checking where Jotra keeps its data",
             StartupStage::AppState => "opening the data directory, database and settings",
+            StartupStage::NewerDatabase => "opening a database that a newer Jotra wrote",
+            StartupStage::NotesFolder => "opening the folder for your files",
             StartupStage::Window => "opening the window and its web view",
         }
     }
@@ -57,6 +66,13 @@ impl StartupStage {
                 "Jotra keeps its settings and database in that directory. Make it readable \
                  and writable, or set JOTRA_DATA_DIR to another directory, then start Jotra \
                  again."
+            }
+            StartupStage::NewerDatabase => {
+                "Install the latest version of Jotra, then start it again."
+            }
+            StartupStage::NotesFolder => {
+                "Jotra keeps your files in that folder. Make it a folder Jotra can write to, or \
+                 set JOTRA_NOTES_DIR to another one, then start Jotra again."
             }
             StartupStage::Window => {
                 "Jotra draws its window with the system web view. On Windows, install or repair \
@@ -94,6 +110,38 @@ impl StartupFailure {
             path,
             timestamp: timestamp.into(),
         }
+    }
+
+    /// What to report when `error` kept the app's state from opening, with
+    /// Jotra's data in `data_dir`.
+    pub fn of_app_state(
+        error: &(dyn std::error::Error + 'static),
+        data_dir: &Path,
+        timestamp: impl Into<String>,
+    ) -> Self {
+        if let Some(unusable) = error.downcast_ref::<NotesFolderUnusable>() {
+            return Self::new(
+                StartupStage::NotesFolder,
+                unusable.reason.as_str(),
+                Some(unusable.folder.clone()),
+                timestamp,
+            );
+        }
+        // A refusal from the data-folder guard is about where the folder is, and
+        // one of a database about its version. Permissions change neither.
+        let stage = if error.is::<DataDirRefused>() {
+            StartupStage::DataDirectoryLocation
+        } else if error.is::<DatabaseTooNew>() {
+            StartupStage::NewerDatabase
+        } else {
+            StartupStage::AppState
+        };
+        Self::new(
+            stage,
+            error.to_string(),
+            Some(data_dir.to_path_buf()),
+            timestamp,
+        )
     }
 
     /// File name for the report: `jotra-crash-<timestamp>.txt`.
@@ -252,6 +300,23 @@ pub enum DataDirVerdict {
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("{}", data_dir_refusal_message(.0))]
 pub struct DataDirRefused(pub DataDirVerdict);
+
+/// A launch stopped by a database that a newer Jotra has written to, in the
+/// words of the store that refused it.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("{0}")]
+pub struct DatabaseTooNew(pub String);
+
+/// A launch without a notes folder: no folder Jotra could use in its place is
+/// left.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("{}: {reason}", .folder.display())]
+pub struct NotesFolderUnusable {
+    /// The last folder asked for.
+    pub folder: PathBuf,
+    /// Why it cannot be used.
+    pub reason: String,
+}
 
 /// Whether `platform`'s default filesystem treats two spellings that differ
 /// only in case as one name.
@@ -548,7 +613,8 @@ pub fn is_first_run(config_exists: bool) -> bool {
 /// The argument the login item starts Jotra with.
 ///
 /// A launch carrying it keeps its window hidden: the window chord, the Dock
-/// and a second launch each show it, and nothing else does.
+/// and a second launch each show it, and nothing else does. One that finds
+/// Jotra running asks it for nothing ([`second_launch_asks`]).
 pub const LOGIN_LAUNCH_ARG: &str = "--login";
 
 /// The file stem of the app binary a login item starts.
@@ -562,6 +628,121 @@ where
 {
     args.into_iter()
         .any(|arg| arg.as_ref() == OsStr::new(LOGIN_LAUNCH_ARG))
+}
+
+/// Whether a launch with `args` that finds Jotra running asks it to open what
+/// it was given and to show its window. The login item's asks for neither.
+pub fn second_launch_asks<I, S>(args: I) -> bool
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+{
+    !is_login_launch(args)
+}
+
+/// `args` with each path among them joined to `cwd`, the folder their launch
+/// ran in. A flag and a URI stay as they came.
+pub fn args_read_in<I>(cwd: &Path, args: I) -> Vec<OsString>
+where
+    I: IntoIterator<Item = OsString>,
+{
+    let is_path = |arg: &OsStr| {
+        let text = arg.to_string_lossy();
+        !(text.is_empty() || text.starts_with('-') || text.contains("://"))
+    };
+    args.into_iter()
+        .map(|arg| {
+            if is_path(&arg) {
+                cwd.join(arg).into_os_string()
+            } else {
+                arg
+            }
+        })
+        .collect()
+}
+
+/// The folders asked for from outside the window, by a launch, a `jotra`
+/// command or the system, in the order they were asked for.
+///
+/// A folder opens once its disk has answered, so one that was asked for first
+/// can be ready last. It stays closed then: the folder asked for last is the one
+/// to stay open, and what a person opened or closed since is left as it is.
+#[derive(Debug, Default)]
+pub struct FolderAsks {
+    /// The next place in the order. An opening takes one too, which tells the
+    /// asks made before it from the ones made after.
+    next: AtomicU64,
+    /// The last folder an ask opened. Held while one opens, so they take turns.
+    last: Mutex<Option<OpenedFolder>>,
+}
+
+/// One folder asked for, with what was open at that moment.
+#[derive(Debug, Clone)]
+pub struct FolderAsk {
+    place: u64,
+    was_open: Option<PathBuf>,
+}
+
+/// A folder an ask opened.
+#[derive(Debug)]
+struct OpenedFolder {
+    /// The place of the ask.
+    asked_at: u64,
+    /// The place the opening took.
+    opened_at: u64,
+    folder: PathBuf,
+}
+
+impl FolderAsks {
+    /// Takes the next place for a folder that is asked for now. `open` answers
+    /// which folder is open.
+    pub fn ask(&self, open: impl FnOnce() -> Option<PathBuf>) -> FolderAsk {
+        // The place first: a folder opened between the two is then one opened
+        // after it, by an earlier ask.
+        let place = self.take_place();
+        FolderAsk {
+            place,
+            was_open: open(),
+        }
+    }
+
+    /// Has `open_it` open the folder of `ask` and answers what came of it, or
+    /// `None` with nothing opened when that was decided since: by an ask made
+    /// later, or by a person, who left another folder `open` than the asks did.
+    pub fn open_in_turn<T, E>(
+        &self,
+        ask: &FolderAsk,
+        open: impl FnOnce() -> Option<PathBuf>,
+        open_it: impl FnOnce() -> Result<T, E>,
+    ) -> Option<Result<T, E>>
+    where
+        T: AsRef<Path>,
+    {
+        let mut last = self.last.lock().unwrap_or_else(PoisonError::into_inner);
+        if last.as_ref().is_some_and(|last| last.asked_at >= ask.place) {
+            return None;
+        }
+        let left_open = match last.as_ref() {
+            Some(earlier) if earlier.opened_at > ask.place => Some(&earlier.folder),
+            _ => ask.was_open.as_ref(),
+        };
+        if open().as_ref() != left_open {
+            return None;
+        }
+        let opened = open_it();
+        if let Ok(folder) = &opened {
+            *last = Some(OpenedFolder {
+                asked_at: ask.place,
+                opened_at: self.take_place(),
+                folder: folder.as_ref().to_path_buf(),
+            });
+        }
+        Some(opened)
+    }
+
+    fn take_place(&self) -> u64 {
+        self.next.fetch_add(1, Ordering::SeqCst)
+    }
 }
 
 /// Whether a login item's command line, as the OS stores it, passes
@@ -616,10 +797,11 @@ pub fn dated_note_names(now: DateTime<Utc>, configured: FileExtension) -> [Strin
 /// wikilink, because a link points at another note rather than naming this
 /// one; a line that only mentions a link on its way past is still a title.
 /// Both are common first keystrokes for somebody arriving from Obsidian,
-/// and this rename is not asked for, so an unclear line keeps the date.
+/// and this rename is not asked for, so an unclear line leaves the name
+/// alone.
 ///
 /// What survives is still a title and not a filename — sanitising it is
-/// [`crate::notes::note_file_stem`]'s job, at the rename.
+/// [`crate::notes::first_line_file_name`]'s job, at the rename.
 pub fn first_line_title(content: &str) -> Option<&str> {
     let first = content.lines().next().unwrap_or_default().trim();
     if first == "---" {
@@ -763,6 +945,60 @@ mod tests {
     }
 
     #[test]
+    fn a_notes_folder_that_cannot_be_used_is_the_one_the_report_names() {
+        let error = NotesFolderUnusable {
+            folder: PathBuf::from("/home/user/Jotra"),
+            reason: "Permission denied (os error 13)".to_string(),
+        };
+
+        let failure =
+            StartupFailure::of_app_state(&error, Path::new("/home/user/.jotra"), "20260901-101500");
+
+        let dialog = format_failure_dialog(&failure, None);
+        assert!(dialog.starts_with(
+            "Step: opening the folder for your files\n\
+             Path: /home/user/Jotra\n\
+             Error: Permission denied (os error 13)\n"
+        ));
+        assert!(dialog.contains("set JOTRA_NOTES_DIR to another one"));
+    }
+
+    #[test]
+    fn a_state_that_did_not_open_is_told_by_what_stopped_it() {
+        let data_dir = Path::new("/home/user/Dropbox/.jotra");
+        let refused = DataDirRefused(DataDirVerdict::InsideSyncProvider {
+            provider: SyncProvider::Dropbox,
+            root: PathBuf::from("/home/user/Dropbox"),
+        });
+        let locked = std::io::Error::other("the database is locked");
+        let stopped: [(&(dyn std::error::Error + 'static), StartupStage); 2] = [
+            (&refused, StartupStage::DataDirectoryLocation),
+            (&locked, StartupStage::AppState),
+        ];
+
+        for (error, stage) in stopped {
+            let failure = StartupFailure::of_app_state(error, data_dir, "20260901-101500");
+            assert_eq!(failure.stage, stage);
+            assert_eq!(failure.path.as_deref(), Some(data_dir));
+            assert_eq!(failure.error, error.to_string());
+        }
+    }
+
+    #[test]
+    fn a_database_from_a_newer_jotra_asks_for_that_jotra_and_not_for_permissions() {
+        let newer = DatabaseTooNew("database schema version 60 is newer".to_string());
+        let data_dir = Path::new("/home/user/.jotra");
+
+        let failure = StartupFailure::of_app_state(&newer, data_dir, "20260901-101500");
+
+        assert_eq!(failure.stage, StartupStage::NewerDatabase);
+        let body = format_failure_dialog(&failure, None);
+        assert!(body.contains("Step: opening a database that a newer Jotra wrote"));
+        assert!(body.contains("Install the latest version of Jotra"));
+        assert!(!body.contains("readable and writable"), "{body}");
+    }
+
+    #[test]
     fn report_states_where_it_was_written() {
         let report = format_failure_report(&failure(), Some(Path::new("/tmp/jotra-crash-1.txt")));
         assert!(report.contains("Report file: /tmp/jotra-crash-1.txt"));
@@ -826,6 +1062,97 @@ mod tests {
         assert_eq!(file_manager_name(Platform::Macos), "Finder");
         assert_eq!(file_manager_name(Platform::Windows), "File Explorer");
         assert_eq!(file_manager_name(Platform::Linux), "Files");
+    }
+
+    /// The folder that is open, and the asks for others.
+    #[derive(Default)]
+    struct Folders {
+        asks: FolderAsks,
+        open: std::cell::RefCell<Option<PathBuf>>,
+    }
+
+    impl Folders {
+        fn now(&self) -> Option<PathBuf> {
+            self.open.borrow().clone()
+        }
+
+        fn ask(&self) -> FolderAsk {
+            self.asks.ask(|| self.now())
+        }
+
+        /// Whether `folder` opens once its disk has answered `ask`.
+        fn answers(&self, ask: &FolderAsk, folder: &str) -> bool {
+            let open_it = || {
+                self.by_hand(Some(folder));
+                Ok::<_, ()>(folder)
+            };
+            self.asks
+                .open_in_turn(ask, || self.now(), open_it)
+                .is_some()
+        }
+
+        fn by_hand(&self, folder: Option<&str>) {
+            *self.open.borrow_mut() = folder.map(PathBuf::from);
+        }
+    }
+
+    #[test]
+    fn the_folder_asked_for_last_stays_open_whichever_disk_answers_first() {
+        let folders = Folders::default();
+        folders.by_hand(Some("/saved"));
+        let [first, second, third] = [folders.ask(), folders.ask(), folders.ask()];
+
+        assert!(folders.answers(&second, "/second"));
+        assert!(!folders.answers(&first, "/first"));
+        assert!(folders.answers(&third, "/third"));
+        assert_eq!(folders.now(), Some("/third".into()));
+
+        assert!(!folders.answers(&third, "/third"), "an ask opens once");
+        let later = folders.ask();
+        assert!(folders.answers(&later, "/third"), "the open one asked for");
+    }
+
+    #[test]
+    fn an_ask_leaves_what_a_person_did_after_it() {
+        for picked in [Some("/picked"), None] {
+            let folders = Folders::default();
+            folders.by_hand(Some("/saved"));
+            let [first, second] = [folders.ask(), folders.ask()];
+            folders.by_hand(picked);
+            assert!(!folders.answers(&first, "/first"));
+
+            let since = folders.ask();
+            assert!(folders.answers(&since, "/since"), "it was asked for later");
+            assert!(!folders.answers(&second, "/second"));
+            assert_eq!(folders.now(), Some("/since".into()));
+        }
+    }
+
+    #[test]
+    fn what_an_earlier_ask_opened_is_no_persons_choice_until_it_is_changed() {
+        for picked in [None, Some("/picked")] {
+            let folders = Folders::default();
+            let [first, second] = [folders.ask(), folders.ask()];
+            assert!(folders.answers(&first, "/first"));
+            if picked.is_some() {
+                folders.by_hand(picked);
+            }
+
+            assert_eq!(folders.answers(&second, "/second"), picked.is_none());
+        }
+    }
+
+    #[test]
+    fn a_folder_that_cannot_be_opened_decides_nothing() {
+        let folders = Folders::default();
+        let [first, second] = [folders.ask(), folders.ask()];
+
+        let gone = folders
+            .asks
+            .open_in_turn(&second, || folders.now(), || Err::<&str, _>("gone"));
+
+        assert_eq!(gone, Some(Err("gone")));
+        assert!(folders.answers(&first, "/first"));
     }
 
     #[test]

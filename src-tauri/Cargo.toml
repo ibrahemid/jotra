@@ -88,13 +88,31 @@ rfd = { version = "0.18", default-features = false }
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1", default-features = false, features = ["std", "fs"] }
 
+# logind and the desktop's screen saver service, which say whether the screen
+# is locked and keep it awake while dictating. Already in the tree under
+# tauri-plugin-single-instance.
+[target.'cfg(not(any(target_os = "macos", target_os = "windows")))'.dependencies]
+zbus = { version = "5", default-features = false, features = ["async-io", "blocking-api"] }
+
 [target.'cfg(target_os = "macos")'.dependencies]
 core-foundation = "0.10"
-# The FSEvents bindings notify already resolves.
+# The FSEvents bindings notify already resolves, and the session dictionary of
+# the dictation watchdog.
 objc2-core-foundation = { version = "0.3", default-features = false, features = [
     "std",
     "CFArray",
+    "CFDictionary",
+    "CFNumber",
     "CFString",
+] }
+# Whether the screen is locked or its display asleep while dictating. Already
+# in the tree under arboard.
+objc2-core-graphics = { version = "0.3", default-features = false, features = [
+    "std",
+    "libc",
+    "CGDirectDisplay",
+    "CGDisplayConfiguration",
+    "CGSession",
 ] }
 objc2-core-services = { version = "0.3", default-features = false, features = [
     "std",
@@ -122,6 +140,7 @@ objc2-foundation = { version = "0.3", default-features = false, features = [
     "block2",
     "NSNotification",
     "NSOperation",
+    "NSProcessInfo",
     "NSString",
     "NSURL",
     "NSUserDefaults",
@@ -142,6 +161,10 @@ windows = { version = "0.62", features = [
     "Win32_Graphics_Gdi",
     "Win32_Storage_FileSystem",
     "Win32_System_LibraryLoader",
+    "Win32_System_Power",
+    "Win32_System_RemoteDesktop",
+    "Win32_System_SystemServices",
+    "Win32_System_Threading",
     "Win32_UI_HiDpi",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Shell",

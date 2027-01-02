@@ -40,7 +40,7 @@ impl RecordingDirs {
 }
 
 impl DirWatcher for RecordingDirs {
-    fn watch_dir(&mut self, dir: &Path) -> Result<(), String> {
+    fn watch_dir(&self, dir: &Path) -> Result<(), String> {
         self.0
             .lock()
             .expect("watched folders")
@@ -48,7 +48,7 @@ impl DirWatcher for RecordingDirs {
         Ok(())
     }
 
-    fn unwatch_dir(&mut self, dir: &Path) -> Result<(), String> {
+    fn unwatch_dir(&self, dir: &Path) -> Result<(), String> {
         self.0.lock().expect("watched folders").remove(dir);
         Ok(())
     }
@@ -71,11 +71,11 @@ impl FedWatchers {
         let native = RecordingDirs::default();
         let polled = RecordingDirs::default();
         let notes_root = state.notes_root();
-        let registry = Arc::new(Mutex::new(OpenFileRegistry::new(
+        let registry = Arc::new(OpenFileRegistry::new(
             Box::new(native.clone()),
             Box::new(polled.clone()),
             &notes_root,
-        )));
+        ));
         *state.open_file_watcher.lock().expect("watcher slot") =
             Some(OpenFileWatcher::over(registry.clone()));
         let open_files = OpenFileDeliveries::new(
@@ -119,7 +119,19 @@ impl FedWatchers {
         gone: &[&Path],
         at: Instant,
     ) -> Vec<JotraEvent> {
-        let paths = platform_report(folders, gone);
+        self.deliver(&platform_report(folders, gone), at)
+    }
+
+    /// What reaches the tabs when the platform reports exactly `paths`, as they
+    /// are spelled: the ones in a folder the open-file watcher's backends
+    /// watch, or naming that folder itself, as one delivery to it, and the ones
+    /// under the notes watcher's root as one to that.
+    pub fn reports(&mut self, paths: &[&Path]) -> Vec<JotraEvent> {
+        let paths: Vec<PathBuf> = paths.iter().map(|path| path.to_path_buf()).collect();
+        self.deliver(&paths, Instant::now())
+    }
+
+    fn deliver(&mut self, paths: &[PathBuf], at: Instant) -> Vec<JotraEvent> {
         let watched: BTreeSet<PathBuf> = self
             .native
             .watched()
@@ -128,7 +140,9 @@ impl FedWatchers {
             .collect();
         let to_open_files: Vec<DebouncedEvent> = paths
             .iter()
-            .filter(|path| path.parent().is_some_and(|dir| watched.contains(dir)))
+            .filter(|path| {
+                watched.contains(*path) || path.parent().is_some_and(|dir| watched.contains(dir))
+            })
             .map(|path| DebouncedEvent::new(path.clone(), DebouncedEventKind::Any))
             .collect();
         let to_notes: Vec<DebouncedEvent> = paths
@@ -145,6 +159,30 @@ impl FedWatchers {
             self.notes
                 .deliver(&to_notes, || at, |event| told.push(event));
         }
+        told
+    }
+
+    /// What reaches the tabs when the watcher of the open files' folders hears
+    /// of `paths` and the notes watcher has heard nothing.
+    pub fn open_files_hear(&mut self, paths: &[&Path]) -> Vec<JotraEvent> {
+        self.open_files.deliver(&named(paths), Instant::now())
+    }
+
+    /// What reaches the tabs when the notes watcher hears of `paths` and the
+    /// watcher of the open files' folders has heard nothing.
+    pub fn notes_hear(&mut self, paths: &[&Path]) -> Vec<JotraEvent> {
+        let at = Instant::now();
+        let mut told = Vec::new();
+        self.notes
+            .deliver(&named(paths), || at, |event| told.push(event));
+        told
+    }
+
+    /// What reaches the tabs when the platform lost changes and names none.
+    pub fn changes_are_lost(&mut self) -> Vec<JotraEvent> {
+        let at = Instant::now();
+        let mut told = self.open_files.rescan(at);
+        self.notes.rescan(|| at, |event| told.push(event));
         told
     }
 
@@ -174,6 +212,14 @@ impl FedWatchers {
         }
         told
     }
+}
+
+/// One delivery naming `paths` as they are spelled.
+fn named(paths: &[&Path]) -> Vec<DebouncedEvent> {
+    paths
+        .iter()
+        .map(|path| DebouncedEvent::new(path.to_path_buf(), DebouncedEventKind::Any))
+        .collect()
 }
 
 /// The paths the platform reports after a change in `folders`, in their

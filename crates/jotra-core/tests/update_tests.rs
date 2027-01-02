@@ -1,4 +1,4 @@
-use jotra_core::update::{Start, UpdateEvent, UpdatePhase};
+use jotra_core::update::{Start, UpdateEvent, UpdateFailure, UpdatePhase};
 
 /// A check the person asked for.
 const CHECKING: UpdatePhase = UpdatePhase::Checking { silent: false };
@@ -210,9 +210,38 @@ fn ready_rejects_recheck_until_restart() {
 }
 
 #[test]
-fn ready_can_be_dismissed_after_install() {
-    let next = UpdatePhase::Ready.apply(UpdateEvent::Dismissed).unwrap();
-    assert_eq!(next, UpdatePhase::Idle);
+fn an_installed_update_is_ready_until_the_restart_whatever_is_dismissed() {
+    let dismissed = UpdatePhase::Ready.apply(UpdateEvent::Dismissed).unwrap();
+    assert_eq!(dismissed, UpdatePhase::Ready);
+    assert_eq!(dismissed.start_silent_check(), None);
+    assert_eq!(
+        dismissed.start_check(),
+        Start {
+            phase: UpdatePhase::Ready,
+            runs: false
+        },
+        "a check offers the restart, not the version just installed"
+    );
+}
+
+#[test]
+fn every_failure_has_a_sentence_of_its_own() {
+    let sentences = [
+        UpdateFailure::Unreachable,
+        UpdateFailure::SignatureRefused,
+        UpdateFailure::CheckFailed,
+        UpdateFailure::InstallFailed,
+    ]
+    .map(UpdateFailure::sentence);
+    assert_eq!(
+        sentences,
+        [
+            "Could not reach the update server.",
+            "The update did not pass its signature check.",
+            "Jotra could not check for updates.",
+            "The update could not be installed.",
+        ]
+    );
 }
 
 #[test]
@@ -465,7 +494,6 @@ fn a_dismissal_is_shown() {
         UpdatePhase::UpToDate,
         available(),
         managed(),
-        UpdatePhase::Ready,
         failed("network down"),
     ] {
         let next = phase.apply(UpdateEvent::Dismissed).unwrap();

@@ -747,22 +747,38 @@ fn a_note_the_folder_does_not_hold_is_refused_without_naming_it_again() {
     assert_eq!(error, "This file is no longer there.");
 }
 
-/// The pane opens a conversation again on each save of a note an open offer
-/// names, and every open reads and diffs those notes: a command that is not
-/// `async` runs that on the main thread (ADR-047).
+/// Each of these reads or writes a file, waits for a lock a write holds, or
+/// renders a whole reply: a command that is not `async` does that on the main
+/// thread (ADR-047).
 #[test]
-fn chat_open_answers_off_the_main_thread() {
-    let start = CHAT_RS
-        .find("fn chat_open(")
-        .expect("chat_open is in commands/chat.rs");
+fn the_chat_commands_that_wait_answer_off_the_main_thread() {
+    let on_the_main_thread: Vec<&str> = [
+        "chat_attached_sizes",
+        "chat_list",
+        "chat_open",
+        "chat_new",
+        "chat_rename",
+        "chat_delete",
+        "chat_render_reply",
+        "chat_discard_proposal",
+    ]
+    .into_iter()
+    .filter(|command| !hands_its_work_over(command))
+    .collect();
     assert!(
-        CHAT_RS[..start].ends_with("pub async "),
-        "chat_open is not async"
+        on_the_main_thread.is_empty(),
+        "these do not hand their work to the blocking pool: {on_the_main_thread:?}"
     );
+}
+
+/// Whether `command` in commands/chat.rs is async and runs its body through
+/// the blocking pool.
+fn hands_its_work_over(command: &str) -> bool {
+    let start = [format!("fn {command}("), format!("fn {command}<")]
+        .iter()
+        .find_map(|name| CHAT_RS.find(name.as_str()))
+        .unwrap_or_else(|| panic!("{command} is not in commands/chat.rs"));
     let rest = &CHAT_RS[start..];
     let body = &rest[..rest.find("\n}\n").expect("the function ends")];
-    assert!(
-        body.contains("offload::run_detached("),
-        "chat_open does not hand its work to the blocking pool"
-    );
+    CHAT_RS[..start].ends_with("pub async ") && body.contains("offload::run_detached(")
 }

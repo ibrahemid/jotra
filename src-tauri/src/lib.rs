@@ -44,9 +44,13 @@ pub mod workspace_index;
 pub mod write_review;
 
 use events::{emit_event, JotraFrontendEvent};
-use jotra_core::startup::{StartupFailure, StartupStage};
+use jotra_core::file_ops::{arg_folder_from_iter, arg_paths_from_iter};
+use jotra_core::notes::containment::lookup;
+use jotra_core::startup::{FolderAsk, StartupFailure, StartupStage};
 use poison::recover_poison;
+use startup::AskedFolder;
 use state::AppState;
+use tauri::webview::PageLoadEvent;
 use tauri::{Listener, Manager};
 use tracing::info;
 
@@ -56,10 +60,12 @@ use tracing::info;
 /// until that task saves it (ADR-040 section 7).
 ///
 /// Deferred FTS reindexes go first: a reindex still inside its debounce window
-/// would otherwise be lost, leaving search stale, because the startup
-/// consistency check only removes orphan rows and never adds missing content
-/// (ADR-020). The clean marker follows, and it must be the last thing written,
-/// so a quit cut short reads as unclean.
+/// would otherwise be left for the next launch's walk of the notes folder
+/// (ADR-020). They are waited for no longer than
+/// [`commands::pending_reindex::QUIT_REINDEX_LIMIT`]. The clean marker follows,
+/// and it must be the last thing written, so a quit cut short reads as
+/// unclean. Files nobody named take their names ahead of the reindex, which
+/// records a file under the name it has.
 ///
 /// The marker reads no file. Text a save could not write is already in the
 /// unsaved-text journal, put there as each save returned or as the frontend
@@ -79,7 +85,11 @@ pub(crate) fn finish_shutdown(app_handle: &tauri::AppHandle) {
 
     capture::write_draft(app_handle);
 
-    commands::buffer::reindex_pending_at_quit(&state);
+    commands::first_run::name_files_left_at_quit(&state);
+
+    commands::pending_reindex::reindex_pending_at_quit(app_handle);
+
+    rewrite_order::clear_at_quit(&state);
 
     let marked = {
         let store = state.lock_store();
@@ -100,20 +110,312 @@ pub(crate) fn finish_shutdown(app_handle: &tauri::AppHandle) {
     }
 }
 
-/// Canonicalize and authorize OS-dropped paths into the set we will open.
+/// Takes the app back from a quit the person called off: the walk of the notes
+/// folder that the quit stopped runs again, and the next quit starts afresh.
+pub(crate) fn resume_after_quit(app_handle: &tauri::AppHandle) {
+    let state = app_handle.state::<AppState>();
+    state
+        .notes_index_cancel
+        .store(false, std::sync::atomic::Ordering::Relaxed);
+    let root_handle = app_handle.clone();
+    spawn_notes_reconcile(
+        state.notes_index.clone(),
+        state.notes_index_cancel.clone(),
+        state.notes_reconcile.clone(),
+        move || root_handle.state::<AppState>().notes_root(),
+        state.event_bus.clone(),
+    );
+    state.quit.resume();
+    info!("the person called the quit off");
+}
+
+/// Starts watching the notes folder the launch restored, behind the window.
 ///
-/// Returns an empty vec when nothing survives, which is exactly what a nil or
-/// empty macOS drag pasteboard now yields after the wry nil-safe patch (#113).
-/// This must never panic on empty, non-UTF-8, or non-canonicalizable input.
-fn dropped_paths_to_open(
-    authorized: &security::AuthorizedPaths,
-    paths: &[std::path::PathBuf],
-) -> Vec<String> {
-    let raw_paths: Vec<String> = paths
-        .iter()
-        .filter_map(|p| p.to_str().map(String::from))
-        .collect();
-    startup::authorize_and_canonicalize(authorized, &raw_paths)
+/// Watching a folder asks the disk about it, and setup holds the window back:
+/// one on a share that stopped answering would keep it from ever showing. The
+/// watcher is kept only while `root` is still the notes folder.
+fn watch_notes_folder(
+    handle: &tauri::AppHandle,
+    root: std::path::PathBuf,
+    open_notes: std::sync::Arc<dyn watcher::open_files::OpenNotes>,
+    tracking: watcher::moves::FileTracking,
+) {
+    let handle = handle.clone();
+    std::thread::spawn(move || {
+        let state = handle.state::<AppState>();
+        let started = watcher::handler::start_notes_watcher(
+            state.event_bus.clone(),
+            root.clone(),
+            state.watcher_ignore.clone(),
+            open_notes,
+            tracking,
+        );
+        match started {
+            Ok(watcher) => {
+                keep_watcher(&state.notes_watcher, watcher, || state.notes_root() == root)
+            }
+            Err(e) => tracing::warn!(error = %e, "failed to start notes watcher"),
+        }
+    });
+}
+
+/// [`watch_notes_folder`] for the inbox at `root`.
+fn watch_inbox(handle: &tauri::AppHandle, root: std::path::PathBuf) {
+    let handle = handle.clone();
+    std::thread::spawn(move || {
+        let state = handle.state::<AppState>();
+        let started = watcher::handler::start_inbox_watcher(
+            state.event_bus.clone(),
+            root.clone(),
+            state.watcher_ignore.clone(),
+        );
+        let is_current = || {
+            let inbox = recover_poison(state.inbox_root.lock(), "lib::watch_inbox");
+            inbox.as_ref() == Some(&root)
+        };
+        match started {
+            Ok(watcher) => keep_watcher(&state.inbox_watcher, watcher, is_current),
+            Err(e) => tracing::warn!(error = %e, "failed to start inbox watcher"),
+        }
+    });
+}
+
+/// Puts a watcher started behind the window in its slot, unless the folder was
+/// changed while it started: then the watcher is dropped, which stops it, and
+/// so it is when the folder's next one is in the slot already.
+fn keep_watcher<W>(
+    slot: &std::sync::Mutex<Option<W>>,
+    watcher: W,
+    is_current: impl FnOnce() -> bool,
+) {
+    let mut slot = recover_poison(slot.lock(), "lib::keep_watcher");
+    if slot.is_none() && is_current() {
+        *slot = Some(watcher);
+    }
+}
+
+/// How long the files handed over together wait for one that does not answer,
+/// which opens by itself once it does.
+const HANDED_OVER_LIMIT: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// A file or folder the system handed over, as a look at the disk found it.
+struct HandedOver {
+    path: String,
+    is_folder: bool,
+}
+
+impl HandedOver {
+    /// What is at `raw`, or `None` when nothing is.
+    fn at(raw: &str) -> Option<Self> {
+        let path = security::canonicalize_for_authorization(std::path::Path::new(raw)).ok()?;
+        let is_folder = lookup::metadata(std::path::Path::new(&path)).is_ok_and(|at| at.is_dir());
+        Some(Self { path, is_folder })
+    }
+
+    /// The file or the folder the launch argument `arg` names, or `None` when
+    /// it names neither.
+    fn given_as(arg: std::ffi::OsString) -> Option<Self> {
+        let folder = arg_folder_from_iter([arg.clone()]);
+        let is_folder = folder.is_some();
+        let path = folder.or_else(|| arg_paths_from_iter([arg]).pop())?;
+        let path = security::canonicalize_for_authorization(&path).ok()?;
+        Some(Self { path, is_folder })
+    }
+}
+
+/// What `look` finds at each of `items`, asked on threads of their own, and the
+/// items that did not answer within [`HANDED_OVER_LIMIT`].
+fn look_in_time<T, A>(
+    items: Vec<T>,
+    look: impl Fn(T) -> Option<A> + Send + Sync + 'static,
+) -> (Vec<A>, Vec<T>)
+where
+    T: Clone + Send + 'static,
+    A: Send + 'static,
+{
+    let deadline = std::time::Instant::now() + HANDED_OVER_LIMIT;
+    let answers = lookup::ask_each(items.clone(), deadline, look);
+    let mut found = Vec::new();
+    let mut silent = Vec::new();
+    for (item, answer) in items.into_iter().zip(answers) {
+        match answer {
+            Some(there) => found.extend(there),
+            None => silent.push(item),
+        }
+    }
+    (found, silent)
+}
+
+/// Opens the files and the last folder among `paths`, which the system handed
+/// over, and brings the window forward for them.
+///
+/// The system hands them over on the main thread, which does not wait to hear
+/// what is at them: one on a share that stopped answering would keep a launch
+/// from showing its window and a running Jotra from drawing it (ADR-047). Such
+/// a one opens once it answers. A folder then stays closed when another was
+/// opened meanwhile, which was asked for later.
+pub fn open_handed_over<R: tauri::Runtime>(app: &tauri::AppHandle<R>, paths: Vec<String>) {
+    let app = app.clone();
+    let asked = startup::ask_for_folder(&app.state::<AppState>());
+    tauri::async_runtime::spawn_blocking(move || {
+        let (found, silent) = look_in_time(paths, |path: String| HandedOver::at(&path));
+        for path in silent {
+            open_once_it_answers(&app, asked.clone(), move || HandedOver::at(&path));
+        }
+        open_found(&app, &asked, found);
+    });
+}
+
+/// Opens what `look` finds, however long it takes, on a thread nobody waits
+/// for. `asked` is the place it has among what is asked for from outside.
+fn open_once_it_answers<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    asked: FolderAsk,
+    look: impl FnOnce() -> Option<HandedOver> + Send + 'static,
+) {
+    let app = app.clone();
+    std::thread::spawn(move || {
+        let Some(found) = look() else {
+            return;
+        };
+        // A launch shows its window once it is painted, and not for this.
+        app.state::<AppState>()
+            .wait_for_reveal(FIRST_PAINT_FALLBACK * 2);
+        open_found(&app, &asked, vec![found]);
+    });
+}
+
+/// Opens what this launch was given as arguments: the files once the window
+/// listens, and the last folder in place of the saved one.
+///
+/// No window shows before this returns, so a file or folder that does not
+/// answer holds the launch for [`HANDED_OVER_LIMIT`] and opens once it does
+/// (ADR-047), the way one handed over does ([`open_handed_over`]).
+pub fn open_launch_arguments<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    args: Vec<std::ffi::OsString>,
+) {
+    let state = app.state::<AppState>();
+    let asked = startup::ask_for_folder(&state);
+    let (given, silent) = look_in_time(args, HandedOver::given_as);
+    let (mut folders, given): (Vec<HandedOver>, Vec<HandedOver>) =
+        given.into_iter().partition(|given| given.is_folder);
+
+    let mut files: Vec<String> = Vec::new();
+    for file in given {
+        if !files.contains(&file.path) {
+            files.push(file.path);
+        }
+    }
+    if !files.is_empty() {
+        info!(count = files.len(), "files opened from OS via argv");
+        send_to_window(app, files);
+    }
+    let folder = folders
+        .pop()
+        .map(|last| std::path::PathBuf::from(last.path));
+    if startup::open_launch_folder(&state, folder) {
+        commands::workspace::spawn_folder_watch(app);
+    }
+    for arg in silent {
+        open_once_it_answers(app, asked.clone(), move || HandedOver::given_as(arg));
+    }
+}
+
+/// Sends the files dropped onto the window to it, with the place of the drop.
+///
+/// The system reports a drop on the main thread, which does not wait to hear
+/// what is at each path (ADR-047). A file that does not answer in time holds
+/// back none of the others and opens in a tab once it does: by then something
+/// else can be at the place. A drop of nothing, which an empty pasteboard on
+/// macOS is, sends nothing.
+pub fn open_dropped<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    paths: Vec<std::path::PathBuf>,
+    position: Option<events::emitter::DropPoint>,
+) {
+    let app = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let look = |path: std::path::PathBuf| security::canonicalize_for_authorization(&path).ok();
+        let (found, silent) = look_in_time(paths, look);
+        for path in silent {
+            let app = app.clone();
+            std::thread::spawn(move || {
+                if let Some(file) = look(path) {
+                    send_to_window(&app, vec![file]);
+                }
+            });
+        }
+        if found.is_empty() {
+            return;
+        }
+        info!(count = found.len(), "files dropped onto window");
+        allow_to_open(&app.state::<AppState>(), &found);
+        let _ = emit_event(
+            &app,
+            JotraFrontendEvent::FilesDropped {
+                paths: found,
+                position,
+            },
+        );
+    });
+}
+
+/// Allows the window one open of each of `files`, which the person chose.
+fn allow_to_open(state: &AppState, files: &[String]) {
+    for file in files {
+        state.authorized_paths.record_for_open(file.clone());
+    }
+}
+
+/// Sends `files` to the window to open, or keeps them for it until it listens.
+fn send_to_window<R: tauri::Runtime>(app: &tauri::AppHandle<R>, files: Vec<String>) {
+    let state = app.state::<AppState>();
+    allow_to_open(&state, &files);
+    let Some(files) =
+        startup::park_or_pass_opens(&state.pending_opens, &state.frontend_ready, files)
+    else {
+        return;
+    };
+    let _ = emit_event(
+        app,
+        JotraFrontendEvent::PendingOpens {
+            paths: files,
+            lines: Default::default(),
+        },
+    );
+}
+
+/// Opens the files and the last folder among what was `found` at the paths
+/// handed over, and shows the window unless nothing came of them.
+fn open_found<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    asked: &FolderAsk,
+    found: Vec<HandedOver>,
+) {
+    let (folders, files): (Vec<HandedOver>, Vec<HandedOver>) =
+        found.into_iter().partition(|found| found.is_folder);
+
+    let folder = folders.last().map(|folder| {
+        let folder = std::path::Path::new(&folder.path);
+        startup::open_asked_folder(&app.state::<AppState>(), asked, folder)
+    });
+    if folder == Some(AskedFolder::Opened) {
+        commands::workspace::spawn_folder_watch(app);
+    }
+    if files.is_empty() && folder.is_none_or(|folder| folder == AskedFolder::StaysClosed) {
+        return;
+    }
+
+    if !files.is_empty() {
+        info!(count = files.len(), "files opened from OS");
+        send_to_window(app, files.into_iter().map(|file| file.path).collect());
+    }
+
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.show();
+        let _ = window.set_focus();
+    }
 }
 
 /// A drop position in the webview's CSS pixels. wry reports a Windows drop in
@@ -165,28 +467,38 @@ pub(crate) fn spawn_notes_reconcile(
     root: impl Fn() -> std::path::PathBuf + Send + 'static,
     bus: std::sync::Arc<jotra_core::events::bus::EventBus>,
 ) {
-    if !gate.request() {
+    let Some(turn) = gate.request() else {
         return;
-    }
-    std::thread::spawn(move || reconcile_until_settled(&index, &cancel, &gate, &root, &bus));
+    };
+    std::thread::spawn(move || {
+        reconcile_until_settled(&index, &cancel, &gate, turn, &root, &bus);
+    });
 }
 
-/// The walks [`spawn_notes_reconcile`] runs once it holds the gate: one, then
-/// one more for every request that arrived while the last one ran, each over
-/// the folder `root` names when it starts.
+/// The walks [`spawn_notes_reconcile`] runs once it has its turn at the gate:
+/// one, then one more for every request that arrived while the last one ran,
+/// each over the folder `root` names when it starts.
 fn reconcile_until_settled(
     index: &jotra_storage::notes_index::NotesIndexStore,
     cancel: &std::sync::atomic::AtomicBool,
     gate: &jotra_core::watcher::reconcile::ReconcileGate,
+    turn: jotra_core::watcher::reconcile::WalkTurn,
     root: &dyn Fn() -> std::path::PathBuf,
     bus: &jotra_core::events::bus::EventBus,
 ) {
     use std::sync::atomic::Ordering;
 
     loop {
-        let root = root();
+        // Read before the folder: a change of folder in between then retires
+        // this walk, which would otherwise run over the one Jotra left.
         let generation = index.generation();
-        let cancelled = || cancel.load(Ordering::Relaxed) || index.generation() != generation;
+        let root = root();
+        // A folder whose disk was ejected, or that is closed to Jotra, reads as
+        // one with no files in it, and a walk that ended there would forget
+        // every file it had.
+        let is_away = watcher::folders::entries_of(&root).is_err();
+        let cancelled =
+            || is_away || cancel.load(Ordering::Relaxed) || index.generation() != generation;
         let outcome = index.reconcile(&root, &cancelled, &jotra_storage::notes_index::is_dataless);
         match outcome {
             Ok(outcome) => {
@@ -208,7 +520,7 @@ fn reconcile_until_settled(
             gate.release();
             return;
         }
-        if !gate.finished() {
+        if !gate.finished(turn) {
             return;
         }
     }
@@ -435,6 +747,7 @@ pub fn run() {
     let instance::LaunchClaim {
         lock: instance_lock,
         context,
+        starts_hidden,
     } = instance::claim_for_launch(&jotra_dir, data_folder_origin, tauri::generate_context!());
 
     let logs_dir = jotra_dir.join("logs");
@@ -458,7 +771,8 @@ pub fn run() {
             jotra_storage::open_context::clear_answers(&jotra_dir);
             // So have the held writes.
             jotra_storage::write_review::clear_reviews(&jotra_dir);
-            // And the texts `jotra rewrite` handed over.
+            // And the texts `jotra rewrite` handed over, but for one whose
+            // command is still there and can be answered by this launch.
             jotra_storage::rewrite_order::clear_orders(&jotra_dir);
             Some(lock)
         }
@@ -474,29 +788,18 @@ pub fn run() {
     let app_state = match AppState::initialize() {
         Ok(app_state) => app_state,
         Err(error) => {
-            // A refusal from the data-folder guard is a location failure, not
-            // a permission one, and its report belongs outside the folder
-            // being turned down. The stage decides both the step the report
-            // names and the remedy under it, and `StartupStage::AppState`
-            // would tell the user to fix the folder's permissions.
-            let refused = error
-                .downcast_ref::<jotra_core::startup::DataDirRefused>()
-                .is_some();
-            let (stage, report_dir) = if refused {
-                (StartupStage::DataDirectoryLocation, None)
-            } else {
-                (StartupStage::AppState, Some(logs_dir.as_path()))
+            let failure = StartupFailure::of_app_state(
+                error.as_ref(),
+                &jotra_dir,
+                startup_failure::timestamp(),
+            );
+            // A folder turned down for where it is takes no report either.
+            let report_dir = match failure.stage {
+                StartupStage::DataDirectoryLocation => None,
+                _ => Some(logs_dir.as_path()),
             };
             log_guard.flush();
-            startup_failure::abort_with_report(
-                &StartupFailure::new(
-                    stage,
-                    error.to_string(),
-                    Some(jotra_dir.clone()),
-                    startup_failure::timestamp(),
-                ),
-                report_dir,
-            )
+            startup_failure::abort_with_report(&failure, report_dir)
         }
     };
     let config_path = app_state.jotra_dir.join("config.toml");
@@ -505,18 +808,8 @@ pub fn run() {
 
     #[cfg(not(any(target_os = "macos", target_os = "ios")))]
     let builder =
-        tauri::Builder::default().plugin(tauri_plugin_single_instance::init(|app, argv, _cwd| {
-            let args: Vec<std::ffi::OsString> = argv
-                .into_iter()
-                .skip(1)
-                .map(std::ffi::OsString::from)
-                .collect();
-            let request = jotra_core::instance::OpenRequest {
-                links: jotra_core::jotra_link::link_args(args.iter().cloned()),
-                paths: instance::launch_paths(args),
-                ..jotra_core::instance::OpenRequest::default()
-            };
-            instance::deliver_forwarded(app, &request);
+        tauri::Builder::default().plugin(tauri_plugin_single_instance::init(|app, argv, cwd| {
+            instance::take_second_launch(app, argv, cwd);
         }));
 
     #[cfg(any(target_os = "macos", target_os = "ios"))]
@@ -553,12 +846,18 @@ pub fn run() {
         .plugin(tauri_plugin_updater::Builder::new().build())
         .register_asynchronous_uri_scheme_protocol("jotra-preview", preview::handler::serve)
         .on_page_load(|webview, payload| {
+            if webview.label() == "main" && payload.event() == PageLoadEvent::Started {
+                startup::page_gone(&webview.state::<AppState>());
+            }
             dictation::window::cancel_on_page_load(
                 webview.app_handle(),
                 webview.label(),
                 payload.event(),
             );
         })
+        // Tauri's build manages one of its own, and the first one managed
+        // stands.
+        .manage(startup::restart_environment(tauri::Env::default()))
         .manage(app_state)
         .manage(commands::ai::AiState::default())
         .manage(commands::ai_connect::ConnectState::default())
@@ -576,17 +875,20 @@ pub fn run() {
             commands::buffer::save_buffer_changes,
             commands::buffer::restore_note_file,
             commands::buffer::save_note_to,
+            commands::buffer::save_note_copy_as,
             commands::buffer::read_buffer_content,
             commands::buffer::peek_buffer_content,
             commands::buffer::note_disk_state,
             commands::buffer::note_file_unchanged,
             commands::buffer::resolve_external_change,
             commands::buffer::record_unsaved_notes,
+            commands::buffer::keep_typed_ahead,
             commands::buffer::discard_unsaved_text,
             commands::buffer::list_active_buffers,
             commands::buffer::close_buffer,
             commands::buffer::close_buffers,
             commands::buffer::delete_buffer,
+            commands::buffer::delete_closed_buffers,
             commands::buffer::rename_buffer,
             commands::buffer::set_buffer_language,
             commands::buffer::set_buffer_view_position,
@@ -617,6 +919,7 @@ pub fn run() {
             commands::notes::pick_notes_folder,
             commands::notes::pick_other_notes_folder,
             commands::notes::get_notes_migration_report,
+            commands::notes::show_migrated_files,
             commands::notes::dismiss_notes_migration_report,
             commands::notes::move_archived_notes,
             commands::note_index::resolve_note_link,
@@ -654,7 +957,11 @@ pub fn run() {
             commands::command_usage::record_command_uses,
             commands::command_usage::clear_command_usage,
             commands::command_usage::prune_command_usage,
+            commands::pane_layout::get_pane_layout,
+            commands::pane_layout::set_pane_layout,
             commands::window::confirm_quit_flush,
+            commands::window::hold_quit,
+            commands::window::call_off_quit,
             commands::window::reveal_window,
             commands::window::compute_window_placement,
             commands::window::set_caption_button_metrics,
@@ -687,6 +994,7 @@ pub fn run() {
             commands::preview::preview_get_scripts,
             commands::preview::preview_set_scripts,
             commands::recovery::get_recovered_buffers,
+            commands::recovery::get_replaced_databases,
             commands::workspace::pick_workspace_folder,
             commands::workspace::clear_workspace_root,
             commands::workspace::list_workspace_dir,
@@ -797,7 +1105,7 @@ pub fn run() {
             // Started by the login item: the window stays hidden until the
             // chord, the Dock or a second launch asks for it, so neither
             // startup reveal below may show it.
-            if jotra_core::startup::is_login_launch(std::env::args_os().skip(1)) {
+            if starts_hidden {
                 note_window_dismissed(&handle);
                 info!("started at login; the window stays hidden");
             }
@@ -816,8 +1124,6 @@ pub fn run() {
                 let cfg_window = {
                     let state = app.state::<AppState>();
                     let cfg = recover_poison(state.config.lock(), "lib::setup:window_geometry");
-                    app.state::<commands::ai::AiState>()
-                        .restore_local_keys(&cfg.ai.local_keys);
                     cfg.window.clone()
                 };
                 if let Some(window) = app.get_webview_window("main") {
@@ -831,10 +1137,10 @@ pub fn run() {
             std::thread::spawn(move || {
                 let state = maintenance_handle.state::<AppState>();
                 state.wait_for_reveal(FIRST_PAINT_FALLBACK * 2);
-                state.run_startup_maintenance();
                 if let Err(error) = commands::notices::retire_old_notices(&state) {
                     tracing::warn!(%error, "the earlier licence listing could not be removed");
                 }
+                state.run_startup_maintenance();
             });
 
             let fallback_handle = handle.clone();
@@ -851,28 +1157,27 @@ pub fn run() {
                 }
             });
 
-            #[cfg(not(any(target_os = "macos", target_os = "ios")))]
-            {
-                let state = handle.state::<AppState>();
-                let args = std::env::args_os().skip(1);
-                let count = startup::push_arg_paths_into_pending(
-                    &state.pending_opens,
-                    &state.authorized_paths,
-                    args,
-                );
-                if count > 0 {
-                    info!(count, "files opened from OS via argv");
-                }
-                let links = jotra_core::jotra_link::link_args(std::env::args_os().skip(1));
-                links::follow(&handle, &links, false);
+            // macOS hands files, folders and links over in an `Opened` event,
+            // never as arguments.
+            let has_arguments = !cfg!(any(target_os = "macos", target_os = "ios"));
+            let args: Vec<std::ffi::OsString> = std::env::args_os()
+                .skip(1)
+                .filter(|_| has_arguments)
+                .collect();
+            let links = jotra_core::jotra_link::link_args(args.iter().cloned());
+            if !links.is_empty() {
+                let handle = handle.clone();
+                tauri::async_runtime::spawn_blocking(move || links::follow(&handle, &links, false));
             }
+            // Ahead of the requests waiting in the data folder: what a later
+            // command asked for opens over what this launch was given.
+            open_launch_arguments(&handle, args);
 
             {
                 let ready_handle = handle.clone();
                 app.listen("frontend-ready", move |_event| {
                     let state = ready_handle.state::<AppState>();
-                    let drained =
-                        startup::mark_ready_and_drain(&state.pending_opens, &state.frontend_ready);
+                    let drained = startup::mark_frontend_ready(&state);
                     let lines = std::mem::take(&mut *recover_poison(
                         state.pending_lines.lock(),
                         "frontend-ready: pending lines",
@@ -950,36 +1255,6 @@ pub fn run() {
 
             {
                 let state = app.state::<AppState>();
-                let restored_root = state
-                    .workspace_root
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .clone();
-                if let Some(root) = restored_root {
-                    // Build the file-name index for the restored root (ADR-026).
-                    workspace_index::spawn_rebuild(state.workspace_index.clone());
-                    let kind = commands::workspace::workspace_kind(&state, &root);
-                    match watcher::handler::start_workspace_watcher(
-                        state.event_bus.clone(),
-                        root,
-                        kind,
-                    ) {
-                        Ok(handle) => {
-                            let mut slot = recover_poison(
-                                state.workspace_watcher.lock(),
-                                "lib::setup:workspace_watcher_stash",
-                            );
-                            *slot = Some(handle);
-                        }
-                        Err(e) => {
-                            tracing::warn!(error = %e, "failed to start workspace watcher");
-                        }
-                    }
-                }
-            }
-
-            {
-                let state = app.state::<AppState>();
                 let notes_root = state.notes_root();
 
                 // Bring the index in line with the folder before anything
@@ -1034,24 +1309,7 @@ pub fn run() {
                         }
                     };
 
-                match watcher::handler::start_notes_watcher(
-                    state.event_bus.clone(),
-                    notes_root,
-                    state.watcher_ignore.clone(),
-                    open_notes,
-                    tracking,
-                ) {
-                    Ok(handle) => {
-                        let mut slot = recover_poison(
-                            state.notes_watcher.lock(),
-                            "lib::setup:notes_watcher_stash",
-                        );
-                        *slot = Some(handle);
-                    }
-                    Err(e) => {
-                        tracing::warn!(error = %e, "failed to start notes watcher");
-                    }
-                }
+                watch_notes_folder(app.handle(), notes_root, open_notes, tracking);
             }
 
             {
@@ -1062,22 +1320,7 @@ pub fn run() {
                     .unwrap_or_else(|e| e.into_inner())
                     .clone();
                 if let Some(root) = restored_inbox {
-                    match watcher::handler::start_inbox_watcher(
-                        state.event_bus.clone(),
-                        root,
-                        state.watcher_ignore.clone(),
-                    ) {
-                        Ok(handle) => {
-                            let mut slot = recover_poison(
-                                state.inbox_watcher.lock(),
-                                "lib::setup:inbox_watcher_stash",
-                            );
-                            *slot = Some(handle);
-                        }
-                        Err(e) => {
-                            tracing::warn!(error = %e, "failed to start inbox watcher");
-                        }
-                    }
+                    watch_inbox(app.handle(), root);
                 }
             }
 
@@ -1154,6 +1397,7 @@ pub fn run() {
                 .load(std::sync::atomic::Ordering::SeqCst)
             {
                 api.prevent_exit();
+                let flush_limit = quit::flush_limit(app_handle);
                 state
                     .event_bus
                     .emit(jotra_core::events::bus::JotraEvent::FlushBeforeQuit);
@@ -1161,7 +1405,11 @@ pub fn run() {
                 let quit_state = state.quit.clone();
                 let shutdown_handle = app_handle.clone();
                 std::thread::spawn(move || {
-                    if !quit_state.wait_for_flush() {
+                    if !quit_state.wait_for_flush(flush_limit) {
+                        if quit_state.is_called_off() {
+                            resume_after_quit(&shutdown_handle);
+                            return;
+                        }
                         tracing::warn!("frontend did not confirm its flush before the timeout");
                     }
                     finish_shutdown(&shutdown_handle);
@@ -1198,11 +1446,7 @@ pub fn run() {
 
         #[cfg(any(target_os = "macos", target_os = "ios"))]
         if let tauri::RunEvent::Opened { urls } = &event {
-            let jotra_links: Vec<String> = urls
-                .iter()
-                .map(|url| url.as_str().to_string())
-                .filter(|url| jotra_core::jotra_link::is_jotra_link(url))
-                .collect();
+            let (paths, jotra_links) = instance::opened_targets(urls);
             if !jotra_links.is_empty() {
                 // Resolving a link's path asks the disk, which this thread
                 // does not wait on (ADR-047).
@@ -1211,65 +1455,8 @@ pub fn run() {
                     links::follow(&app, &jotra_links, true)
                 });
             }
-
-            let raw_paths: Vec<String> = urls
-                .iter()
-                .filter_map(|url| {
-                    if url.scheme() == "file" {
-                        url.to_file_path()
-                            .ok()
-                            .and_then(|p| p.to_str().map(String::from))
-                    } else {
-                        None
-                    }
-                })
-                .collect();
-
-            if !raw_paths.is_empty() {
-                let state = app_handle.state::<AppState>();
-                let paths =
-                    startup::authorize_and_canonicalize(&state.authorized_paths, &raw_paths);
-                if !paths.is_empty() {
-                    let (dirs, files): (Vec<String>, Vec<String>) = paths
-                        .into_iter()
-                        .partition(|p| std::path::Path::new(p).is_dir());
-
-                    if let Some(dir_path) = dirs.last() {
-                        info!(
-                            folder = %jotra_storage::paths::file_name_only(dir_path),
-                            "workspace folder opened from OS"
-                        );
-                        if let Err(e) = commands::workspace::set_workspace_root_from_path(
-                            &state,
-                            std::path::Path::new(dir_path),
-                        ) {
-                            tracing::warn!(error = %e, "failed to set workspace root from OS open");
-                        }
-                    }
-
-                    if !files.is_empty() {
-                        info!(count = files.len(), "files opened from OS");
-
-                        if let Some(files) = startup::park_or_pass_opens(
-                            &state.pending_opens,
-                            &state.frontend_ready,
-                            files,
-                        ) {
-                            let _ = emit_event(
-                                app_handle,
-                                JotraFrontendEvent::PendingOpens {
-                                    paths: files,
-                                    lines: Default::default(),
-                                },
-                            );
-                        }
-                    }
-
-                    if let Some(window) = app_handle.get_webview_window("main") {
-                        let _ = window.show();
-                        let _ = window.set_focus();
-                    }
-                }
+            if !paths.is_empty() {
+                open_handed_over(app_handle, paths);
             }
         }
 
@@ -1326,27 +1513,17 @@ pub fn run() {
             ..
         } = &event
         {
-            let state = app_handle.state::<AppState>();
-            let canonical_paths = dropped_paths_to_open(&state.authorized_paths, paths);
-            if !canonical_paths.is_empty() {
-                info!(count = canonical_paths.len(), "files dropped onto window");
-                let scale_factor = app_handle
-                    .get_webview_window(label)
-                    .and_then(|window| window.scale_factor().ok())
-                    .unwrap_or(1.0);
-                let _ = emit_event(
-                    app_handle,
-                    JotraFrontendEvent::FilesDropped {
-                        paths: canonical_paths,
-                        position: drop_point(
-                            position.x,
-                            position.y,
-                            scale_factor,
-                            cfg!(target_os = "windows"),
-                        ),
-                    },
-                );
-            }
+            let scale_factor = app_handle
+                .get_webview_window(label)
+                .and_then(|window| window.scale_factor().ok())
+                .unwrap_or(1.0);
+            let position = drop_point(
+                position.x,
+                position.y,
+                scale_factor,
+                cfg!(target_os = "windows"),
+            );
+            open_dropped(app_handle, paths.clone(), position);
         }
 
         let _ = (&app_handle, &event);
@@ -1356,6 +1533,18 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_watcher_started_behind_the_window_is_kept_for_the_folder_in_use() {
+        let slot = std::sync::Mutex::new(None);
+
+        super::keep_watcher(&slot, "of a folder Jotra left", || false);
+        assert_eq!(*slot.lock().expect("slot"), None);
+
+        super::keep_watcher(&slot, "of the folder in use", || true);
+        super::keep_watcher(&slot, "of the same folder, started later", || true);
+        assert_eq!(*slot.lock().expect("slot"), Some("of the folder in use"));
+    }
 
     #[test]
     fn a_windows_drop_is_scaled_to_css_pixels() {
@@ -1529,40 +1718,6 @@ mod tests {
 
     // --- #113: drag-drop nil-pasteboard regression guards ---
 
-    #[test]
-    fn dropped_paths_empty_input_yields_nothing() {
-        // A nil/empty macOS pasteboard now reaches us as an empty path slice
-        // (wry nil-safe patch). The handler must produce nothing, not panic.
-        let authorized = security::AuthorizedPaths::new();
-        assert!(dropped_paths_to_open(&authorized, &[]).is_empty());
-    }
-
-    #[test]
-    fn dropped_paths_malformed_input_yields_nothing() {
-        // Garbage / non-existent payloads (the malformed-pasteboard case) must
-        // be dropped silently, never canonicalized, never panic.
-        let authorized = security::AuthorizedPaths::new();
-        let junk = [
-            std::path::PathBuf::from("/no/such/file/anywhere-113"),
-            std::path::PathBuf::from(""),
-            std::path::PathBuf::from("relative/missing"),
-        ];
-        assert!(dropped_paths_to_open(&authorized, &junk).is_empty());
-    }
-
-    #[test]
-    fn dropped_paths_real_file_preserves_open_by_path() {
-        // The fix must not weaken the happy path: a real dropped file still
-        // canonicalizes through to an authorized path to open by path.
-        let dir = tempfile::tempdir().expect("tempdir");
-        let file = dir.path().join("dropped-113.txt");
-        std::fs::write(&file, b"hi").expect("write");
-        let authorized = security::AuthorizedPaths::new();
-        let opened = dropped_paths_to_open(&authorized, &[file]);
-        assert_eq!(opened.len(), 1);
-        assert!(opened[0].ends_with("dropped-113.txt"));
-    }
-
     fn read_workspace_toml(name: &str) -> toml::Table {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
         std::fs::read_to_string(root.join(name))
@@ -1662,14 +1817,72 @@ mod reconcile_tests {
     use jotra_core::watcher::reconcile::ReconcileGate;
     use jotra_storage::notes_index::NotesIndexStore;
 
-    #[test]
-    fn a_walk_owed_while_the_folder_moved_reads_the_folder_jotra_holds_now() {
-        let dir = tempfile::TempDir::new().expect("temp dir");
+    /// An index over a database of its own, holding nothing.
+    fn empty_index(dir: &tempfile::TempDir) -> NotesIndexStore {
         let db = dir.path().join("jotra.db");
         let conn = jotra_storage::database::connection::open_database(&db).expect("open");
         jotra_storage::database::migrations::run_migrations(&conn).expect("migrations");
         drop(conn);
-        let index = NotesIndexStore::open(&db).expect("index");
+        NotesIndexStore::open(&db).expect("index")
+    }
+
+    #[test]
+    fn a_walk_whose_folder_jotra_leaves_as_it_starts_writes_nothing() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let index = empty_index(&dir);
+        let left = dir.path().join("Left");
+        std::fs::create_dir_all(&left).expect("folder");
+        std::fs::write(left.join("Old.md"), "another folder's\n").expect("note");
+        let gate = ReconcileGate::new();
+        let turn = gate.request().expect("the walk under way");
+
+        // Jotra uses another folder the moment after this one was asked for.
+        let root = || {
+            index.bump_generation();
+            left.clone()
+        };
+        reconcile_until_settled(
+            &index,
+            &AtomicBool::new(false),
+            &gate,
+            turn,
+            &root,
+            &EventBus::new(),
+        );
+
+        assert!(index.note_paths().expect("paths").is_empty());
+    }
+
+    #[test]
+    fn a_walk_that_was_retired_ends_beside_the_one_of_the_folder_in_use() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let index = empty_index(&dir);
+        let gate = ReconcileGate::new();
+        let turn = gate.request().expect("the walk under way");
+
+        // Another folder is used while this walk runs, and its walk starts.
+        let root = || {
+            index.bump_generation();
+            gate.release();
+            assert!(gate.request().is_some());
+            dir.path().join("Left")
+        };
+        reconcile_until_settled(
+            &index,
+            &AtomicBool::new(false),
+            &gate,
+            turn,
+            &root,
+            &EventBus::new(),
+        );
+
+        assert!(gate.is_walking());
+    }
+
+    #[test]
+    fn a_walk_owed_while_the_folder_moved_reads_the_folder_jotra_holds_now() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let index = empty_index(&dir);
         let old = dir.path().join("Old");
         let new = dir.path().join("New");
         std::fs::create_dir_all(&old).expect("old");
@@ -1677,8 +1890,12 @@ mod reconcile_tests {
         std::fs::write(new.join("Moved.md"), "here now\n").expect("note");
 
         let gate = ReconcileGate::new();
-        assert!(gate.request(), "the walk under way");
-        assert!(!gate.request(), "the move asks for a walk while it runs");
+        let turn = gate.request().expect("the walk under way");
+        assert_eq!(
+            gate.request(),
+            None,
+            "the move asks for a walk while it runs"
+        );
 
         // The first walk starts against the old folder; the move lands before
         // the walk it is owed starts.
@@ -1688,6 +1905,7 @@ mod reconcile_tests {
             &index,
             &AtomicBool::new(false),
             &gate,
+            turn,
             &root,
             &EventBus::new(),
         );

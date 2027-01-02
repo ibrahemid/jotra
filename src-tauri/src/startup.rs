@@ -1,54 +1,122 @@
-use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
-use jotra_core::file_ops::arg_paths_from_iter;
-use jotra_core::startup::{classify_data_dir, DataDirVerdict, Platform};
+use jotra_core::startup::{classify_data_dir, DataDirVerdict, FolderAsk, Platform};
+use jotra_storage::paths::file_name_only;
+use tracing::{info, warn};
 
-use crate::security::{canonicalize_for_authorization, resolve_for_containment, AuthorizedPaths};
+use crate::commands::workspace::{hold_workspace_root, repeat_root_change};
+use crate::poison::recover_poison;
+use crate::security::{
+    canonicalize_for_authorization, canonicalize_root, resolve_for_containment, AuthorizedPaths,
+};
+use crate::state::AppState;
 
-pub fn push_arg_paths_into_pending<I>(
-    pending: &Mutex<Vec<String>>,
-    authorized: &AuthorizedPaths,
-    args: I,
-) -> usize
-where
-    I: IntoIterator<Item = OsString>,
-{
-    let paths = arg_paths_from_iter(args);
-    if paths.is_empty() {
-        return 0;
-    }
-
-    let strings: Vec<String> = paths
-        .into_iter()
-        .filter_map(|p| p.to_str().map(String::from))
-        .collect();
-
-    if strings.is_empty() {
-        return 0;
-    }
-
-    let mut count = 0usize;
-    let mut to_push: Vec<String> = Vec::with_capacity(strings.len());
-    for raw in &strings {
-        if let Ok(canonical) = canonicalize_for_authorization(Path::new(raw)) {
-            authorized.record_for_open(canonical.clone());
-            to_push.push(canonical);
-            count += 1;
+/// Opens the folder this launch was `given` on its command line, in place of
+/// the saved one, and answers whether a folder is open. With none given, or
+/// one that cannot be opened, the saved one is open.
+///
+/// The watch is left to the caller
+/// ([`crate::commands::workspace::spawn_folder_watch`]): on Linux it walks the
+/// whole tree, and the window does not wait for that.
+pub fn open_launch_folder(state: &AppState, given: Option<PathBuf>) -> bool {
+    if let Some(folder) = given {
+        match hold_workspace_root(state, &folder) {
+            Ok(opened) => {
+                info!(
+                    folder = %file_name_only(&opened),
+                    "folder opened from OS via argv"
+                );
+                return true;
+            }
+            Err(e) => warn!(error = %e, "the folder given at launch could not be opened"),
         }
     }
-    if count == 0 {
-        return 0;
+    let is_restored = open_folder(state).is_some();
+    if is_restored {
+        crate::workspace_index::spawn_rebuild(state.workspace_index.clone());
     }
+    is_restored
+}
 
-    let mut guard = match pending.lock() {
-        Ok(g) => g,
-        Err(poisoned) => poisoned.into_inner(),
-    };
-    guard.extend(to_push);
-    count
+/// The folder that is open now, if any.
+fn open_folder(state: &AppState) -> Option<PathBuf> {
+    recover_poison(state.workspace_root.lock(), "startup::open_folder").clone()
+}
+
+/// [`open_folder`] once one that is being opened or closed now is through: the
+/// watch's lock is held for as long as that takes.
+fn open_folder_when_settled(state: &AppState) -> Option<PathBuf> {
+    let _one_at_a_time = recover_poison(
+        state.workspace_watcher.lock(),
+        "startup::open_folder_when_settled",
+    );
+    open_folder(state)
+}
+
+/// Takes a place in the order for what was just asked for from outside the
+/// window ([`jotra_core::startup::FolderAsks`]). It asks no disk, so the main
+/// thread can.
+pub fn ask_for_folder(state: &AppState) -> FolderAsk {
+    state.folder_asks.ask(|| open_folder(state))
+}
+
+/// What came of a folder asked for from outside the window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AskedFolder {
+    /// It is open.
+    Opened,
+    /// Another was asked for later and is open, or the person opened or closed
+    /// one since. That stays.
+    StaysClosed,
+    /// It could not be opened. The folder that was open stays.
+    Failed,
+}
+
+/// Opens the folder at `raw` for `asked`, unless that was decided since.
+///
+/// The watch is left to the caller
+/// ([`crate::commands::workspace::spawn_folder_watch`]).
+pub fn open_asked_folder(state: &AppState, asked: &FolderAsk, raw: &Path) -> AskedFolder {
+    // Every other ask waits while one opens its folder, so a disk that is slow
+    // to answer is heard out first.
+    let opened = canonicalize_root(raw)
+        .map_err(|e| e.to_string())
+        .map(|folder| {
+            state.folder_asks.open_in_turn(
+                asked,
+                || open_folder_when_settled(state),
+                || hold_workspace_root(state, &folder),
+            )
+        });
+    match opened {
+        Ok(Some(Ok(opened))) => {
+            info!(folder = %file_name_only(&opened), "folder opened from outside the window");
+            AskedFolder::Opened
+        }
+        Ok(None) => {
+            info!("a folder that answered late stays closed");
+            AskedFolder::StaysClosed
+        }
+        Ok(Some(Err(error))) | Err(error) => {
+            warn!(%error, "a folder asked for from outside the window could not be opened");
+            AskedFolder::Failed
+        }
+    }
+}
+
+/// The environment tauri starts Jotra again from, without the arguments of this
+/// launch.
+///
+/// After an update the restart and the Windows installer both hand on the
+/// arguments held in it. The files, links and folder among them were opened
+/// when this launch started, and would open again over what is open now.
+/// `--login` would keep the new window hidden.
+pub fn restart_environment(mut env: tauri::Env) -> tauri::Env {
+    // The updater takes what follows the program's own path.
+    env.args_os.truncate(1);
+    env
 }
 
 /// Marks the frontend ready and takes the files parked until it was.
@@ -64,6 +132,36 @@ pub fn mark_ready_and_drain(pending: &Mutex<Vec<String>>, ready: &AtomicBool) ->
     };
     ready.store(true, Ordering::SeqCst);
     std::mem::take(&mut *parked)
+}
+
+/// [`mark_ready_and_drain`] for the running app. The first time, it also raises
+/// the last change of the open folder again, made before the frontend listened.
+///
+/// A page that loads again reports ready again. It read which folder is open as
+/// it started, so only a change made since ([`page_gone`]) is raised for it.
+pub fn mark_frontend_ready(state: &AppState) -> Vec<String> {
+    let is_first = !state.frontend_ready.load(Ordering::SeqCst);
+    let parked = mark_ready_and_drain(&state.pending_opens, &state.frontend_ready);
+    if is_first {
+        repeat_root_change(state);
+    }
+    parked
+}
+
+/// Takes back the last ready report when the main window starts loading a page
+/// again, as macOS has it do once its web process ends: until the new page
+/// reports ready nobody hears an event, and no quit has a flush to wait for.
+///
+/// The new page reads which folder is open as it starts, so the last change of
+/// it is dropped. A page whose load brought no ready report yet keeps it.
+///
+/// A question that held a quit went with the page, so the quit goes on.
+pub fn page_gone(state: &AppState) {
+    state.quit.let_go();
+    let _parked = recover_poison(state.pending_opens.lock(), "startup::page_gone");
+    if state.frontend_ready.swap(false, Ordering::SeqCst) {
+        state.event_bus.forget_root_change();
+    }
 }
 
 /// Parks `files` until the frontend is ready, or hands them back for the
@@ -204,72 +302,6 @@ pub fn sync_provider_for(dir: &Path, home: Option<&Path>) -> Option<String> {
 mod tests {
     use super::*;
 
-    fn os(s: &str) -> OsString {
-        OsString::from(s)
-    }
-
-    #[test]
-    fn extends_pending_with_real_files() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let a = dir.path().join("a.txt");
-        let b = dir.path().join("b.md");
-        std::fs::write(&a, "alpha").unwrap();
-        std::fs::write(&b, "beta").unwrap();
-
-        let pending = Mutex::new(Vec::<String>::new());
-        let authorized = AuthorizedPaths::new();
-        let argv = vec![
-            os("/usr/local/bin/jotra"),
-            OsString::from(&a),
-            OsString::from(&b),
-        ];
-
-        let count = push_arg_paths_into_pending(&pending, &authorized, argv.into_iter().skip(1));
-        assert_eq!(count, 2);
-
-        let stored = pending.lock().unwrap();
-        assert_eq!(stored.len(), 2);
-        assert!(stored.iter().any(|p| p.ends_with("a.txt")));
-        assert!(stored.iter().any(|p| p.ends_with("b.md")));
-    }
-
-    #[test]
-    fn ignores_bogus_paths_and_flags() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let real = dir.path().join("real.txt");
-        std::fs::write(&real, "x").unwrap();
-
-        let pending = Mutex::new(Vec::<String>::new());
-        let authorized = AuthorizedPaths::new();
-        let argv = vec![
-            os("/usr/local/bin/jotra"),
-            OsString::from(&real),
-            os("/tmp/jotra-bogus-does-not-exist.txt"),
-            os("--foo"),
-            os("-v"),
-        ];
-
-        let count = push_arg_paths_into_pending(&pending, &authorized, argv.into_iter().skip(1));
-        assert_eq!(count, 1);
-
-        let stored = pending.lock().unwrap();
-        assert_eq!(stored.len(), 1);
-        assert!(stored[0].ends_with("real.txt"));
-    }
-
-    #[test]
-    fn empty_args_leaves_pending_untouched() {
-        let pending = Mutex::new(vec!["preexisting".to_string()]);
-        let authorized = AuthorizedPaths::new();
-        let count =
-            push_arg_paths_into_pending(&pending, &authorized, std::iter::empty::<OsString>());
-        assert_eq!(count, 0);
-
-        let stored = pending.lock().unwrap();
-        assert_eq!(stored.len(), 1);
-        assert_eq!(stored[0], "preexisting");
-    }
-
     #[test]
     fn a_notes_folder_under_a_syncthing_marker_names_syncthing() {
         let dir = tempfile::TempDir::new().unwrap();
@@ -305,70 +337,5 @@ mod tests {
         std::fs::create_dir_all(&notes).unwrap();
 
         assert_eq!(sync_provider_for(&notes, Some(&home)), None);
-    }
-
-    #[test]
-    fn appends_to_existing_pending() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let f = dir.path().join("f.txt");
-        std::fs::write(&f, "x").unwrap();
-
-        let pending = Mutex::new(vec!["already-there.txt".to_string()]);
-        let authorized = AuthorizedPaths::new();
-        let count = push_arg_paths_into_pending(&pending, &authorized, vec![OsString::from(&f)]);
-        assert_eq!(count, 1);
-
-        let stored = pending.lock().unwrap();
-        assert_eq!(stored.len(), 2);
-        assert_eq!(stored[0], "already-there.txt");
-        assert!(stored[1].ends_with("f.txt"));
-    }
-
-    #[test]
-    fn realistic_cold_launch_argv() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let a = dir.path().join("file_a.rs");
-        let b = dir.path().join("file_b.md");
-        std::fs::write(&a, "fn main() {}").unwrap();
-        std::fs::write(&b, "# hi").unwrap();
-
-        let pending = Mutex::new(Vec::<String>::new());
-        let authorized = AuthorizedPaths::new();
-
-        let argv: Vec<OsString> = vec![
-            os("C:\\Program Files\\Jotra\\jotra.exe"),
-            OsString::from(&a),
-            OsString::from(&b),
-            os("/tmp/jotra-not-real-1234.txt"),
-            os("--foo"),
-        ];
-
-        let count = push_arg_paths_into_pending(&pending, &authorized, argv.into_iter().skip(1));
-        assert_eq!(count, 2);
-
-        let stored = pending.lock().unwrap();
-        assert_eq!(stored.len(), 2);
-        assert!(stored.iter().any(|p| p.ends_with("file_a.rs")));
-        assert!(stored.iter().any(|p| p.ends_with("file_b.md")));
-    }
-
-    #[test]
-    fn push_arg_paths_records_authorization_for_each_pushed_path() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let a = dir.path().join("auth_a.txt");
-        std::fs::write(&a, "x").unwrap();
-
-        let pending = Mutex::new(Vec::<String>::new());
-        let authorized = AuthorizedPaths::new();
-
-        let count = push_arg_paths_into_pending(&pending, &authorized, vec![OsString::from(&a)]);
-        assert_eq!(count, 1);
-
-        let stored = pending.lock().unwrap();
-        let canonical = stored[0].clone();
-        drop(stored);
-
-        assert!(authorized.consume_for_open(&canonical));
-        assert!(!authorized.consume_for_open(&canonical));
     }
 }

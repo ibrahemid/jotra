@@ -1,33 +1,42 @@
 use jotra_core::buffer::document::BufferDocument;
-use jotra_core::config::{ConfigDiagnostic, JotraConfig};
+use jotra_core::config::{ConfigDiagnostic, JotraConfig, LenientConfig};
 use jotra_core::data_folder::{DataFolder, DataFolderError, DataFolderSources};
 use jotra_core::events::bus::EventBus;
+use jotra_core::notes::containment::lookup::{self, SharedHold};
 use jotra_core::notes::identity::{identity_to_keep, observe_file, FileIdentity, SourceState};
 use jotra_core::notes::DataFolderGuard;
 use jotra_core::preview::ContentRendererRegistry;
-use jotra_core::recovery::RecoveredBuffer;
+use jotra_core::recovery::{
+    last_seen_before, DatabaseContents, RecoveredBuffer, ReplacedDatabase, UnmadeFile, UnsavedText,
+};
 use jotra_core::serial::KeyedQueue;
+use jotra_core::startup::FolderAsks;
+use jotra_core::text_encoding::{KnownEncoding, TextEncoding};
 use jotra_core::update::UpdatePhase;
 use jotra_core::user_variables::{read_user_variable, UserVariable};
 use jotra_core::watcher::pending::RemovalHolds;
 use jotra_core::watcher::reconcile::ReconcileGate;
 use jotra_plugin::transform::builtins::register_builtins;
 use jotra_plugin::transform::TransformRegistry;
-use jotra_storage::buffer_store::BufferStore;
+use jotra_storage::buffer_store::{BufferStore, RecoveredLanding, RecoveredText, RecoveredWrite};
+use jotra_storage::chat_store::ChatStore;
 use jotra_storage::command_usage::CommandUsageStore;
 use jotra_storage::config_store::ConfigStore;
 use jotra_storage::consistency::ConsistencyChecker;
 use jotra_storage::database::connection::open_database;
-use jotra_storage::database::migrations::run_migrations;
+use jotra_storage::database::damaged::{is_damaged, open_or_replace, set_aside};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
+use std::time::{Duration, Instant};
 use tracing::{info, warn};
 
+use jotra_storage::errors::{StorageError, StorageResult};
 use jotra_storage::layout_state::LayoutStateStore;
 use jotra_storage::note_history::NoteHistoryStore;
-use jotra_storage::notes_index::NotesIndexStore;
+use jotra_storage::notes_index::{self, NoteToIndex, NotesIndexStore};
+use jotra_storage::pane_layout::PaneLayoutStore;
 use jotra_storage::paths::file_name_only;
 use jotra_storage::tab_rows::TabRowStore;
 use jotra_storage::write_lock::WriteLock;
@@ -37,9 +46,33 @@ use crate::poison::recover_poison;
 use crate::preview::handler::RenderCache;
 use crate::quit::QuitState;
 use crate::security::{canonicalize_root, AuthorizedPaths};
-use crate::watcher::handler::{IgnoreSet, WatcherHandle};
+use crate::watcher::handler::{IgnoreSet, InboxWatcher, WatcherHandle};
 use crate::watcher::moves::FileTracking;
-use crate::watcher::open_files::{NoOpenNotes, OpenFileWatcher, OpenNotes};
+use crate::watcher::open_files::{NoOpenNotes, OpenFileRegistry, OpenFileWatcher, OpenNotes};
+
+/// How long the launch waits, in all, for the folders and files outside its
+/// data folder. No window is up yet, so one on a share that stopped answering
+/// counts as not there.
+const LAUNCH_ANSWER_LIMIT: Duration = Duration::from_secs(2);
+
+/// How long what comes after one of those still gets, so a single silent share
+/// does not cost the launch everything behind it.
+const LAST_ANSWER_LIMIT: Duration = Duration::from_millis(500);
+
+/// How long the launch waits for the default notes folder, whatever it waited
+/// before. Nothing is left to fall back to, so Jotra does not start without it,
+/// and a drive that has to wake up first gets the time for it.
+const DEFAULT_FOLDER_LIMIT: Duration = Duration::from_secs(10);
+
+/// When the launch stops waiting for its next question, with `deadline` the end
+/// of [`LAUNCH_ANSWER_LIMIT`].
+fn answer_by(deadline: Instant) -> Instant {
+    deadline.max(Instant::now() + LAST_ANSWER_LIMIT)
+}
+
+/// How long a look at which tab a file is open in waits for the tabs on other
+/// files to say where theirs are.
+const OPEN_TABS_LIMIT: Duration = Duration::from_millis(500);
 
 /// What Jotra last saw on disk for one note.
 ///
@@ -50,7 +83,7 @@ pub use jotra_core::notes::guard::DiskState;
 /// Reads `path`'s metadata to complete a record around an already computed
 /// digest, falling back to `size` when the metadata is gone.
 fn disk_state_of(path: &Path, hash: jotra_core::hash::Sha256Digest, size: u64) -> DiskState {
-    let metadata = std::fs::metadata(path).ok();
+    let metadata = lookup::metadata(path).ok();
     DiskState {
         hash,
         size: metadata.as_ref().map(|m| m.len()).unwrap_or(size),
@@ -127,22 +160,26 @@ pub struct AppState {
     pub store: Mutex<BufferStore>,
     pub config_store: ConfigStore,
     pub config: Mutex<JotraConfig>,
-    /// The values in config.toml the launch's read could not use
+    /// The values in config.toml the last read could not use
     /// ([`JotraConfig::parse_lenient`], ADR-048). While any are held, nothing
     /// writes config.toml ([`crate::commands::config::persist_config`]): the
-    /// running copy carries a default in place of each, and writing it would
-    /// put those defaults over the person's file. Cleared by a reload that
-    /// reads the file in full.
+    /// running copy carries something else in place of each, a default after a
+    /// launch and the last good value after a reload, and writing it would put
+    /// that over the person's file. Cleared by a read of the file in full.
     pub config_diagnostics: Mutex<Vec<ConfigDiagnostic>>,
     /// How often each palette command ran, which ranks the palette (ADR-048).
     /// Holds its own connection, so a command run never waits on a save.
     pub command_usage: CommandUsageStore,
+    /// How the editor panes were left, beside the tabs whose ids it names
+    /// (ADR-056). Holds its own connection, so a change of tab never waits on
+    /// a save.
+    pub pane_layout: PaneLayoutStore,
     pub jotra_dir: PathBuf,
     pub buffers_dir: PathBuf,
     /// Canonical root of the notes folder. Always exists; created at startup.
     ///
-    /// Replaced in place when the user moves the folder from Settings, which
-    /// is the one thing that changes it while Jotra runs. Read it through
+    /// Replaced in place when the user moves the folder or picks another one
+    /// in Settings; nothing else changes it while Jotra runs. Read it through
     /// [`AppState::notes_root`] rather than holding the guard: every write
     /// gate and every note command asks for it, and a held read guard would
     /// block the move for as long as the caller lives.
@@ -174,7 +211,7 @@ pub struct AppState {
     ///
     /// Behind a lock beside [`AppState::notes_root`] and cleared by
     /// [`AppState::set_notes_root`], because it describes the folder the
-    /// settings name: once the user has moved the notes somewhere Jotra kept,
+    /// settings name: once the user has moved the folder or picked another one,
     /// the settings name that folder and there is nothing left to say. Read it
     /// through [`AppState::notes_root_fallback`].
     pub notes_root_fallback: RwLock<Option<NotesRootFallback>>,
@@ -254,11 +291,15 @@ pub struct AppState {
     /// answered [`jotra_core::events::bus::JotraEvent::FlushBeforeQuit`] by
     /// writing everything it was holding inside the autosave debounce window.
     /// The shutdown path waits on that answer, but only as far as
-    /// [`jotra_core::recovery::QUIT_FLUSH_TIMEOUT`].
+    /// [`jotra_core::recovery::quit_flush_limit`].
     pub quit: Arc<QuitState>,
     /// Notes whose text this launch took from the unsaved-text journal
     /// (ADR-044). Consumed by the `get_recovered_buffers` command and cleared.
     pub recovered_buffers: Mutex<Vec<RecoveredBuffer>>,
+    /// The databases this launch found damaged and started anew
+    /// ([`jotra_storage::database::damaged`]). Consumed by the
+    /// `get_replaced_databases` command.
+    pub replaced_databases: Mutex<Vec<ReplacedDatabase>>,
     /// `true` when the previous session ended without a clean marker. For
     /// diagnostics and test assertions: the journal is read on every launch,
     /// so nothing is restored on this flag's account.
@@ -267,10 +308,13 @@ pub struct AppState {
     pub workspace_root: Mutex<Option<PathBuf>>,
     /// Live workspace directory watcher; replaced when the root changes.
     pub workspace_watcher: Mutex<Option<WatcherHandle>>,
+    /// The folders asked for from outside the window
+    /// ([`crate::startup::open_asked_folder`]).
+    pub folder_asks: FolderAsks,
     /// Canonical root of the watched inbox folder, if any (ADR-018).
     pub inbox_root: Mutex<Option<PathBuf>>,
     /// Live inbox watcher; replaced when the inbox path changes.
-    pub inbox_watcher: Mutex<Option<WatcherHandle>>,
+    pub inbox_watcher: Mutex<Option<InboxWatcher>>,
     /// Coalesces deferred FTS reindexes off the autosave path (ADR-020).
     pub fts_scheduler: FtsScheduler,
     /// In-memory workspace file-name index (ADR-026). Shared with the watcher
@@ -331,14 +375,23 @@ impl AppState {
         std::fs::create_dir_all(&buffers_dir)?;
 
         let db_path = data_folder.index.clone();
-        let conn = open_database(&db_path)?;
-        run_migrations(&conn)?;
+        let opened = open_or_replace(&db_path, chrono::Utc::now()).map_err(as_launch_error)?;
+        let conn = opened.conn;
+        let replaced = |held| {
+            move |kept_as: PathBuf| ReplacedDatabase {
+                held,
+                kept_as: file_name_only(&kept_as.to_string_lossy()),
+            }
+        };
+        let mut replaced_databases =
+            Vec::from_iter(opened.set_aside.map(replaced(DatabaseContents::Files)));
         info!(path = %file_name_only(&db_path.to_string_lossy()), "database initialized");
 
         // Second connection for layout-state persistence; migrations have
         // already created the table on the primary connection above.
         let layout_state = LayoutStateStore::new(open_database(&db_path)?);
         let tab_rows = TabRowStore::new(open_database(&db_path)?);
+        let pane_layout = PaneLayoutStore::new(open_database(&db_path)?);
         // Third connection, for the notes index, on the same grounds.
         let notes_index = Arc::new(NotesIndexStore::open(&db_path)?);
 
@@ -394,7 +447,8 @@ impl AppState {
             read_user_variable(UserVariable::NotesDir, |name| std::env::var_os(name))
                 .and_then(|value| value.into_string().ok());
         let home = dirs::home_dir();
-        let (notes_root, notes_root_fallback) = resolve_and_create_notes_root(
+        let deadline = Instant::now() + LAUNCH_ANSWER_LIMIT;
+        let (notes_root, notes_root_fallback) = resolve_notes_root_by(
             jotra_core::notes::NotesRootSources {
                 env_override: notes_env_override.as_deref(),
                 configured: config.notes.root.as_deref(),
@@ -402,6 +456,7 @@ impl AppState {
                 home: home.as_deref(),
             },
             &jotra_dir,
+            deadline,
         )?;
         info!(path = %file_name_only(&notes_root.to_string_lossy()), "notes folder ready");
 
@@ -419,11 +474,33 @@ impl AppState {
 
         // The version store is opened before the buffer store is handed to
         // anything, so no save can land before there is somewhere to keep
-        // what it replaced. A store that will not open costs versions and
-        // nothing else: the app runs, saves land, nothing is kept.
-        let note_history = Arc::new(NoteHistoryStore::open(&jotra_dir)?);
+        // what it replaced. A damaged one costs the versions it held and
+        // nothing else: a new one takes its place.
+        let (note_history, damaged_history) = open_note_history(&jotra_dir)?;
+        let note_history = Arc::new(note_history);
+        replaced_databases.extend(damaged_history.map(replaced(DatabaseContents::Versions)));
         note_history.set_notes_root(notes_root.clone());
         note_history.set_probe(Arc::new(crate::watcher::identity::PlatformIdentity));
+        let kept_for = folder_versions_were_kept_for(
+            &notes_root,
+            notes_root_fallback.as_ref(),
+            home.as_deref(),
+        );
+        match note_history.place_rows(&kept_for) {
+            Ok(0) => {}
+            Ok(placed) => info!(placed, "versions are kept by their files' whole paths"),
+            Err(error) => warn!(%error, "versions an earlier build kept are not listed"),
+        }
+        // The chats it kept are about that folder too, which is not the one in
+        // use when another stands in for it.
+        if kept_for != notes_root {
+            if let Err(error) = ChatStore::new(&jotra_dir).stamp_turns(&kept_for) {
+                warn!(
+                    kind = error.kind(),
+                    "chats an earlier build kept did not record their folder"
+                );
+            }
+        }
 
         let mut store = BufferStore::new(conn, buffers_dir.clone());
         store.set_history(Arc::clone(&note_history));
@@ -465,7 +542,22 @@ impl AppState {
         let RestoredText {
             recovered: recovered_buffers,
             disk_states: recovered_disk_states,
-        } = restore_unsaved_text(&store, &notes_root, config.files.default_extension);
+        } = restore_unsaved_text_by(
+            &store,
+            &notes_root,
+            config.files.default_extension,
+            deadline,
+        );
+
+        // When this launch fell back from a folder, the files an earlier one
+        // placed are in that folder, and one placed now is not.
+        if kept_for != notes_root {
+            if let Err(error) =
+                jotra_storage::notes_migration::record_files_folder(&store, &kept_for)
+            {
+                warn!(%error, "the folder the upgrade placed files in was not kept");
+            }
+        }
 
         // Every note becomes a file (ADR-028 §4). After recovery, so the text
         // the last session never flushed is in place before the pass reads
@@ -482,6 +574,7 @@ impl AppState {
                 piped: &piped_root,
             },
             chrono::Utc::now(),
+            answer_by(deadline),
         ) {
             Ok(report) => info!(
                 migrated = report.migrated,
@@ -510,22 +603,6 @@ impl AppState {
             Err(e) => warn!(error = %e, "failed to reclaim empty scratch buffers"),
         }
 
-        // Read-only consistency pass: surface backing files with no matching
-        // row and rows whose content file vanished. Repair policy is a
-        // separate ADR; for now this only logs (recovery #71).
-        match ConsistencyChecker::new(&store).check() {
-            Ok(report) => {
-                if !report.orphan_files.is_empty() || !report.missing_files.is_empty() {
-                    warn!(
-                        orphan_files = report.orphan_files.len(),
-                        missing_files = report.missing_files.len(),
-                        "storage consistency check found discrepancies at startup"
-                    );
-                }
-            }
-            Err(e) => warn!(error = %e, "storage consistency check failed"),
-        }
-
         let watcher_ignore = crate::watcher::handler::create_ignore_set();
 
         let authorized_paths = AuthorizedPaths::new();
@@ -537,13 +614,24 @@ impl AppState {
             );
         }
 
-        let workspace_root = config
-            .workspace
-            .root
-            .as_deref()
-            .map(std::path::PathBuf::from)
-            .and_then(|p| canonicalize_root(&p).ok())
-            .filter(|p| p.is_dir());
+        let mut answers = lookup::ask_each(
+            vec![config.workspace.root.clone(), config.inbox.path.clone()],
+            answer_by(deadline),
+            |folder: Option<String>| folder.and_then(|folder| mounted_folder(Path::new(&folder))),
+        )
+        .into_iter();
+        let mut next_folder = |name: &str| match answers.next() {
+            Some(Some(folder)) => folder,
+            _ => {
+                warn!(
+                    folder = name,
+                    "the folder did not answer; it counts as not there"
+                );
+                None
+            }
+        };
+        let workspace_root = next_folder("workspace");
+        let inbox_root = next_folder("inbox");
         if let Some(root) = &workspace_root {
             info!(
                 root = %file_name_only(&root.to_string_lossy()),
@@ -551,13 +639,6 @@ impl AppState {
             );
         }
 
-        let inbox_root = config
-            .inbox
-            .path
-            .as_deref()
-            .map(std::path::PathBuf::from)
-            .and_then(|p| canonicalize_root(&p).ok())
-            .filter(|p| p.is_dir());
         if let Some(root) = &inbox_root {
             info!(
                 root = %file_name_only(&root.to_string_lossy()),
@@ -587,6 +668,7 @@ impl AppState {
             config: Mutex::new(config),
             config_diagnostics: Mutex::new(read.diagnostics),
             command_usage,
+            pane_layout,
             jotra_dir,
             buffers_dir,
             notes_root: RwLock::new(notes_root),
@@ -621,9 +703,11 @@ impl AppState {
             notes_reconcile: Arc::new(ReconcileGate::new()),
             quit: Arc::new(QuitState::new()),
             recovered_buffers: Mutex::new(recovered_buffers),
+            replaced_databases: Mutex::new(replaced_databases),
             was_dirty_shutdown,
             workspace_root: Mutex::new(workspace_root),
             workspace_watcher: Mutex::new(None),
+            folder_asks: FolderAsks::default(),
             inbox_root: Mutex::new(inbox_root),
             inbox_watcher: Mutex::new(None),
             fts_scheduler: FtsScheduler::new(),
@@ -654,9 +738,9 @@ impl AppState {
         }
     }
 
-    /// Reclaims the space superseded rows left in the database and retires the
-    /// note versions past what is kept: once per launch, after the window has
-    /// shown (TS-35).
+    /// Reclaims the space superseded rows left in the database, retires the
+    /// note versions past what is kept and compares the rows with the files
+    /// they name: once per launch, after the window has shown (TS-35).
     ///
     /// A `VACUUM` holds the database's write lock and can take seconds on a
     /// large file, so it runs on a connection of its own with the notes
@@ -668,6 +752,10 @@ impl AppState {
     /// for the same reason: a table written on every save and pruned on a
     /// timer leaves a file of free pages behind, and a prune is never what a
     /// person is waiting on (`jotra_core::maintenance`).
+    ///
+    /// The comparison comes last. It asks about the file of every row, Recent's
+    /// too, and one on a share that stopped answering keeps it for as long as
+    /// the share does.
     pub fn run_startup_maintenance(&self) {
         let database = self.lock_store().database_path();
         if let Some(database) = database {
@@ -693,6 +781,25 @@ impl AppState {
             Ok(_) => {}
             Err(e) => warn!(error = %e, "note version retention failed"),
         }
+        self.report_inconsistencies();
+    }
+
+    /// Logs the files in the retired mirror folder no row accounts for, and the
+    /// rows whose file is gone. Nothing is repaired (recovery #71).
+    fn report_inconsistencies(&self) {
+        let on_record = ConsistencyChecker::new(&self.lock_store()).on_record();
+        match on_record.and_then(|files| files.check()) {
+            Ok(report) => {
+                if !report.orphan_files.is_empty() || !report.missing_files.is_empty() {
+                    warn!(
+                        orphan_files = report.orphan_files.len(),
+                        missing_files = report.missing_files.len(),
+                        "storage consistency check found discrepancies at startup"
+                    );
+                }
+            }
+            Err(e) => warn!(error = %e, "storage consistency check failed"),
+        }
     }
 
     /// The buffer store, held until the guard drops.
@@ -705,10 +812,14 @@ impl AppState {
     /// preview keeps the closed answer the poison gave it
     /// ([`BufferStore::mark_held_through_a_panic`]), and the documents already
     /// rendered lose their scripts with it ([`RenderCache::close_scripts`]).
+    ///
+    /// Every command waits for the store, so this thread asks the disk about no
+    /// path before the guard drops: a share that does not answer would keep the
+    /// store with it. Debug builds panic at one that is asked about (ADR-047).
     #[track_caller]
-    pub fn lock_store(&self) -> MutexGuard<'_, BufferStore> {
+    pub fn lock_store(&self) -> StoreGuard<'_> {
         let caller = std::panic::Location::caller();
-        self.store.lock().unwrap_or_else(|poisoned| {
+        let store = self.store.lock().unwrap_or_else(|poisoned| {
             tracing::error!(
                 file = caller.file(),
                 line = caller.line(),
@@ -719,7 +830,18 @@ impl AppState {
             self.preview_render_cache.close_scripts();
             self.store.clear_poison();
             store
-        })
+        });
+        StoreGuard {
+            store,
+            _held: SharedHold::taken_at(caller),
+        }
+    }
+
+    /// The file at `path` as the notes index takes it
+    /// ([`notes_index::note_to_index`]), asked with the store let go.
+    pub(crate) fn note_to_index(&self, path: &Path) -> Option<NoteToIndex> {
+        let notes_root = self.lock_store().notes_root()?.to_path_buf();
+        notes_index::note_to_index(&notes_root, path)
     }
 
     /// The notes folder as it stands now.
@@ -744,51 +866,130 @@ impl AppState {
     /// Reads config.toml again after another program wrote it, so the copy
     /// every command answers from is the file's and not the one from launch.
     ///
-    /// A file that no longer parses leaves the running config alone: the
-    /// person editing it gets the last good state, never the defaults, and
-    /// the reason is logged. A file that reads in full ends the hold the
-    /// launch put on config writes ([`AppState::config_diagnostics`]); one
-    /// that does not, while the hold stands, names what the file holds now.
-    /// Returns whether the copy was replaced.
+    /// The config is locked from the read to the swap, so a settings write
+    /// lands before both or after both, and neither undoes the other. Returns
+    /// whether the file read in full; one that did not leaves the running
+    /// config alone, and so does one that is not there yet.
     pub fn reload_config_from_disk(&self) -> bool {
-        match self.config_store.read() {
-            Ok(fresh) => {
-                let mut guard =
-                    recover_poison(self.config.lock(), "state::reload_config_from_disk");
-                *guard = fresh;
-                recover_poison(
-                    self.config_diagnostics.lock(),
-                    "state::reload_config_from_disk:diagnostics",
-                )
-                .clear();
-                true
-            }
+        let mut live = recover_poison(self.config.lock(), "state::reload_config_from_disk");
+        if self.awaits_first_answer() {
+            return false;
+        }
+        match self.config_store.read_lenient() {
+            Ok((read, _)) => self.take_in_config(&mut live, read),
             Err(error) => {
-                tracing::warn!(%error, "config.toml changed on disk but could not be read");
-                if let Ok((read, _)) = self.config_store.read_lenient() {
-                    let mut held = recover_poison(
-                        self.config_diagnostics.lock(),
-                        "state::reload_config_from_disk:diagnostics",
-                    );
-                    if !held.is_empty() && !read.diagnostics.is_empty() {
-                        *held = read.diagnostics;
-                    }
-                }
+                warn!(%error, "config.toml changed on disk but could not be read");
                 false
             }
         }
     }
 
-    /// Points Jotra at a different notes folder, after its files have been
-    /// moved there.
+    /// Whether the first launch's question has no answer in config.toml yet.
+    ///
+    /// The next launch asks it again for as long as there is no such file
+    /// (ADR-041 section 3), so until then only the answer writes one
+    /// ([`crate::commands::config::write_first_answer`]), and what would be
+    /// lost without it: a moved folder and a local key's mark.
+    pub(crate) fn awaits_first_answer(&self) -> bool {
+        self.first_run
+            && !self
+                .first_run_finished
+                .load(std::sync::atomic::Ordering::SeqCst)
+            && !self.config_store.path().exists()
+    }
+
+    /// Reads in an edit to config.toml no reload has read yet, as a reload
+    /// would, so what the caller does next lands on it. `live` is the config
+    /// behind the lock the caller holds. Returns whether there was one.
+    ///
+    /// # Errors
+    ///
+    /// As [`ConfigStore::read_edit`].
+    pub(crate) fn read_config_edit(&self, live: &mut JotraConfig) -> StorageResult<bool> {
+        let Some(read) = self.config_store.read_edit()? else {
+            return Ok(false);
+        };
+        self.take_in_config(live, read);
+        Ok(true)
+    }
+
+    /// Moves the running config to what config.toml was read to hold, and
+    /// returns whether it read in full.
+    ///
+    /// A file that did not leaves `live` alone, so the person editing it gets
+    /// the last good settings and never the defaults. What it holds that could
+    /// not be read is kept in [`AppState::config_diagnostics`], which holds
+    /// every write until the file reads in full. What changed here in the
+    /// meantime is then written, apart from a value the file changed as well.
+    fn take_in_config(&self, live: &mut JotraConfig, read: LenientConfig) -> bool {
+        for diagnostic in &read.diagnostics {
+            warn!(
+                key = %diagnostic.key,
+                line = diagnostic.line,
+                message = %diagnostic.message,
+                "config.toml value not read; the settings in use stay"
+            );
+        }
+        let is_read_in_full = read.diagnostics.is_empty();
+        *recover_poison(self.config_diagnostics.lock(), "state::take_in_config") = read.diagnostics;
+        if !is_read_in_full {
+            return false;
+        }
+        let on_file = read.config;
+        let Some(before) = self.config_store.take_unsaved_from() else {
+            *live = on_file;
+            return true;
+        };
+        *live = live
+            .with_changes(&before, &on_file)
+            .unwrap_or_else(|error| {
+                warn!(%error, "settings changed while config.toml could not be read were dropped");
+                on_file.clone()
+            });
+        if *live != on_file {
+            if let Err(error) = self.write_config(live) {
+                warn!(%error, "settings changed while config.toml could not be read are not written yet");
+                self.config_store.keep_unsaved_from(&on_file);
+            }
+        }
+        true
+    }
+
+    /// Writes `config` to config.toml, and with it whatever the running copy
+    /// held that the file did not.
+    pub(crate) fn write_config(&self, config: &JotraConfig) -> StorageResult<()> {
+        self.write_config_text(&self.config_store.serialize(config)?)?;
+        self.config_store.take_unsaved_from();
+        Ok(())
+    }
+
+    /// Writes `contents` over config.toml, recording them in the watcher
+    /// ignore set first.
+    ///
+    /// The key is the config file's canonical path under the config namespace,
+    /// which is what the config watcher looks up. The bare `config.toml` it used
+    /// to be was shared with every note of that name (ADR-028 section 6).
+    pub(crate) fn write_config_text(&self, contents: &str) -> StorageResult<()> {
+        let key = jotra_core::watcher::ignore::config_key(
+            &crate::watcher::handler::ignore_key_path(self.config_store.path()),
+        );
+        recover_poison(self.watcher_ignore.lock(), "state::write_config_text").record(
+            key,
+            contents.as_bytes(),
+            std::time::Instant::now(),
+        );
+        self.config_store.write_serialized(contents)
+    }
+
+    /// Points Jotra at a different notes folder: one its files have been moved
+    /// to, or one that was already there.
     ///
     /// `root` is expected to be canonical: it is compared against canonical
     /// paths by [`Self::is_within_notes`], and a spelling that differs would
     /// lock every note in the folder out of saving.
     pub fn set_notes_root(&self, root: PathBuf) {
-        // Every version is keyed by where its note sits inside this folder,
-        // so the store is told before anything can capture against the old
-        // one.
+        // Only files of this folder keep versions, so the store is told before
+        // anything can be saved into it.
         self.note_history.set_notes_root(root.clone());
         let mut guard = recover_poison(self.notes_root.write(), "state::set_notes_root");
         *guard = root.clone();
@@ -796,17 +997,19 @@ impl AppState {
         self.clear_notes_root_fallback();
         // The open-file watcher skips folders the notes watcher already
         // covers, so it has to be told where the notes are now.
-        let watcher = recover_poison(
-            self.open_file_watcher.lock(),
-            "state::set_notes_root:open_files",
-        );
-        if let Some(watcher) = watcher.as_ref() {
-            let mut registry = recover_poison(
-                watcher.registry().lock(),
-                "state::set_notes_root:open_files_registry",
-            );
+        if let Some(registry) = self.open_file_registry() {
             registry.set_notes_root(&root);
         }
+    }
+
+    /// Where the open files are, or `None` while they are not followed.
+    ///
+    /// Handed out rather than held: watching a folder takes as long as its disk
+    /// does to answer, and every opening and closing tab asks for this.
+    pub(crate) fn open_file_registry(&self) -> Option<Arc<OpenFileRegistry>> {
+        recover_poison(self.open_file_watcher.lock(), "state::open_file_registry")
+            .as_ref()
+            .map(|watcher| watcher.registry().clone())
     }
 
     /// Watches the folder holding `doc`'s file, so a change another program
@@ -958,16 +1161,13 @@ impl AppState {
     ///
     /// Asking twice for the same note and file costs nothing, so a path that
     /// cannot tell whether the tab is new should call it anyway.
+    ///
+    /// Where the path leads is asked here, before the registry, which every
+    /// opening and closing tab waits for.
     pub fn follow_note_path(&self, note_id: &str, path: &Path) {
-        {
-            let watcher = recover_poison(self.open_file_watcher.lock(), "state::follow_note_path");
-            if let Some(watcher) = watcher.as_ref() {
-                let mut registry = recover_poison(
-                    watcher.registry().lock(),
-                    "state::follow_note_path:registry",
-                );
-                registry.watch_parent_of(note_id, path);
-            }
+        let resolved = crate::watcher::handler::ignore_key_path(path);
+        if let Some(registry) = self.open_file_registry() {
+            registry.watch_parent_of(note_id, &resolved);
         }
         // What the filesystem calls this file, taken at the moment the tab
         // takes it. Without it, the first time the path stops holding anything
@@ -1017,15 +1217,9 @@ impl AppState {
     /// Releases the folder watch a note was holding, which the last tab in a
     /// folder closing is the end of.
     pub fn stop_following_note(&self, note_id: &str) {
-        let watcher = recover_poison(self.open_file_watcher.lock(), "state::stop_following_note");
-        let Some(watcher) = watcher.as_ref() else {
-            return;
-        };
-        let mut registry = recover_poison(
-            watcher.registry().lock(),
-            "state::stop_following_note:registry",
-        );
-        registry.unwatch_parent_of(note_id);
+        if let Some(registry) = self.open_file_registry() {
+            registry.unwatch_parent_of(note_id);
+        }
     }
 
     /// The folder the settings named that startup could not use, or `None`.
@@ -1154,15 +1348,75 @@ impl AppState {
     }
 }
 
+/// The buffer store, held by this thread ([`AppState::lock_store`]).
+///
+/// Every command waits for the store, so nothing on the thread asks the disk
+/// about a path before this is dropped ([`SharedHold`], ADR-047 rule 3).
+pub struct StoreGuard<'a> {
+    store: MutexGuard<'a, BufferStore>,
+    _held: SharedHold,
+}
+
+impl std::ops::Deref for StoreGuard<'_> {
+    type Target = BufferStore;
+
+    fn deref(&self) -> &BufferStore {
+        &self.store
+    }
+}
+
+impl std::ops::DerefMut for StoreGuard<'_> {
+    fn deref_mut(&mut self) -> &mut BufferStore {
+        &mut self.store
+    }
+}
+
+/// The version store's file in the data folder ([`NoteHistoryStore::open`]).
+const HISTORY_DB_FILE: &str = "history.db";
+
+/// Opens the version store. A damaged one is set aside, which the second
+/// answer names, and a new one takes its place.
+fn open_note_history(jotra_dir: &Path) -> StorageResult<(NoteHistoryStore, Option<PathBuf>)> {
+    match NoteHistoryStore::open(jotra_dir) {
+        Err(error) if is_damaged(&error) => {
+            let aside = set_aside(&jotra_dir.join(HISTORY_DB_FILE), chrono::Utc::now())?;
+            warn!(
+                %error,
+                kept_as = %file_name_only(&aside.to_string_lossy()),
+                "the version store is damaged; it was set aside and a new one made"
+            );
+            Ok((NoteHistoryStore::open(jotra_dir)?, Some(aside)))
+        }
+        opened => Ok((opened?, None)),
+    }
+}
+
+/// A database that did not open, as the error that stops the launch: one from a
+/// newer Jotra has a remedy of its own
+/// ([`jotra_core::startup::StartupFailure::of_app_state`]).
+fn as_launch_error(error: StorageError) -> Box<dyn std::error::Error> {
+    match error {
+        StorageError::SchemaTooNew { .. } => {
+            Box::new(jotra_core::startup::DatabaseTooNew(error.to_string()))
+        }
+        other => Box::new(other),
+    }
+}
+
 /// What the launch did with the unsaved-text journal.
 #[derive(Default)]
 pub struct RestoredText {
     /// Every note whose text was written to disk, once however many of its
-    /// texts were, or handed to its tab because its file is gone or could not
-    /// be made. The frontend's restore toast counts the first kind.
+    /// texts were, or handed to its tab because its file is gone, could not be
+    /// made, or took no text and nor did its folder. The frontend's restore
+    /// toast counts the notes whose own file holds the text, and names the
+    /// copies of the others. Text with no note that reached no file is listed
+    /// under the tab opened for it.
     pub recovered: Vec<RecoveredBuffer>,
-    /// What each restored note's file holds afterwards, when that was
-    /// established, keyed by buffer id. It seeds the write guard.
+    /// What the write guard takes each restored note's file to hold, keyed by
+    /// buffer id: what the launch found in it or wrote to it, or what the text
+    /// was typed over, for text handed to a tab that reads no file first
+    /// ([`last_seen_before`]).
     pub disk_states: HashMap<String, DiskState>,
 }
 
@@ -1172,33 +1426,55 @@ pub struct RestoredText {
 /// does nothing after the first launch of 0.6. Then every entry is released
 /// from its tab: each tab comes up showing its file, so no save of a tab
 /// carries any of this text, and none may clear it
-/// ([`BufferStore::release_unsaved_text`]). Then each entry goes through
-/// [`restore_recovered_buffer`], newest first: written into the note's file,
-/// or beside it when the file moved on, and removed from the journal once it
-/// is on disk. Newest first gives a note with no file its newest text as that
-/// file, with any older text beside it.
+/// ([`BufferStore::release_unsaved_text`]). Then the rows say where each
+/// note's text goes ([`plan_restore`]), and it is written there newest first:
+/// into the note's file, or beside it when the file moved on. What is on disk
+/// leaves the journal ([`settle_restore`]). Newest first gives a note with no
+/// file its newest text as that file, with any older text beside it.
 ///
-/// An entry stays in the journal when its text reached no file. A note whose
-/// file was deleted outside Jotra, or whose first file the launch could not
-/// make, has its newest text handed to its tab instead, and that entry becomes
-/// the tab's again, which putting the file back or saving it elsewhere
-/// settles. Older text of that note stays released for a later launch. Any
-/// other write that failed is left out of what the toast counts, because
-/// nothing was restored, and the next launch tries again. A row that does not
-/// decode is logged and stays too ([`BufferStore::unsaved_text`]).
+/// An entry stays in the journal when its text reached no file, and the note's
+/// newest such text is handed to its tab ([`hand_to_tab`]): a note whose file
+/// was deleted outside Jotra, one whose first file the launch could not make,
+/// and one whose file was not written, or did not answer, when nothing could be
+/// written beside it either. The next save of the tab settles the entry. Older
+/// text of that note stays released for a later launch. A note whose tab is
+/// closed gets its tab back once for each text somebody typed
+/// ([`UnsavedText::reopens_closed_tab`]), and the rest is kept for whoever
+/// reopens it. A row that does not decode is logged and stays too
+/// ([`BufferStore::unsaved_text`]).
 ///
-/// An entry whose note's row was deleted has no tab to go back to, and its
-/// text is written to a dated copy of its own ([`restore_orphaned_text`]).
+/// An entry with no row, its note's deleted or never there, has no tab to go
+/// back to. Nor has one whose note is read-only by now: its tab takes no text.
+/// Such text is written to a dated copy of its own ([`restore_orphaned_text`]),
+/// or gets a new tab when no folder takes one ([`open_tab_of_its_own`]).
 ///
 /// The toast counts notes: a note restored from two texts is one note, so it
 /// is listed once.
 ///
 /// Nothing here fails the launch. Every failure is a line in the log, and the
 /// text it concerns is still in the journal for the next one.
+///
+/// Nor does a file that does not answer hold the launch up. The rows say what
+/// goes where, and the files are looked at, read and written on threads of
+/// their own, which the launch waits for until [`LAUNCH_ANSWER_LIMIT`] has
+/// passed. The text of a note whose file has not answered by then goes to its
+/// tab.
 pub fn restore_unsaved_text(
     store: &BufferStore,
     notes_root: &Path,
     default_extension: jotra_core::config::FileExtension,
+) -> RestoredText {
+    let deadline = Instant::now() + LAUNCH_ANSWER_LIMIT;
+    restore_unsaved_text_by(store, notes_root, default_extension, deadline)
+}
+
+/// [`restore_unsaved_text`] for a launch that waits for its files until
+/// `deadline` ([`answer_by`]).
+fn restore_unsaved_text_by(
+    store: &BufferStore,
+    notes_root: &Path,
+    default_extension: jotra_core::config::FileExtension,
+    deadline: Instant,
 ) -> RestoredText {
     match store.carry_over_legacy_snapshots() {
         Ok(carried) if carried.journaled > 0 || carried.emptied > 0 => info!(
@@ -1228,261 +1504,667 @@ pub fn restore_unsaved_text(
         "restoring text the last session could not save"
     );
 
+    let first_files = FirstFiles::new(notes_root, default_extension, answer_by(deadline));
+    let (notes, work): (Vec<_>, Vec<_>) = by_note(journal.entries)
+        .into_iter()
+        .map(|entries| plan_restore(store, &first_files, entries))
+        .unzip();
+    let give_up_at = answer_by(deadline);
+    let landed = lookup::ask_each(work, give_up_at, move |work: RestoreWork| {
+        work.run(give_up_at)
+    });
     let mut restored = RestoredText::default();
-    let mut handed_to_tabs = HashSet::new();
-    let mut written = HashSet::new();
-    for entry in journal.entries.into_iter().rev() {
-        let entry_id = entry.entry_id;
-        let mut recovered = RecoveredBuffer {
-            id: entry.buffer_id,
-            content: entry.text,
-            removed_on_disk: false,
-            unmade_file: None,
-        };
-        let landing = match store.find(&recovered.id) {
-            Ok(Some(_)) => {
-                restore_recovered_buffer(store, notes_root, &recovered, default_extension)
-            }
-            Ok(None) => restore_orphaned_text(
-                notes_root,
-                entry.path.as_deref(),
-                &recovered.content,
-                default_extension,
-            ),
-            Err(e) => Err(e.to_string()),
-        };
-        match landing {
-            // Nothing is recorded for a note whose file was never read, so its
-            // first save reads it rather than trusting a record nobody took.
-            Ok(RecoveryLanding::Written(state)) => {
-                if let Some(state) = state {
-                    restored.disk_states.insert(recovered.id.clone(), state);
-                }
-                if let Err(e) = store.remove_unsaved_text_entry(entry_id) {
-                    warn!(buffer_id = %recovered.id, error = %e, "a restored journal entry could not be cleared");
-                }
-                if written.insert(recovered.id.clone()) {
-                    restored.recovered.push(recovered);
-                }
-            }
-            // The frontend seeds the tab from this rather than reading a file
-            // that is not there, and the entry stays until the person puts
-            // the file back. A tab shows one text, so only the newest goes.
-            Ok(RecoveryLanding::Withheld(unmade_file)) => {
-                if handed_to_tabs.insert(recovered.id.clone()) {
-                    if let Err(e) = store.give_unsaved_text_to_tab(entry_id) {
-                        warn!(buffer_id = %recovered.id, error = %e, "a journal entry handed to its tab could not be marked as the tab's");
-                    }
-                    recovered.removed_on_disk = true;
-                    recovered.unmade_file = unmade_file;
-                    restored.recovered.push(recovered);
-                }
-            }
-            Err(e) => warn!(
-                buffer_id = %recovered.id,
-                error = %e,
-                "recovery write failed; the text stays in the journal for the next launch"
-            ),
-        }
+    for (note, landed) in notes.into_iter().zip(landed) {
+        settle_restore(store, &first_files, note, landed, &mut restored);
     }
     restored
 }
 
-/// Writes journaled text whose note's row was deleted ("Remove from history",
-/// "Clear history") to a dated copy of its own, and answers that it was
-/// written (ADR-044 §3).
+/// The journal's entries, newest first, each note's together.
+fn by_note(entries: Vec<UnsavedText>) -> Vec<Vec<UnsavedText>> {
+    let mut notes: Vec<Vec<UnsavedText>> = Vec::new();
+    for entry in entries.into_iter().rev() {
+        let of_its_note = |note: &&mut Vec<UnsavedText>| note[0].buffer_id == entry.buffer_id;
+        match notes.iter_mut().find(of_its_note) {
+            Some(note) => note.push(entry),
+            None => notes.push(vec![entry]),
+        }
+    }
+    notes
+}
+
+/// The names the launch gives the notes that never had a file.
+struct FirstFiles<'a> {
+    notes_root: &'a Path,
+    /// What the notes folder holds, `None` when it did not answer.
+    listed: std::cell::OnceCell<Option<HashSet<String>>>,
+    answer_by: Instant,
+    now: chrono::DateTime<chrono::Utc>,
+    extension: jotra_core::config::FileExtension,
+}
+
+impl<'a> FirstFiles<'a> {
+    fn new(
+        notes_root: &'a Path,
+        extension: jotra_core::config::FileExtension,
+        answer_by: Instant,
+    ) -> Self {
+        Self {
+            notes_root,
+            listed: std::cell::OnceCell::new(),
+            answer_by,
+            now: chrono::Utc::now(),
+            extension,
+        }
+    }
+
+    fn listed(&self) -> Option<&HashSet<String>> {
+        let list = || {
+            let notes_root = self.notes_root.to_path_buf();
+            lookup::ask(self.answer_by, move || {
+                crate::notes::taken_names(&notes_root)
+            })
+        };
+        self.listed.get_or_init(list).as_ref()
+    }
+
+    /// Gives the note the file its first save would have given it
+    /// ([`crate::notes::attach_note_file`]), so a note recovered after a crash
+    /// carries the name it would have had if the crash had not happened.
+    fn attach(&self, store: &BufferStore, doc: &BufferDocument) -> Result<String, String> {
+        let listed = self
+            .listed()
+            .ok_or_else(|| "the folder does not answer".to_string())?;
+        crate::notes::attach_note_file(
+            store,
+            self.notes_root,
+            listed.clone(),
+            &doc.id,
+            &doc.title,
+            self.now,
+            self.extension,
+        )
+    }
+
+    /// That file as the tab names it when the launch could not make it.
+    fn unmade(&self, doc: &BufferDocument, path: Option<&str>) -> UnmadeFile {
+        let path = path.map(PathBuf::from).unwrap_or_else(|| {
+            let none = HashSet::new();
+            let listed = self.listed().unwrap_or(&none);
+            crate::notes::free_note_path(
+                self.notes_root,
+                &doc.title,
+                self.now,
+                self.extension,
+                listed,
+            )
+        });
+        unmade_file(self.notes_root, &path)
+    }
+}
+
+/// The file at `path` in `notes_root`, as a tab names it when it is not made.
+fn unmade_file(notes_root: &Path, path: &Path) -> UnmadeFile {
+    let name_of = |path: &Path| {
+        path.file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+    };
+    UnmadeFile {
+        name: name_of(path).unwrap_or_default(),
+        folder: name_of(notes_root).unwrap_or_else(|| notes_root.display().to_string()),
+    }
+}
+
+/// One note's journaled texts, newest first.
+struct NoteToRestore {
+    entries: Vec<UnsavedText>,
+    /// Where they go when no file takes them.
+    otherwise: Otherwise,
+    /// The note's row while it is in the history, so no tab shows it.
+    closed: Option<BufferDocument>,
+}
+
+/// Where a note's texts go when no file takes them.
+enum Otherwise {
+    /// The newest to the note's tab, which saves it to the note's file.
+    ItsTab,
+    /// The same for a note that never had a file: its tab names the one the
+    /// launch could not make.
+    ItsTabWithNoFile(FirstFile),
+    /// Each to a new tab. They have no row, or one that takes no text.
+    ATabOfItsOwn,
+    /// Nowhere. The note's row could not be read, and the next launch tries
+    /// again.
+    Nowhere,
+}
+
+struct FirstFile {
+    /// The path on the row, `None` when none could be recorded.
+    path: Option<String>,
+    /// The same file as the tab names it when it is not made.
+    unmade: UnmadeFile,
+}
+
+/// What the disk is asked to do with them. It owns all it needs, so a file that
+/// does not answer keeps a thread and not the launch.
+enum RestoreWork {
+    /// Written into the file the note's row names, or beside it when the file
+    /// moved on ([`RecoveredWrite::land`]).
+    IntoItsFile(Vec<RecoveredWrite>),
+    /// The same for a file the launch has just named, which the newest text
+    /// makes. Nothing is written beside a file that was not made.
+    IntoAFirstFile(Vec<RecoveredWrite>),
+    /// Written to dated copies, for text with no row: its note's was deleted
+    /// ("Remove from history", "Clear history"), or it was typed before its file
+    /// opened ([`BufferStore::record_typed_ahead`]). The same for text whose row
+    /// takes none by now.
+    IntoCopies {
+        notes_root: PathBuf,
+        /// Each text with the file it was typed for.
+        texts: Vec<(Option<String>, String)>,
+        extension: jotra_core::config::FileExtension,
+    },
+    /// Nothing, for the reason given: the row could not be read.
+    Refused(String),
+}
+
+/// Where one text ended up.
+enum Landed {
+    /// In the note's file, or a dated copy beside it.
+    InItsFile(Box<RecoveredLanding>),
+    /// In a dated copy of its own, at this path.
+    InACopy(PathBuf),
+    /// Nowhere: the note's file is gone.
+    FileGone,
+}
+
+/// Settles from the rows what becomes of one note's texts, naming a first file
+/// for a note that never had one.
 ///
-/// There is no row left, so no tab to hand the text to and no line ending on
-/// record: the copy holds the editor's text as it was kept. It goes beside the
-/// file the entry names while that file is there, and to the notes folder
-/// otherwise, named for that file, or for the day when the note never had one
-/// ([`jotra_core::recovery::plan_orphan_recovery`]). A dated copy never
-/// replaces a file, so nothing on disk is read or overwritten.
-fn restore_orphaned_text(
+/// The destination is the file the note's row names now, so a note moved since
+/// its save failed keeps its new name.
+fn plan_restore(
+    store: &BufferStore,
+    first_files: &FirstFiles<'_>,
+    entries: Vec<UnsavedText>,
+) -> (NoteToRestore, RestoreWork) {
+    let id = entries[0].buffer_id.as_str();
+    let doc = match store.find(id) {
+        Ok(Some(doc)) if !doc.read_only => doc,
+        Ok(takes_no_text) => {
+            let its_file = takes_no_text.and_then(|doc| doc.source_path);
+            let file_of = |entry: &UnsavedText| its_file.clone().or_else(|| entry.path.clone());
+            let work = RestoreWork::IntoCopies {
+                notes_root: first_files.notes_root.to_path_buf(),
+                texts: entries
+                    .iter()
+                    .map(|entry| (file_of(entry), entry.text.clone()))
+                    .collect(),
+                extension: first_files.extension,
+            };
+            let otherwise = Otherwise::ATabOfItsOwn;
+            return (NoteToRestore::with_no_tab(entries, otherwise), work);
+        }
+        Err(e) => {
+            return (
+                NoteToRestore::with_no_tab(entries, Otherwise::Nowhere),
+                RestoreWork::Refused(e.to_string()),
+            );
+        }
+    };
+    let first_file = doc.source_path.is_none().then(|| {
+        let path = first_files
+            .attach(store, &doc)
+            .inspect_err(|e| warn!(buffer_id = %id, error = %e, "the first file could not be named; its text goes to the tab"))
+            .ok();
+        FirstFile {
+            unmade: first_files.unmade(&doc, path.as_deref()),
+            path,
+        }
+    });
+    let writes: Result<Vec<RecoveredWrite>, _> = entries
+        .iter()
+        .map(|entry| store.plan_recovered_write(id, &entry.text))
+        .collect();
+    let otherwise = match first_file {
+        Some(first_file) => Otherwise::ItsTabWithNoFile(first_file),
+        None => Otherwise::ItsTab,
+    };
+    let work = match (writes, &otherwise) {
+        (Ok(writes), Otherwise::ItsTabWithNoFile(_)) => RestoreWork::IntoAFirstFile(writes),
+        (Ok(writes), _) => RestoreWork::IntoItsFile(writes),
+        (Err(e), _) => RestoreWork::Refused(e.to_string()),
+    };
+    let is_closed = doc.status == jotra_core::buffer::document::BufferStatus::History;
+    (
+        NoteToRestore {
+            entries,
+            otherwise,
+            closed: is_closed.then_some(doc),
+        },
+        work,
+    )
+}
+
+impl NoteToRestore {
+    /// Texts that have no tab to come back to.
+    fn with_no_tab(entries: Vec<UnsavedText>, otherwise: Otherwise) -> Self {
+        Self {
+            entries,
+            otherwise,
+            closed: None,
+        }
+    }
+
+    /// Whether the note's tab shows `entry` when no file takes it: an open tab
+    /// does, and a closed one when it opens again for it.
+    fn tab_shows(&self, entry: &UnsavedText) -> bool {
+        self.closed.as_ref().is_none_or(|row| {
+            let encoding = row
+                .encoding
+                .unwrap_or_else(jotra_core::text_encoding::TextEncoding::utf8);
+            entry.reopens_closed_tab(row.line_ending, encoding)
+        })
+    }
+}
+
+impl RestoreWork {
+    /// What became of each text, newest first, or why it is in no file. Texts
+    /// left out were not tried.
+    ///
+    /// Nothing is written once the launch has given up, at `give_up_at`: the
+    /// text stays in the journal, and its tab may be saving by then. No stamp
+    /// is passed to a write: this runs while the app state is still being
+    /// built, so no watcher exists yet to mistake it for somebody else's.
+    fn run(self, give_up_at: Instant) -> Vec<Result<Landed, String>> {
+        let is_awaited = || Instant::now() < give_up_at;
+        let land = |write: &RecoveredWrite| {
+            let landed = write.land_while(&is_awaited, None, None);
+            landed
+                .map(|landed| Landed::InItsFile(Box::new(landed)))
+                .map_err(|e| e.to_string())
+        };
+        match self {
+            Self::IntoItsFile(writes) => writes
+                .iter()
+                .map(|write| {
+                    let is_there = lookup::symlink_metadata(write.target()).is_ok();
+                    match jotra_core::recovery::plan_recovery(true, is_there) {
+                        jotra_core::recovery::RecoveryPlan::Withhold => Ok(Landed::FileGone),
+                        jotra_core::recovery::RecoveryPlan::Write => land(write),
+                    }
+                })
+                .collect(),
+            Self::IntoAFirstFile(writes) => {
+                let mut landed: Vec<Result<Landed, String>> = Vec::new();
+                for write in &writes {
+                    if landed.iter().any(Result::is_err) {
+                        break;
+                    }
+                    landed.push(land(write));
+                }
+                landed
+            }
+            Self::IntoCopies {
+                notes_root,
+                texts,
+                extension,
+            } => texts
+                .iter()
+                .map(|(path, text)| {
+                    let path = path.as_deref();
+                    restore_orphaned_text(&notes_root, path, text, extension, give_up_at)
+                        .map(Landed::InACopy)
+                })
+                .collect(),
+            Self::Refused(error) => vec![Err(error)],
+        }
+    }
+}
+
+/// Records what became of `note`'s texts, `landed` in the order of its entries,
+/// or `None` when its file has not answered.
+///
+/// The newest text decides what the window is told of the note. In a file, it
+/// is restored. In none, it goes to the note's tab ([`hand_to_tab`]), and the
+/// older texts that reached no file stay released. Of a closed note, that is the
+/// newest its tab opens again for, and the window is told nothing when there is
+/// none ([`NoteToRestore::tab_shows`]). Text with no tab to go to gets a new one
+/// each ([`open_tab_of_its_own`]).
+///
+/// A path named for a first file that was not made comes back off the row, as a
+/// refused first save's does, so the next launch names one again rather than
+/// reading it as a file somebody deleted.
+fn settle_restore(
+    store: &BufferStore,
+    first_files: &FirstFiles<'_>,
+    note: NoteToRestore,
+    landed: Option<Vec<Result<Landed, String>>>,
+    restored: &mut RestoredText,
+) {
+    let id = note.entries[0].buffer_id.clone();
+    let has_answered = landed.is_some();
+    if !has_answered {
+        warn!(buffer_id = %id, "a file did not answer; its text stays in the journal");
+    }
+    let landed = landed.unwrap_or_default();
+    if let Otherwise::ItsTabWithNoFile(first_file) = &note.otherwise {
+        if !matches!(landed.first(), Some(Ok(_))) {
+            give_up_first_file(store, &id, first_file, has_answered);
+        }
+    }
+    let mut landed = landed.into_iter();
+    let mut told: Option<RecoveredBuffer> = None;
+    for entry in &note.entries {
+        let copy = match landed.next() {
+            Some(Ok(Landed::InItsFile(landing))) => {
+                store.settle_recovered_write(&id, &landing);
+                // Nothing is recorded for a file that was never read, so the
+                // note's first save reads it rather than trusting a record
+                // nobody took. The record of a tab that was handed text stands.
+                let is_handed = told.as_ref().is_some_and(|told| told.not_saved);
+                if let Some(state) = landing.text.disk_state().filter(|_| !is_handed) {
+                    restored.disk_states.insert(id.clone(), state);
+                }
+                match landing.text {
+                    RecoveredText::SetAside { copy, .. } => Some(copy),
+                    RecoveredText::Restored(_) => None,
+                }
+            }
+            Some(Ok(Landed::InACopy(copy))) => Some(copy),
+            unwritten => {
+                if let Some(Err(e)) = &unwritten {
+                    warn!(buffer_id = %id, error = %e, "recovery write failed; the text stays in the journal");
+                }
+                let is_gone = matches!(unwritten, Some(Ok(Landed::FileGone)));
+                if matches!(note.otherwise, Otherwise::ATabOfItsOwn) {
+                    let (notes_root, extension) = (first_files.notes_root, first_files.extension);
+                    let opened = open_tab_of_its_own(store, entry, notes_root, extension);
+                    restored.recovered.extend(opened);
+                } else if told.is_none() && note.tab_shows(entry) {
+                    told = hand_to_tab(store, &note, entry, is_gone, restored);
+                }
+                continue;
+            }
+        };
+        if let Err(e) = store.remove_unsaved_text_entry(entry.entry_id) {
+            warn!(buffer_id = %id, error = %e, "a restored journal entry could not be cleared");
+        }
+        let told = told.get_or_insert_with(|| RecoveredBuffer {
+            id: id.clone(),
+            content: entry.text.clone(),
+            ..RecoveredBuffer::default()
+        });
+        told.copies
+            .extend(copy.map(|copy| copy.to_string_lossy().into_owned()));
+    }
+    restored.recovered.extend(told);
+}
+
+/// Takes the path named for a first file that was not made back off the row.
+/// One something is at stays, as far as a folder that answers can tell.
+fn give_up_first_file(store: &BufferStore, id: &str, first: &FirstFile, has_answered: bool) {
+    let Some(path) = first.path.as_deref() else {
+        return;
+    };
+    let given_back = match has_answered {
+        true => store.detach_source_path_with_no_file(id, path),
+        false => store.detach_source_path(id, path),
+    };
+    if let Err(e) = given_back {
+        warn!(buffer_id = %id, error = %e, "a minted path could not be taken back");
+    }
+}
+
+/// Hands `entry`, the newest text of `note` that its tab is to show, to that tab,
+/// and answers it as the window takes it. `None` for a note with no tab to hand
+/// it to.
+///
+/// The window puts the text into the tab before anything loads it: a tab that
+/// came up empty, or showing its file, would hide that there is any. The tab of
+/// a closed note opens for it, last in the row, because nothing else would show
+/// it. The entry is the tab's again and stays until a save of the text lands
+/// ([`BufferStore::offer_unsaved_text`]).
+///
+/// A file that `is_gone` was deleted, and the tab offers the ways out of that
+/// (ADR-033 decision 15). One that is there and took no text, or did not
+/// answer, is saved to as it was when the text was typed: the record the write
+/// guard starts from is the bytes the text was typed over, so a file that has
+/// changed since is not written over.
+fn hand_to_tab(
+    store: &BufferStore,
+    note: &NoteToRestore,
+    entry: &UnsavedText,
+    is_gone: bool,
+    restored: &mut RestoredText,
+) -> Option<RecoveredBuffer> {
+    let id = entry.buffer_id.as_str();
+    if note.closed.is_some() {
+        if let Err(e) = store.restore(id) {
+            warn!(buffer_id = %id, error = %e, "a closed note could not be opened for its text");
+            return None;
+        }
+    }
+    let mut handed = RecoveredBuffer {
+        id: id.to_string(),
+        content: entry.text.clone(),
+        ..RecoveredBuffer::default()
+    };
+    match &note.otherwise {
+        Otherwise::ATabOfItsOwn | Otherwise::Nowhere => return None,
+        Otherwise::ItsTabWithNoFile(first_file) => {
+            handed.removed_on_disk = true;
+            handed.unmade_file = Some(first_file.unmade.clone());
+        }
+        Otherwise::ItsTab if is_gone => handed.removed_on_disk = true,
+        Otherwise::ItsTab => {
+            handed.not_saved = true;
+            let last_seen = last_seen_before(entry.typed_over);
+            restored.disk_states.insert(id.to_string(), last_seen);
+        }
+    }
+    info!(buffer_id = %id, "text that reached no file goes to its tab");
+    if let Err(e) = store.offer_unsaved_text(entry) {
+        warn!(buffer_id = %id, error = %e, "a journal entry handed to its tab could not be marked as the tab's");
+    }
+    Some(handed)
+}
+
+/// Opens a new tab for `entry`, text with no note to go back to that no folder
+/// took a file for, and answers it as the window takes it. `None` when there is
+/// no tab, and the text is then the next launch's.
+///
+/// The tab is a note whose first file could not be made, in `notes_root` with
+/// `extension`, so it comes up under the bar that names the file and offers
+/// Save As…, and its next save or launch gives it that file
+/// ([`jotra_core::recovery::orphan_title`]).
+pub(crate) fn open_tab_of_its_own(
+    store: &BufferStore,
+    entry: &UnsavedText,
+    notes_root: &Path,
+    extension: jotra_core::config::FileExtension,
+) -> Option<RecoveredBuffer> {
+    let now = chrono::Utc::now();
+    let title = jotra_core::recovery::orphan_title(entry.path.as_deref(), now);
+    let opened = jotra_core::buffer::manager::BufferManager::new()
+        .create_buffer(Some(title))
+        .map_err(|e| e.to_string())
+        .and_then(|tab| {
+            store
+                .open_tab_for_unsaved_text(entry, &tab)
+                .map_err(|e| e.to_string())
+        });
+    let tab = match opened {
+        Ok(tab) => tab?,
+        Err(e) => {
+            warn!(buffer_id = %entry.buffer_id, error = %e, "text with no note got no tab; it stays in the journal");
+            return None;
+        }
+    };
+    info!(buffer_id = %tab.id, "text with no note that reached no file has a tab of its own");
+    let path =
+        crate::notes::free_note_path(notes_root, &tab.title, now, extension, &HashSet::new());
+    Some(RecoveredBuffer {
+        id: tab.id.clone(),
+        content: entry.text.clone(),
+        removed_on_disk: true,
+        unmade_file: Some(unmade_file(notes_root, &path)),
+        tab: Some(tab),
+        ..RecoveredBuffer::default()
+    })
+}
+
+/// Writes journaled text that has no row to a dated copy of its own (ADR-044
+/// §3), and answers where.
+///
+/// Its note's row was deleted, or it was typed before its file opened, so there
+/// is no tab to hand the text to and no line ending on record: the copy holds
+/// the editor's text as it was kept. It goes beside the file the entry names
+/// while that file is there, and to the notes folder otherwise, named for that
+/// file, or for the day when the note never had one
+/// ([`jotra_core::recovery::plan_orphan_recovery`]). It goes there too when the
+/// file's folder takes no new one, and when the file has not answered in half
+/// the time left until `give_up_at`. A dated copy never replaces a file, so
+/// nothing on disk is read or overwritten.
+pub(crate) fn restore_orphaned_text(
     notes_root: &Path,
     path: Option<&str>,
     text: &str,
     default_extension: jotra_core::config::FileExtension,
-) -> Result<RecoveryLanding, String> {
+    give_up_at: Instant,
+) -> Result<PathBuf, String> {
     let now = chrono::Utc::now();
-    let file_is_there = path.is_some_and(|path| std::fs::symlink_metadata(path).is_ok());
+    let file_is_there = path.is_some_and(|path| {
+        let path = PathBuf::from(path);
+        let half = give_up_at.saturating_duration_since(Instant::now()) / 2;
+        let is_there = move || lookup::symlink_metadata(&path).is_ok();
+        lookup::ask(Instant::now() + half, is_there).unwrap_or(false)
+    });
     let file_name = path.and_then(|path| Path::new(path).file_name());
-    let beside = match (
-        jotra_core::recovery::plan_orphan_recovery(file_is_there),
-        path,
-        file_name,
-    ) {
-        (jotra_core::recovery::OrphanPlan::BesideItsFile, Some(path), _) => PathBuf::from(path),
-        (_, _, Some(name)) => notes_root.join(name),
-        (_, _, None) => crate::notes::mint_note_path(notes_root, "", now, default_extension),
+    let write = |beside: &Path| {
+        if Instant::now() >= give_up_at {
+            return Err("nobody waits for the file any more".to_string());
+        }
+        jotra_storage::guarded::write_recovered_copy(beside, text.as_bytes(), now, None)
+            .map_err(|e| e.to_string())
     };
-    let copy = jotra_storage::guarded::write_recovered_copy(&beside, text, now, None)
-        .map_err(|e| e.to_string())?;
-    info!(
-        recovered = %file_name_only(&copy.to_string_lossy()),
-        "text of a note removed from history was written to a file of its own"
-    );
-    Ok(RecoveryLanding::Written(None))
-}
-
-/// Writes a note's journaled text back into its file, minting one first when
-/// the note never reached a file, and returns what that file holds afterwards,
-/// when that was established.
-///
-/// The mint is the same policy the first keystroke uses
-/// ([`crate::notes::attach_note_file`]), so a note recovered after a crash
-/// carries the name it would have had if the crash had not happened. When the
-/// launch cannot give the note that file, because the path cannot be recorded
-/// or the write fails, a recorded path comes back off the row, as a refused
-/// first save's does, so the next launch mints again rather than reading it as
-/// a file somebody deleted. The text stays in the journal and goes to the tab
-/// the way a withheld note's does: a tab that came up empty would let its next
-/// save replace the text, and putting the file back mints the file then.
-///
-/// The write goes through
-/// [`restore_recovered_content`](BufferStore::restore_recovered_content),
-/// which leaves a file that moved on while Jotra was down exactly as it is and
-/// writes the text beside it. A relaunch is precisely when a sync client has
-/// had time to deliver a newer version, and the journaled text is the older
-/// one by definition. The destination is the file the note's row names now, so
-/// a note moved since its save failed keeps its new name.
-///
-/// A note whose file was never opened, because its bytes are not on this
-/// machine or it is over the size Jotra opens without asking, comes back with
-/// nothing: the first save reads it instead.
-///
-/// No stamp is passed: this runs while the app state is still being built, so
-/// no watcher exists yet to mistake the write for somebody else's. The flags
-/// come from the filesystem for the same reason — there is no test double in
-/// the running app.
-///
-/// A note that had a file and no longer has one is the exception, and it is
-/// the only case that reaches no write at all
-/// ([`jotra_core::recovery::plan_recovery`]). Its file was deleted, and putting
-/// it back at a relaunch is the same harm as putting it back at a save, so the
-/// text stays in the journal and the tab comes up removed on disk (ADR-033
-/// decision 15). Nothing is left beside the path either: a dated copy in a
-/// folder somebody cleared is a file they did not ask for.
-fn restore_recovered_buffer(
-    store: &BufferStore,
-    notes_root: &std::path::Path,
-    recovered: &RecoveredBuffer,
-    default_extension: jotra_core::config::FileExtension,
-) -> Result<RecoveryLanding, String> {
-    let doc = store.get(&recovered.id).map_err(|e| e.to_string())?;
-    let had_file = doc.source_path.is_some();
-    let file_is_there = doc
-        .source_path
-        .as_deref()
-        .is_some_and(|path| std::fs::symlink_metadata(path).is_ok());
-    if jotra_core::recovery::plan_recovery(had_file, file_is_there)
-        == jotra_core::recovery::RecoveryPlan::Withhold
-    {
-        info!(buffer_id = %recovered.id, "the note's file is gone; its text goes to the tab");
-        return Ok(RecoveryLanding::Withheld(None));
-    }
-    let minted = if had_file {
-        None
-    } else {
-        let now = chrono::Utc::now();
-        let unmade = unmade_file(notes_root, &doc.title, now, default_extension);
-        match crate::notes::attach_note_file(
-            store,
+    let write_in_notes_folder = || match file_name {
+        Some(name) => write(&notes_root.join(name)),
+        None => write(&crate::notes::mint_note_path(
             notes_root,
-            &recovered.id,
-            &doc.title,
+            "",
             now,
             default_extension,
-        ) {
-            Ok(path) => Some((path, unmade)),
-            Err(e) => {
-                warn!(buffer_id = %recovered.id, error = %e, "the first file could not be named; its text goes to the tab");
-                return Ok(RecoveryLanding::Withheld(Some(unmade)));
-            }
-        }
+        )),
     };
-    match (
-        store.restore_recovered_content(&recovered.id, &recovered.content, None, None),
-        minted,
+    let copy = match (
+        jotra_core::recovery::plan_orphan_recovery(file_is_there),
+        path,
     ) {
-        (Ok(outcome), _) => Ok(RecoveryLanding::Written(outcome.disk_state())),
-        (Err(e), Some((path, unmade))) => {
-            warn!(buffer_id = %recovered.id, error = %e, "the first file could not be made; its text goes to the tab");
-            if let Err(e) = store.detach_source_path_with_no_file(&recovered.id, &path) {
-                warn!(buffer_id = %recovered.id, error = %e, "a minted path could not be taken back");
-            }
-            Ok(RecoveryLanding::Withheld(Some(unmade)))
-        }
-        (Err(e), None) => Err(e.to_string()),
-    }
+        (jotra_core::recovery::OrphanPlan::BesideItsFile, Some(path)) => write(Path::new(path))
+            .or_else(|e| {
+                info!(error = %e, "a folder took no copy; the text goes to the notes folder");
+                write_in_notes_folder()
+            }),
+        _ => write_in_notes_folder(),
+    }?;
+    info!(
+        recovered = %file_name_only(&copy.to_string_lossy()),
+        "text with no tab to go to was written to a file of its own"
+    );
+    Ok(copy)
 }
 
-/// The file a note's first save would make in `notes_root`, as the tab names
-/// it when the launch could not make it.
-fn unmade_file(
-    notes_root: &Path,
-    title: &str,
-    now: chrono::DateTime<chrono::Utc>,
-    extension: jotra_core::config::FileExtension,
-) -> jotra_core::recovery::UnmadeFile {
-    let path = crate::notes::mint_note_path(notes_root, title, now, extension);
-    let name = path
-        .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let folder = notes_root
-        .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_else(|| notes_root.display().to_string());
-    jotra_core::recovery::UnmadeFile { name, folder }
-}
-
-/// Where a note's recovered text ended up at the relaunch.
-enum RecoveryLanding {
-    /// It was written into the note's file, or a dated copy of its own, which
-    /// then held what the [`DiskState`] describes when the file could be
-    /// described at all.
-    Written(Option<DiskState>),
-    /// Nothing was written: the note's file is gone, or the launch could not
-    /// give a note with no file its first one, which is the file named here.
-    /// The text goes to the tab, which comes up held with its saves.
-    Withheld(Option<jotra_core::recovery::UnmadeFile>),
-}
-
-/// The open tab a path is loaded in, read off the buffer rows.
+/// The open tab a path is loaded in, read off the buffer rows, and the encoding
+/// it reads its file in.
 ///
 /// The one authority the chat pane accepts for a file outside the notes
 /// folder: a path is reachable because a tab has it open, and the tab set is
 /// what says so. One row list per attach or per apply, which is a click rather
 /// than a keystroke.
+///
+/// A row holds the spelling its tab was opened under, so where its path leads
+/// is asked of the disk, with the store let go and for [`OPEN_TABS_LIMIT`] at
+/// most. A tab on a share that stopped answering is then on the path its row
+/// names, and the tabs on other files are found without it.
 pub struct OpenTabs<'a>(&'a AppState);
 
+impl OpenTabs<'_> {
+    /// Each open tab's id, with the path its row names.
+    fn rows(&self) -> Vec<(String, String)> {
+        let rows = self
+            .0
+            .lock_store()
+            .list_by_status(jotra_core::buffer::document::BufferStatus::Active);
+        rows.unwrap_or_default()
+            .into_iter()
+            .filter_map(|doc| Some((doc.id, doc.source_path?)))
+            .collect()
+    }
+
+    /// Each open tab's id, with the file it is on, as
+    /// [`crate::security::resolve_for_containment`] spells it.
+    pub(crate) fn on_files(&self) -> Vec<(String, String)> {
+        resolved(self.rows())
+    }
+}
+
+/// `tabs` with every path resolved that answers in [`OPEN_TABS_LIMIT`].
+fn resolved(tabs: Vec<(String, String)>) -> Vec<(String, String)> {
+    let paths = tabs.iter().map(|(_, path)| path.clone()).collect();
+    let led_to = lookup::ask_each(paths, Instant::now() + OPEN_TABS_LIMIT, |path: String| {
+        crate::security::resolve_for_containment(Path::new(&path))
+    });
+    tabs.into_iter()
+        .zip(led_to)
+        .map(|((id, path), led_to)| (id, led_to.flatten().unwrap_or(path)))
+        .collect()
+}
+
 impl OpenNotes for OpenTabs<'_> {
+    /// `path` is one the caller has been through
+    /// [`crate::security::resolve_for_containment`] with. Nearly every row
+    /// holds its path in that spelling, so the rows are compared as they stand
+    /// before the disk is asked about any of them.
     fn note_at(&self, path: &Path) -> Option<String> {
-        // The caller hands a path already through `resolve_for_containment`,
-        // and a row holds the spelling the tab was opened under, so the row's
-        // path goes through the same resolution before the two are compared.
-        let wanted = path.to_string_lossy().into_owned();
-        let store = self.0.lock_store();
-        let rows = store
-            .list_by_status(jotra_core::buffer::document::BufferStatus::Active)
-            .ok()?;
-        rows.into_iter().find_map(|doc| {
-            let source = doc.source_path?;
-            let resolved = crate::security::resolve_for_containment(Path::new(&source))?;
-            (resolved == wanted).then_some(doc.id)
-        })
+        let wanted = path.to_string_lossy();
+        let on = |tabs: &[(String, String)]| {
+            let found = tabs.iter().find(|(_, path)| *path == wanted);
+            found.map(|(id, _)| id.clone())
+        };
+        let rows = self.rows();
+        on(&rows).or_else(|| on(&resolved(rows)))
     }
 
     fn open_files(&self) -> Vec<PathBuf> {
-        let store = self.0.lock_store();
-        let rows = store
-            .list_by_status(jotra_core::buffer::document::BufferStatus::Active)
-            .unwrap_or_default();
-        rows.into_iter()
-            .filter_map(|doc| doc.source_path)
-            .map(|source| crate::watcher::handler::ignore_key_path(Path::new(&source)))
+        self.on_files()
+            .into_iter()
+            .map(|(_, path)| PathBuf::from(path))
             .collect()
+    }
+
+    /// The row's encoding, weighed against `bytes` as the tab's own read weighs
+    /// it ([`jotra_storage::buffer_store::EncodingEvidence`]).
+    fn encoding_of(&self, note_id: &str, bytes: &[u8]) -> Option<TextEncoding> {
+        let (doc, evidence) = {
+            let store = self.0.lock_store();
+            (store.get(note_id).ok()?, store.encoding_evidence(note_id))
+        };
+        if doc.read_only {
+            return None;
+        }
+        let changed = doc
+            .source_path
+            .as_deref()
+            .and_then(|path| lookup::metadata(Path::new(path)).ok())
+            .and_then(|metadata| metadata.modified().ok());
+        Some(evidence.encoding_of(&doc, changed, bytes))
+    }
+
+    fn wrote(&self, note_id: &str, bytes: &[u8], encoding: TextEncoding) {
+        let digest = jotra_core::hash::sha256_bytes(bytes);
+        let known = KnownEncoding::of(bytes, digest, encoding);
+        self.0.lock_store().remember_known_encoding(note_id, known);
     }
 }
 
@@ -1496,6 +2178,11 @@ impl OpenNotes for OpenTabs<'_> {
 /// Closed tabs are not blessed: a file the person put away is not one the
 /// webview may write, and reopening it from the history list blesses it again
 /// ([`crate::commands::history::restore_buffer_inner`]).
+///
+/// The path the row holds is the one a save presents, and the disk is not
+/// asked where it leads: no window is up yet. That path is blessed once the
+/// tabs are listed
+/// ([`crate::commands::buffer::list_active_buffers_inner`]).
 pub fn bless_persisted_sources(store: &BufferStore, authorized_paths: &AuthorizedPaths) -> usize {
     let Ok(buffers) = store.list_by_status(jotra_core::buffer::document::BufferStatus::Active)
     else {
@@ -1506,7 +2193,7 @@ pub fn bless_persisted_sources(store: &BufferStore, authorized_paths: &Authorize
         let Some(source_path) = doc.source_path else {
             continue;
         };
-        authorized_paths.bless_source_path(&source_path);
+        authorized_paths.record_blessed_source(source_path);
         hydrated += 1;
     }
     hydrated
@@ -1527,9 +2214,23 @@ pub fn bless_persisted_sources(store: &BufferStore, authorized_paths: &Authorize
 /// The value that failed comes back as the second element for the Settings
 /// surface to show. Only the default failing is fatal, which is the existing
 /// startup-failure path.
+///
+/// A folder on a share that stopped answering is one that cannot be created:
+/// it is given up once [`LAUNCH_ANSWER_LIMIT`] has passed, and the default one
+/// after [`DEFAULT_FOLDER_LIMIT`].
 pub fn resolve_and_create_notes_root(
     sources: jotra_core::notes::NotesRootSources<'_>,
     jotra_dir: &Path,
+) -> Result<(PathBuf, Option<NotesRootFallback>), Box<dyn std::error::Error>> {
+    resolve_notes_root_by(sources, jotra_dir, Instant::now() + LAUNCH_ANSWER_LIMIT)
+}
+
+/// [`resolve_and_create_notes_root`] for a launch that waits for the folders
+/// before the default one until `deadline` ([`answer_by`]).
+fn resolve_notes_root_by(
+    sources: jotra_core::notes::NotesRootSources<'_>,
+    jotra_dir: &Path,
+    deadline: Instant,
 ) -> Result<(PathBuf, Option<NotesRootFallback>), Box<dyn std::error::Error>> {
     // Both spellings of the data folders. On macOS `jotra_dir` is `/var/...`
     // where the resolved path is `/private/var/...`, so a candidate is
@@ -1556,7 +2257,7 @@ pub fn resolve_and_create_notes_root(
         let Some(chosen) = candidate.map(str::trim).filter(|value| !value.is_empty()) else {
             continue;
         };
-        match usable_notes_root(chosen, sources.home, &guards) {
+        match usable_notes_root(chosen, sources.home, &guards, deadline) {
             Ok(root) => return Ok((root, fallback)),
             Err((reason, error)) => {
                 warn!(
@@ -1579,7 +2280,32 @@ pub fn resolve_and_create_notes_root(
             configured: None,
             ..sources
         })?;
-    Ok((create_and_canonicalize(&default)?, fallback))
+    let root = create_and_canonicalize(&default, Instant::now() + DEFAULT_FOLDER_LIMIT).map_err(
+        |error| jotra_core::startup::NotesFolderUnusable {
+            folder: default,
+            reason: error.to_string(),
+        },
+    )?;
+    Ok((root, fallback))
+}
+
+/// The folder the versions an earlier build named by their place inside the
+/// notes folder were kept for, which [`NoteHistoryStore::place_rows`] puts them
+/// in.
+///
+/// It is the folder in use, `in_use`, except on a launch that fell back from
+/// one that is not there: the versions are of that folder's files, and nothing
+/// of it is read here. A folder turned down for holding Jotra's own data was
+/// never one Jotra kept versions for.
+fn folder_versions_were_kept_for(
+    in_use: &Path,
+    fallback: Option<&NotesRootFallback>,
+    home: Option<&Path>,
+) -> PathBuf {
+    fallback
+        .filter(|fallback| fallback.reason == NotesRootFallbackReason::Unusable)
+        .and_then(|fallback| jotra_core::notes::resolve_notes_root(Some(&fallback.from), home).ok())
+        .unwrap_or_else(|| in_use.to_path_buf())
 }
 
 /// Resolves, creates and canonicalises one configured notes folder, or says
@@ -1593,6 +2319,7 @@ fn usable_notes_root(
     chosen: &str,
     home: Option<&Path>,
     guards: &[DataFolderGuard<'_>],
+    deadline: Instant,
 ) -> Result<PathBuf, (NotesRootFallbackReason, String)> {
     let unusable = |error: String| (NotesRootFallbackReason::Unusable, error);
     let holds = || {
@@ -1613,7 +2340,7 @@ fn usable_notes_root(
         return Err(holds());
     }
 
-    let root = create_and_canonicalize(&root).map_err(|e| unusable(e.to_string()))?;
+    let root = create_and_canonicalize(&root, deadline).map_err(|e| unusable(e.to_string()))?;
     if holds_jotra_data(&root, guards) {
         return Err(holds());
     }
@@ -1634,9 +2361,25 @@ fn holds_jotra_data(root: &Path, guards: &[DataFolderGuard<'_>]) -> bool {
         .any(|guard| jotra_core::notes::refuse_notes_root(root, root, *guard).is_some())
 }
 
-fn create_and_canonicalize(root: &std::path::Path) -> std::io::Result<PathBuf> {
-    std::fs::create_dir_all(root)?;
-    canonicalize_root(root)
+fn create_and_canonicalize(root: &Path, deadline: Instant) -> std::io::Result<PathBuf> {
+    let root = root.to_path_buf();
+    lookup::ask(answer_by(deadline), move || {
+        lookup::about_to_ask(&root);
+        std::fs::create_dir_all(&root)?;
+        canonicalize_root(&root)
+    })
+    .unwrap_or_else(|| {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "the folder does not answer",
+        ))
+    })
+}
+
+/// The folder at `path` resolved, or `None` when no folder is there.
+fn mounted_folder(path: &Path) -> Option<PathBuf> {
+    let root = canonicalize_root(path).ok()?;
+    lookup::metadata(&root).ok()?.is_dir().then_some(root)
 }
 
 /// The data folder for this launch: the data-folder variable under either
@@ -1660,12 +2403,61 @@ mod tests {
     // returns a `\\?\` prefix that every path the resolver hands back has been
     // stripped of, and the two never compare equal.
     use super::{
-        canonicalize_root, resolve_and_create_notes_root, NotesRootFallback,
-        NotesRootFallbackReason,
+        as_launch_error, canonicalize_root, folder_versions_were_kept_for,
+        resolve_and_create_notes_root, NotesRootFallback, NotesRootFallbackReason, StorageError,
     };
     use jotra_core::notes::NotesRootSources;
     use std::path::PathBuf;
     use tempfile::TempDir;
+
+    #[test]
+    fn a_database_from_a_newer_jotra_stops_the_launch_as_one() {
+        let newer = StorageError::SchemaTooNew {
+            db_version: 60,
+            binary_version: 55,
+        };
+        let locked = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+
+        assert!(as_launch_error(newer).is::<jotra_core::startup::DatabaseTooNew>());
+        assert!(as_launch_error(StorageError::Io(locked)).is::<StorageError>());
+    }
+
+    #[test]
+    fn versions_were_kept_for_the_folder_the_settings_name() {
+        let home = TempDir::new().unwrap();
+        let in_use = home.path().join("Jotra");
+        let away = home.path().join("Away");
+        let fell_back = |from: &str, reason| {
+            folder_versions_were_kept_for(
+                &in_use,
+                Some(&NotesRootFallback {
+                    from: from.to_string(),
+                    reason,
+                }),
+                Some(home.path()),
+            )
+        };
+        let unusable = NotesRootFallbackReason::Unusable;
+
+        assert_eq!(
+            folder_versions_were_kept_for(&in_use, None, Some(home.path())),
+            in_use
+        );
+        assert_eq!(fell_back(&away.to_string_lossy(), unusable), away);
+        assert_eq!(
+            fell_back("~/Away", unusable),
+            away,
+            "a folder typed by hand is the one a launch would have used"
+        );
+        assert_eq!(fell_back("Away", unusable), in_use, "it names no folder");
+        assert_eq!(
+            fell_back(
+                &away.to_string_lossy(),
+                NotesRootFallbackReason::HoldsJotraData
+            ),
+            in_use
+        );
+    }
 
     #[test]
     fn configured_notes_folder_is_created_and_used() {
@@ -1755,6 +2547,76 @@ mod tests {
         );
     }
 
+    #[cfg(debug_assertions)]
+    #[test]
+    fn a_configured_folder_that_does_not_answer_falls_back_to_the_default() {
+        use jotra_core::notes::containment::lookup;
+        use std::time::Instant;
+
+        let home = TempDir::new().unwrap();
+        let share = canonicalize_root(home.path()).unwrap().join("share");
+        // A file, so nothing is made there once it answers.
+        std::fs::write(&share, "x").unwrap();
+        let chosen = share.join("Notes").to_string_lossy().into_owned();
+        let stopped = lookup::stop_answering(&share);
+
+        let (root, fallback) = super::resolve_notes_root_by(
+            NotesRootSources {
+                env_override: None,
+                configured: Some(&chosen),
+                default_root: None,
+                home: Some(home.path()),
+            },
+            &jotra_dir(home.path()),
+            Instant::now(),
+        )
+        .unwrap();
+
+        assert_eq!(stopped.waiting(), 1, "the folder is still being asked");
+        assert_eq!(root, canonicalize_root(&home.path().join("Jotra")).unwrap());
+        assert_eq!(
+            fallback,
+            Some(NotesRootFallback {
+                from: chosen,
+                reason: NotesRootFallbackReason::Unusable,
+            })
+        );
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn a_default_folder_that_is_slow_to_answer_is_waited_for() {
+        use jotra_core::notes::containment::lookup;
+        use std::time::Duration;
+
+        let dir = TempDir::new().unwrap();
+        let home = canonicalize_root(dir.path()).unwrap();
+        let (share, default) = (home.join("share"), home.join("Jotra"));
+        std::fs::write(&share, "x").unwrap();
+        let chosen = share.join("Notes").to_string_lossy().into_owned();
+        let _silent = lookup::stop_answering(&share);
+        let asleep = lookup::stop_answering(&default);
+        let waking = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(3));
+            drop(asleep);
+        });
+
+        let (root, fallback) = resolve_and_create_notes_root(
+            NotesRootSources {
+                env_override: None,
+                configured: Some(&chosen),
+                default_root: None,
+                home: Some(&home),
+            },
+            &jotra_dir(&home),
+        )
+        .expect("nothing is left to fall back to, so the launch waits for it");
+
+        waking.join().unwrap();
+        assert_eq!(root, default);
+        assert_eq!(fallback.map(|fallback| fallback.from), Some(chosen));
+    }
+
     #[test]
     fn a_relative_env_override_alone_falls_through_to_the_default() {
         let home = TempDir::new().unwrap();
@@ -1796,6 +2658,18 @@ mod tests {
         );
 
         assert!(result.is_err(), "nothing is left to fall back to");
+        let error = result.unwrap_err();
+        let default = home.path().join("Jotra");
+        assert!(
+            error.to_string().starts_with(&*default.to_string_lossy()),
+            "the folder is not named: {error}"
+        );
+        let told = jotra_core::startup::StartupFailure::of_app_state(
+            error.as_ref(),
+            &jotra_dir(home.path()),
+            "20260901-101500",
+        );
+        assert_eq!(told.path, Some(default));
     }
 
     fn jotra_dir(home: &std::path::Path) -> PathBuf {

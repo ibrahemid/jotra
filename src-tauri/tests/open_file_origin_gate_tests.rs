@@ -6,8 +6,8 @@ use std::sync::{Arc, Mutex};
 
 use jotra_core::events::bus::JotraEvent;
 use jotra_tauri_lib::commands::buffer::{
-    close_buffer_inner, close_buffers_inner, delete_buffer_inner, read_buffer_content_inner,
-    save_buffer_content_inner,
+    close_buffer_inner, close_buffers_inner, decide_create_buffer, delete_buffer_inner,
+    read_buffer_content_inner, save_buffer_content_inner, CreateDecision,
 };
 use jotra_tauri_lib::commands::file::open_file_from_path;
 use jotra_tauri_lib::commands::history::{clear_history_inner, restore_buffer_inner};
@@ -245,7 +245,10 @@ fn autosave_writes_the_file_the_buffer_was_opened_from() {
 fn new_note(state: &AppState) -> jotra_core::buffer::document::BufferDocument {
     let store = state.store.lock().unwrap();
     let mut mgr = jotra_core::buffer::manager::BufferManager::new();
-    let doc = mgr.create_buffer(None).expect("mint");
+    let CreateDecision::Create(doc) = decide_create_buffer(&store, &mut mgr, None).expect("mint")
+    else {
+        panic!("no note without a file was open");
+    };
     store.insert(&doc).expect("persist");
     doc
 }
@@ -257,16 +260,21 @@ fn is_empty_dir(dir: &std::path::Path) -> bool {
 }
 
 #[test]
-fn first_save_of_a_new_note_creates_a_dated_file_in_the_notes_folder() {
+fn first_save_of_a_new_note_creates_its_file_in_the_notes_folder() {
     let dir = TempDir::new().unwrap();
     let state = make_state(&dir);
     let doc = new_note(&state);
 
     save_buffer_content_inner(&state, &doc.id, "just notes").expect("save");
 
+    assert!(
+        jotra_core::notes::is_minted_stem(&doc.title),
+        "{}",
+        doc.title
+    );
     let expected = state.notes_root().join(format!(
         "{}.{}",
-        jotra_core::notes::date_stem(doc.created_at),
+        doc.title,
         state.default_extension().as_str()
     ));
     assert_eq!(std::fs::read_to_string(&expected).unwrap(), "just notes");
@@ -284,29 +292,29 @@ fn first_save_of_a_new_note_creates_a_dated_file_in_the_notes_folder() {
 }
 
 #[test]
-fn the_dated_file_name_dedupes_when_todays_note_already_exists() {
+fn the_minted_file_name_dedupes_when_the_folder_already_holds_it() {
     let dir = TempDir::new().unwrap();
     let state = make_state(&dir);
     let doc = new_note(&state);
-    let day = jotra_core::notes::date_stem(doc.created_at);
+    let stem = &doc.title;
     let extension = state.default_extension().as_str();
-    std::fs::write(
-        state.notes_root().join(format!("{day}.{extension}")),
-        "yesterday's",
-    )
-    .unwrap();
+    let theirs = state.notes_root().join(format!("{stem}.{extension}"));
+    std::fs::write(&theirs, "theirs").unwrap();
 
-    save_buffer_content_inner(&state, &doc.id, "today's").expect("save");
+    save_buffer_content_inner(&state, &doc.id, "ours").expect("save");
 
+    let name = format!("{stem}-2.{extension}");
     assert_eq!(
-        std::fs::read_to_string(state.notes_root().join(format!("{day}-2.{extension}"))).unwrap(),
-        "today's"
+        std::fs::read_to_string(state.notes_root().join(&name)).unwrap(),
+        "ours"
     );
     assert_eq!(
-        std::fs::read_to_string(state.notes_root().join(format!("{day}.{extension}"))).unwrap(),
-        "yesterday's",
-        "the note already there is never written over"
+        std::fs::read_to_string(&theirs).unwrap(),
+        "theirs",
+        "the file already there is never written over"
     );
+    let row = state.store.lock().unwrap().get(&doc.id).unwrap();
+    assert_eq!(row.title, name, "the tab is called what its file is");
 }
 
 #[test]
@@ -973,10 +981,13 @@ fn an_open_tabs_file_outside_the_folder_can_still_be_renamed() {
     let renamed = rename_note_inner(&state, &id, "renamed").expect("rename");
 
     assert!(!std::path::Path::new(&canonical).exists());
-    assert!(renamed
-        .source_path
-        .as_deref()
-        .is_some_and(|path| path.ends_with("renamed.md")));
+    let now = renamed.source_path.expect("the row names its file");
+    assert!(now.ends_with("renamed.md"), "{now}");
+    assert!(state.authorized_paths.is_blessed_source(&now));
+    assert!(
+        !state.authorized_paths.is_blessed_source(&canonical),
+        "the name the file left is still writable"
+    );
 }
 
 /// A second launch's request for `paths`.

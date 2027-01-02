@@ -65,7 +65,9 @@ pub enum UpdatePhase {
     },
     /// The bundle finished downloading and is being installed.
     Installing,
-    /// The update is installed and the app is awaiting a restart.
+    /// The update is installed and the app is awaiting a restart. Nothing else
+    /// ends this phase: the running version stays the old one until then, and a
+    /// check would offer the same update again.
     Ready,
     /// The update flow failed. Carries a sanitized, user-safe message.
     Failed {
@@ -105,13 +107,41 @@ pub enum UpdateEvent {
     DownloadCompleted,
     /// Installation completed; the app is staged for restart.
     InstallCompleted,
-    /// The flow failed with the given sanitized message.
+    /// The flow failed.
     Errored {
-        /// Sanitized, user-safe description of the failure.
+        /// What the person is told ([`UpdateFailure::sentence`]).
         message: String,
     },
     /// The user dismissed the update surface.
     Dismissed,
+}
+
+/// Why a check or an install failed, as the person is told it. What the
+/// updater itself reported goes to the log.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UpdateFailure {
+    /// The update server could not be reached, stopped answering, or answered
+    /// with no release.
+    Unreachable,
+    /// The signature of the update is missing, or is not one Jotra accepts for
+    /// that version.
+    SignatureRefused,
+    /// Anything else that ended a check.
+    CheckFailed,
+    /// Anything else that ended an install.
+    InstallFailed,
+}
+
+impl UpdateFailure {
+    /// The sentence the window shows, which [`UpdateEvent::Errored`] carries.
+    pub fn sentence(self) -> &'static str {
+        match self {
+            UpdateFailure::Unreachable => "Could not reach the update server.",
+            UpdateFailure::SignatureRefused => "The update did not pass its signature check.",
+            UpdateFailure::CheckFailed => "Jotra could not check for updates.",
+            UpdateFailure::InstallFailed => "The update could not be installed.",
+        }
+    }
 }
 
 /// What a start the person asked for leaves.
@@ -187,9 +217,10 @@ impl UpdatePhase {
             ) => P::Failed { message },
 
             (
-                P::UpToDate | P::Available { .. } | P::Managed { .. } | P::Ready | P::Failed { .. },
+                P::UpToDate | P::Available { .. } | P::Managed { .. } | P::Failed { .. },
                 E::Dismissed,
             ) => P::Idle,
+            (P::Ready, E::Dismissed) => P::Ready,
 
             _ => {
                 return Err(IllegalTransition {

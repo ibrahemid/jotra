@@ -11,6 +11,8 @@ mod app_state;
 
 use app_state::AppStateBuilder;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use chrono::{NaiveDate, NaiveDateTime, Utc};
 use jotra_core::buffer::document::{BufferDocument, BufferStatus};
@@ -56,6 +58,11 @@ fn make_state(dir: &TempDir) -> AppState {
 /// A state holding one open tab `id`, at `source_path` when given.
 fn state_with(dir: &TempDir, id: &str, source_path: Option<&Path>) -> AppState {
     let state = make_state(dir);
+    open_tab(&state, id, source_path);
+    state
+}
+
+fn open_tab(state: &AppState, id: &str, source_path: Option<&Path>) {
     let now = Utc::now();
     state
         .store
@@ -81,7 +88,6 @@ fn state_with(dir: &TempDir, id: &str, source_path: Option<&Path>) -> AppState {
             view_choices: Default::default(),
         })
         .expect("insert");
-    state
 }
 
 struct FixedClipboard(ClipboardContents);
@@ -474,6 +480,126 @@ fn images_dropped_on_a_tab_with_no_file_are_named_and_not_opened() {
         vec!["Save the file first, so the image has a folder to go in".to_string()]
     );
     assert!(!state.authorized_paths.is_pending_open(&image));
+}
+
+/// Waits for `is_ready`, and fails the test when it never comes.
+fn wait_until(is_ready: impl Fn() -> bool) {
+    let started = Instant::now();
+    while !is_ready() {
+        assert!(started.elapsed() < Duration::from_secs(20), "never came");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// What `import` answers when tab `buf-1` closes once the import `has_begun`. Its
+/// first write waits until then, for the watcher's marks.
+fn closing_during<T: Send>(
+    state: &AppState,
+    has_begun: impl Fn() -> bool,
+    import: impl FnOnce() -> T + Send,
+) -> T {
+    std::thread::scope(|scope| {
+        let marks = state.watcher_ignore.lock().unwrap();
+        let import = scope.spawn(import);
+        wait_until(has_begun);
+        state.store.lock().unwrap().close("buf-1").unwrap();
+        drop(marks);
+        import.join().unwrap()
+    })
+}
+
+fn names_in(folder: &Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(folder)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
+}
+
+#[test]
+fn images_copied_for_a_tab_that_closed_meanwhile_are_removed_with_their_folder() {
+    for several in [false, true] {
+        let f = Fixture::new();
+        std::fs::write(f.outside.join("b.png"), OTHER_PNG).unwrap();
+        let state = f.state();
+        let stamps_before = state.watcher_ignore.lock().unwrap().len();
+        let (contents, notice) = if several {
+            let files = vec![f.outside.join("shot.png"), f.outside.join("b.png")];
+            (
+                ClipboardContents::Files(files),
+                "The tab closed before the images were added",
+            )
+        } else {
+            (picture(), "The tab closed before the image was added")
+        };
+        let answer = closing_during(
+            &state,
+            || f.note_dir.join("assets").exists(),
+            || f.paste(&state, contents),
+        );
+        assert_eq!(refused(answer), vec![notice.to_string()]);
+        assert_eq!(names_in(&f.note_dir), vec!["Trip plan.md".to_string()]);
+        assert_eq!(state.watcher_ignore.lock().unwrap().len(), stamps_before);
+    }
+}
+
+#[test]
+fn a_drop_on_a_tab_that_closed_meanwhile_leaves_the_images_that_were_there() {
+    let f = Fixture::new();
+    let assets = f.note_dir.join("assets");
+    std::fs::create_dir_all(&assets).unwrap();
+    std::fs::write(assets.join("shot.png"), PNG).unwrap();
+    std::fs::write(f.outside.join("b.png"), OTHER_PNG).unwrap();
+    std::fs::write(f.outside.join("doc.md"), "words").unwrap();
+    let state = f.state();
+    let paths =
+        ["shot.png", "b.png", "doc.md"].map(|name| authorize(&state, &f.outside.join(name)));
+    let result = closing_during(
+        &state,
+        || !state.authorized_paths.is_pending_open(&paths[0]),
+        || import_dropped_images_inner(&state, "buf-1", &paths),
+    )
+    .unwrap();
+    assert_eq!(result.markdown, "");
+    assert_eq!(result.others, vec![paths[2].clone()]);
+    assert_eq!(
+        result.notices,
+        vec!["The tab closed before the images were added".to_string()]
+    );
+    assert_eq!(names_in(&assets), vec!["shot.png".to_string()]);
+}
+
+#[test]
+fn an_image_another_import_brings_too_is_there_after_the_first_tab_closed() {
+    let f = Fixture::new();
+    let state = f.state();
+    open_tab(&state, "buf-2", Some(&f.note_dir.join("Packing.md")));
+    let shot = || ClipboardContents::Files(vec![f.outside.join("shot.png")]);
+    let finished = Mutex::new(Vec::new());
+    let second = closing_during(
+        &state,
+        || f.note_dir.join("assets").exists(),
+        || {
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    f.paste(&state, shot());
+                    finished.lock().unwrap().push("first");
+                });
+                wait_until(|| f.note_dir.join("assets").exists());
+                let answer =
+                    paste_clipboard_images_inner(&state, "buf-2", &FixedClipboard(shot()), at());
+                finished.lock().unwrap().push("second");
+                answer.expect("answer")
+            })
+        },
+    );
+    assert_eq!(finished.into_inner().unwrap(), vec!["first", "second"]);
+    assert_eq!(inserted(second).0, "![](assets/shot.png)");
+    assert_eq!(
+        std::fs::read(f.note_dir.join("assets/shot.png")).unwrap(),
+        PNG
+    );
 }
 
 fn ready_url(answer: InlineImageResult) -> String {

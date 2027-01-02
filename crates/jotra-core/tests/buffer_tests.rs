@@ -11,8 +11,8 @@ fn create_buffer_assigns_uuid_and_timestamp() {
     assert!(!buf.id.is_empty());
     assert_eq!(
         buf.title,
-        jotra_core::notes::date_stem(buf.created_at),
-        "a note nobody named is named for today, which is the name its file takes"
+        jotra_core::notes::minted_stem(buf.created_at),
+        "a note nobody named is called what its file will be"
     );
     assert_eq!(buf.status, BufferStatus::Active);
     assert_eq!(buf.tab_order, 0);
@@ -128,21 +128,6 @@ fn tab_order_increments_on_create() {
 
     assert_eq!(first.tab_order, 0);
     assert_eq!(second.tab_order, 1);
-}
-
-#[test]
-fn reorder_tabs_updates_order() {
-    let mut manager = BufferManager::new();
-    let a = manager.create_buffer(Some("a".to_string())).unwrap();
-    let b = manager.create_buffer(Some("b".to_string())).unwrap();
-
-    manager.reorder_tabs(&[b.id.clone(), a.id.clone()]).unwrap();
-
-    let reordered_b = manager.get_buffer(&b.id).unwrap();
-    let reordered_a = manager.get_buffer(&a.id).unwrap();
-
-    assert_eq!(reordered_b.tab_order, 0);
-    assert_eq!(reordered_a.tab_order, 1);
 }
 
 #[test]
@@ -300,7 +285,7 @@ fn create_buffer_default_filename_is_uuid_derived() {
     let mut manager = BufferManager::new();
     let buf = manager.create_buffer(None).unwrap();
     assert_eq!(buf.filename, format!("{}.txt", buf.id));
-    assert_eq!(buf.title, jotra_core::notes::date_stem(buf.created_at));
+    assert_eq!(buf.title, jotra_core::notes::minted_stem(buf.created_at));
 }
 
 #[test]

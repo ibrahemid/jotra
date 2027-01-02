@@ -64,6 +64,19 @@ impl RetitleWatch {
         });
     }
 
+    /// Watches the note at `from` on at `to`, where its file is now, with what
+    /// has happened to it. A file that got another name on the way was named by
+    /// somebody, so that one is not watched any more.
+    pub fn moved(&self, from: &Path, to: &Path) {
+        let mut entries = recover_poison(self.entries.lock(), "first_run::RetitleWatch::moved");
+        let Some(facts) = entries.remove(from) else {
+            return;
+        };
+        if from.file_name() == to.file_name() {
+            entries.insert(to.to_path_buf(), facts);
+        }
+    }
+
     /// What the note's first line may do to the note's file name, or `None`
     /// when the note is not one this applies to: it was not minted here, or it
     /// has already been answered for.
@@ -202,9 +215,10 @@ fn is_note_file(path: &Path) -> bool {
 /// the apps it was answered with (ADR-042 section 5), so the next launch is a later one and mints what was asked
 /// for.
 ///
-/// It goes through [`crate::commands::config::mutate_config`], so the file has
-/// the shape the next read expects, the write is stamped into the watcher's
-/// ignore set, and the change is made under the config lock. The running copy
+/// It goes through [`crate::commands::config::write_first_answer`], so the file
+/// has the shape the next read expects, holds what was changed while the
+/// question was up, and is stamped into the watcher's ignore set, and the
+/// change is made under the config lock. The running copy
 /// is replaced after the file lands, so the mint that follows reads the same
 /// answer the next launch will.
 ///
@@ -216,7 +230,7 @@ fn remember_the_launch(
     default_extension: FileExtension,
     apps: &[AppId],
 ) -> Result<(), String> {
-    crate::commands::config::mutate_config(state, |config| {
+    crate::commands::config::write_first_answer(state, |config| {
         config.files.default_extension = default_extension;
         for app in apps {
             config.set_app(*app, true);
@@ -260,6 +274,38 @@ mod tests {
         changed.watch(&path());
         changed.changed_outside(&path());
         assert_eq!(changed.answer(&path()), Some(RetitleAnswer::Ask));
+    }
+
+    #[test]
+    fn a_note_whose_folder_moved_has_the_answer_it_had() {
+        let moved = Path::new("/elsewhere/2026-03-18.md");
+        for is_touched in [false, true] {
+            let watch = RetitleWatch::new();
+            watch.watch(&path());
+            if is_touched {
+                watch.changed_outside(&path());
+            }
+            let answer = watch.answer(&path());
+
+            watch.moved(&path(), moved);
+
+            assert!(answer.is_some());
+            assert_eq!(watch.answer(moved), answer);
+            assert_eq!(watch.answer(&path()), None);
+        }
+    }
+
+    #[test]
+    fn a_note_given_another_name_has_no_answer() {
+        let watch = RetitleWatch::new();
+        watch.watch(&path());
+
+        watch.moved(&path(), Path::new("/notes/Plans.md"));
+        watch.moved(Path::new("/notes/Other.md"), Path::new("/new/Other.md"));
+
+        for named in [path(), "/notes/Plans.md".into(), "/new/Other.md".into()] {
+            assert_eq!(watch.answer(&named), None, "{}", named.display());
+        }
     }
 
     #[test]

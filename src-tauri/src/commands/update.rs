@@ -17,7 +17,7 @@ use jotra_core::update::auto_check::{
 use jotra_core::update::install::{
     is_managed, InstallFacts, MARKER_SEARCH_LEVELS, PACKAGE_MANAGER_MARKER,
 };
-use jotra_core::update::{Start, UpdateEvent, UpdatePhase};
+use jotra_core::update::{Start, UpdateEvent, UpdateFailure, UpdatePhase};
 use tauri::{AppHandle, Manager};
 use tauri_plugin_updater::{Update, UpdaterExt};
 
@@ -61,13 +61,11 @@ const PROGRESS_EMIT_INTERVAL: Duration = Duration::from_millis(100);
 /// Delay before the first silent check after launch.
 const FIRST_SILENT_CHECK_DELAY: Duration = Duration::from_secs(5);
 
-/// How long a check waits for the update server before it ends as failed.
+/// How long a check waits for the update server before it ends as failed, and
+/// how long a download goes on with nothing arriving.
 const CHECK_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// What the person reads when [`CHECK_TIMEOUT`] passes with no answer.
-const NO_ANSWER: &str = "The update server did not answer.";
-
-/// What the person reads when there is no better reason to give.
+/// What [`sanitize_update_error`] answers for an error with no text.
 const UPDATE_FAILED: &str = "Update failed.";
 
 /// The facts [`is_managed`] decides on, read from the disk and the
@@ -78,28 +76,30 @@ const UPDATE_FAILED: &str = "Update failed.";
 /// - `replaces_in_place`: whether the updater overwrites the running file
 ///   itself (the Linux AppImage path).
 ///
-/// The marker is looked for in the executable's directory and up to
-/// [`MARKER_SEARCH_LEVELS`] above it. The updater replaces `appimage` when it
-/// is set and `exe` otherwise; the directory holding that file must be
-/// writable.
+/// The updater replaces `appimage` when it is set and `exe` otherwise; the
+/// directory holding that file must be writable.
 pub fn read_install_facts(
     exe: &Path,
     appimage: Option<&Path>,
     replaces_in_place: bool,
 ) -> InstallFacts {
-    let package_manager_marker = exe
-        .ancestors()
-        .skip(1)
-        .take(MARKER_SEARCH_LEVELS + 1)
-        .any(|dir| dir.join(PACKAGE_MANAGER_MARKER).is_file());
     let target = appimage.unwrap_or(exe);
     let target_writable = target.parent().is_some_and(dir_is_writable);
     InstallFacts {
-        package_manager_marker,
+        package_manager_marker: has_package_marker(exe),
         replaces_in_place,
         appimage_env: appimage.is_some(),
         target_writable,
     }
+}
+
+/// Whether a package manager left its marker in the tree `exe` runs from: in
+/// its own directory or up to [`MARKER_SEARCH_LEVELS`] above it.
+pub(crate) fn has_package_marker(exe: &Path) -> bool {
+    exe.ancestors()
+        .skip(1)
+        .take(MARKER_SEARCH_LEVELS + 1)
+        .any(|dir| dir.join(PACKAGE_MANAGER_MARKER).is_file())
 }
 
 #[cfg(unix)]
@@ -205,13 +205,15 @@ pub async fn download_and_install_update(app: AppHandle) -> Result<(), String> {
     Ok(())
 }
 
-/// Dismisses the update surface, returning the phase to idle.
+/// Dismisses the update surface, returning the phase to idle. An installed
+/// update stays ready until the restart, so a later check offers that and not
+/// the same version again.
 ///
 /// Async so it waits for the phase off the main thread, which delivers what
 /// the holder of the phase is telling the window.
 #[tauri::command]
 pub async fn dismiss_update(app: AppHandle) {
-    Phases::of(&app).advance([UpdateEvent::Dismissed]);
+    Phases::of(&app).dismiss();
 }
 
 /// Relaunches the app to apply a staged update.
@@ -225,13 +227,18 @@ pub async fn restart_app(app: AppHandle) {
     let handle = app.clone();
     let outcome = tauri::async_runtime::spawn_blocking(move || {
         let state = handle.state::<AppState>();
-        crate::relaunch::shut_down_for_relaunch(&state, || crate::finish_shutdown(&handle))
+        let flush_limit = crate::quit::flush_limit(&handle);
+        crate::relaunch::shut_down_for_relaunch(&state, flush_limit, || {
+            crate::finish_shutdown(&handle)
+        })
     })
     .await;
     match outcome {
         Ok(RelaunchShutdown::Finished) => app.request_restart(),
         // A quit is already taking the process down.
         Ok(RelaunchShutdown::AlreadyLeaving) => {}
+        // The person stays. The update is ready for the next restart.
+        Ok(RelaunchShutdown::CalledOff) => crate::resume_after_quit(&app),
         // The person asked for the restart; the failure is logged.
         Err(e) => {
             tracing::warn!(error = %e, "the shutdown before the restart did not finish");
@@ -274,13 +281,19 @@ impl<'a> Phases<'a> {
     }
 
     /// Starts what the person asked for, when the phase lets it run. Either
-    /// way the window is shown the phase that leaves.
-    fn start(self, ask: impl FnOnce(&UpdatePhase) -> Start) -> Option<Run<'a>> {
+    /// way the window is shown the phase that leaves. `if_dropped` is how a run
+    /// that stops before its end is told.
+    fn start(
+        self,
+        ask: impl FnOnce(&UpdatePhase) -> Start,
+        if_dropped: UpdateFailure,
+    ) -> Option<Run<'a>> {
         let mut held = recover_poison(self.held.lock(), "commands::update::start");
         let start = ask(&held);
         self.move_to(&mut held, start.phase);
         start.runs.then(|| Run {
             phases: self,
+            if_dropped,
             ended: false,
         })
     }
@@ -292,6 +305,7 @@ impl<'a> Phases<'a> {
         self.move_to(&mut held, checking);
         Some(Run {
             phases: self,
+            if_dropped: UpdateFailure::CheckFailed,
             ended: false,
         })
     }
@@ -300,6 +314,12 @@ impl<'a> Phases<'a> {
     /// answers it. An event the phase refuses is logged and left out.
     fn advance(&self, events: impl IntoIterator<Item = UpdateEvent>) -> UpdatePhase {
         let mut held = recover_poison(self.held.lock(), "commands::update::advance");
+        self.advance_from(&mut held, events);
+        held.clone()
+    }
+
+    /// [`Self::advance`] on the phase the caller holds.
+    fn advance_from(&self, held: &mut UpdatePhase, events: impl IntoIterator<Item = UpdateEvent>) {
         let mut reached = held.clone();
         for event in events {
             match reached.apply(event) {
@@ -307,8 +327,16 @@ impl<'a> Phases<'a> {
                 Err(illegal) => tracing::warn!(%illegal, "ignored illegal update transition"),
             }
         }
-        self.move_to(&mut held, reached);
-        held.clone()
+        self.move_to(held, reached);
+    }
+
+    /// Puts away what the window shows. An installed update stays ready, and
+    /// showing that again would bring back the banner the window has hidden.
+    fn dismiss(&self) {
+        let mut held = recover_poison(self.held.lock(), "commands::update::dismiss");
+        if *held != UpdatePhase::Ready {
+            self.advance_from(&mut held, [UpdateEvent::Dismissed]);
+        }
     }
 
     fn move_to(&self, held: &mut UpdatePhase, next: UpdatePhase) {
@@ -323,6 +351,7 @@ impl<'a> Phases<'a> {
 /// it ends, so one dropped before that, by a panic, ends as failed.
 struct Run<'a> {
     phases: Phases<'a>,
+    if_dropped: UpdateFailure,
     ended: bool,
 }
 
@@ -340,9 +369,14 @@ impl Drop for Run<'_> {
             return;
         }
         tracing::warn!("an update check or install stopped before it ended");
-        self.phases.advance([UpdateEvent::Errored {
-            message: UPDATE_FAILED.to_string(),
-        }]);
+        self.phases.advance([errored(self.if_dropped)]);
+    }
+}
+
+/// The event that ends a check or an install with what the person is told.
+fn errored(failure: UpdateFailure) -> UpdateEvent {
+    UpdateEvent::Errored {
+        message: failure.sentence().to_string(),
     }
 }
 
@@ -355,14 +389,33 @@ struct Offer<P> {
     package: P,
 }
 
-/// What a check came back with: an offer, no newer version, or why it failed
-/// in words the person can be shown.
-type Answer<P> = Result<Option<Offer<P>>, String>;
+/// Why a check or an install failed.
+#[derive(Debug, PartialEq, Eq)]
+struct Failure {
+    /// What the person is told.
+    told: UpdateFailure,
+    /// What the updater reported, for the log.
+    detail: String,
+}
+
+impl Failure {
+    /// What `error` comes to, told as `otherwise` when it is neither the
+    /// server nor the signature.
+    fn of(error: &tauri_plugin_updater::Error, otherwise: UpdateFailure) -> Self {
+        Self {
+            told: failure_of(error, otherwise),
+            detail: sanitize_update_error(&with_causes(error)),
+        }
+    }
+}
+
+/// What a check came back with: an offer, no newer version, or why it failed.
+type Answer<P> = Result<Option<Offer<P>>, Failure>;
 
 /// Runs a check the person asked for. `ask` is awaited only when the phase
 /// lets the check run ([`UpdatePhase::start_check`]).
 async fn check<P>(phases: Phases<'_>, ask: impl Future<Output = Answer<P>>) {
-    if let Some(run) = phases.start(UpdatePhase::start_check) {
+    if let Some(run) = phases.start(UpdatePhase::start_check, UpdateFailure::CheckFailed) {
         end_check(run, ask.await);
     }
 }
@@ -395,9 +448,9 @@ fn end_check<P>(run: Run<'_>, answer: Answer<P>) {
             tracing::debug!("no update available");
             run.end(UpdateEvent::NoUpdate);
         }
-        Err(message) => match run.end(UpdateEvent::Errored { message }) {
-            UpdatePhase::Idle => tracing::debug!("silent update check failed"),
-            _ => tracing::warn!("update check failed"),
+        Err(Failure { told, detail }) => match run.end(errored(told)) {
+            UpdatePhase::Idle => tracing::debug!(error = %detail, "silent update check failed"),
+            _ => tracing::warn!(error = %detail, "update check failed"),
         },
     }
 }
@@ -410,9 +463,9 @@ async fn install<P, D>(
     ask: impl Future<Output = Answer<P>>,
     download: impl FnOnce(P) -> D,
 ) where
-    D: Future<Output = Result<(), String>>,
+    D: Future<Output = Result<(), Failure>>,
 {
-    let Some(run) = phases.start(UpdatePhase::start_install) else {
+    let Some(run) = phases.start(UpdatePhase::start_install, UpdateFailure::InstallFailed) else {
         return;
     };
     let offer = match ask.await {
@@ -431,15 +484,15 @@ async fn install<P, D>(
             run.end(UpdateEvent::InstallCompleted);
             tracing::info!("update installed; awaiting restart");
         }
-        Err(message) => {
-            run.end(UpdateEvent::Errored { message });
-            tracing::warn!("update install failed");
+        Err(Failure { told, detail }) => {
+            run.end(errored(told));
+            tracing::warn!(error = %detail, "update install failed");
         }
     }
 }
 
 /// Downloads `update` and installs it, moving the phase as it goes.
-async fn download(phases: Phases<'_>, update: Update) -> Result<(), String> {
+async fn download(phases: Phases<'_>, update: Update) -> Result<(), Failure> {
     let mut downloaded: u64 = 0;
     let mut last_emit = Instant::now();
     update
@@ -456,12 +509,12 @@ async fn download(phases: Phases<'_>, update: Update) -> Result<(), String> {
             },
         )
         .await
-        .map_err(|e| sanitize_update_error(&e.to_string()))
+        .map_err(|e| Failure::of(&e, UpdateFailure::InstallFailed))
 }
 
 /// Asks the update server what it offers this install.
 async fn ask_server(app: &AppHandle) -> Answer<Update> {
-    let updater = build_updater(app).map_err(|e| sanitize_update_error(&e.to_string()))?;
+    let updater = build_updater(app).map_err(|e| Failure::of(&e, UpdateFailure::CheckFailed))?;
     let found = answer_within(CHECK_TIMEOUT, updater.check()).await?;
     Ok(found.map(|package| Offer {
         version: package.version.clone(),
@@ -475,11 +528,42 @@ async fn ask_server(app: &AppHandle) -> Answer<Update> {
 async fn answer_within<T>(
     limit: Duration,
     check: impl Future<Output = tauri_plugin_updater::Result<T>>,
-) -> Result<T, String> {
+) -> Result<T, Failure> {
     match tokio::time::timeout(limit, check).await {
-        Ok(answer) => answer.map_err(|e| sanitize_update_error(&e.to_string())),
-        Err(_) => Err(NO_ANSWER.to_string()),
+        Ok(answer) => answer.map_err(|e| Failure::of(&e, UpdateFailure::CheckFailed)),
+        Err(_) => Err(Failure {
+            told: UpdateFailure::Unreachable,
+            detail: format!("no answer within {limit:?}"),
+        }),
     }
+}
+
+/// What the person is told `error` was: `otherwise`, unless the server could
+/// not be reached or the signature was refused.
+pub fn failure_of(error: &tauri_plugin_updater::Error, otherwise: UpdateFailure) -> UpdateFailure {
+    use tauri_plugin_updater::Error as E;
+    match error {
+        E::Reqwest(_) | E::Network(_) | E::ReleaseNotFound => UpdateFailure::Unreachable,
+        E::Minisign(_)
+        | E::Base64(_)
+        | E::SignatureUtf8(_)
+        | E::SignedVersionMismatch { .. }
+        | E::MissingSignedVersion => UpdateFailure::SignatureRefused,
+        _ => otherwise,
+    }
+}
+
+/// `error` and each cause under it. The HTTP client's own text names the
+/// request and leaves out what went wrong with it.
+fn with_causes(error: &dyn std::error::Error) -> String {
+    let mut text = error.to_string();
+    let mut cause = error.source();
+    while let Some(under) = cause {
+        text.push_str(": ");
+        text.push_str(&under.to_string());
+        cause = under.source();
+    }
+    text
 }
 
 /// Builds an [`Updater`](tauri_plugin_updater::Updater) from the bundled
@@ -511,7 +595,16 @@ fn build_updater(app: &AppHandle) -> tauri_plugin_updater::Result<tauri_plugin_u
     updater_builder(app).build()
 }
 
-/// The plugin's builder with the shutdown the Windows installer needs.
+/// Has a client end a request once nothing has arrived for `limit`. One that
+/// is slow and still receives goes on.
+fn ends_when_silent_for(
+    limit: Duration,
+) -> impl Fn(reqwest::ClientBuilder) -> reqwest::ClientBuilder {
+    move |client| client.read_timeout(limit)
+}
+
+/// The plugin's builder with a client that gives up on a silent server, and
+/// the shutdown the Windows installer needs.
 ///
 /// On Windows the plugin ends the process with `std::process::exit` after
 /// starting the installer, so no exit event reaches `lib.rs`. The hook runs
@@ -521,16 +614,26 @@ fn build_updater(app: &AppHandle) -> tauri_plugin_updater::Result<tauri_plugin_u
 /// releases the app's resources and still runs last.
 fn updater_builder(app: &AppHandle) -> tauri_plugin_updater::UpdaterBuilder {
     let handle = app.clone();
-    app.updater_builder().on_before_exit(move || {
+    let builder = app
+        .updater_builder()
+        .configure_client(ends_when_silent_for(CHECK_TIMEOUT));
+    builder.on_before_exit(move || {
         let state = handle.state::<AppState>();
-        crate::relaunch::shut_down_for_relaunch(&state, || crate::finish_shutdown(&handle));
+        // The installer has started, and the process ends whatever the person
+        // would answer.
+        state.quit.refuse_holds();
+        let flush_limit = crate::quit::flush_limit(&handle);
+        crate::relaunch::shut_down_for_relaunch(&state, flush_limit, || {
+            crate::finish_shutdown(&handle)
+        });
         handle.cleanup_before_exit();
         crate::logging::flush_logs();
     })
 }
 
 /// Redacts URLs from an updater error string so endpoints (which may later
-/// carry signed query parameters or tokens) never reach logs or the UI.
+/// carry signed query parameters or tokens) never reach the logs. The window
+/// is never shown that string ([`UpdateFailure`]).
 ///
 /// Plain, secret-free messages pass through with whitespace collapsed. An
 /// empty result falls back to a generic message.
@@ -584,12 +687,80 @@ mod tests {
         }
     }
 
+    fn network_down() -> Failure {
+        Failure {
+            told: UpdateFailure::Unreachable,
+            detail: "network down".to_string(),
+        }
+    }
+
     fn offer() -> Offer<()> {
         Offer {
             version: "1.2.0".to_string(),
             managed: false,
             package: (),
         }
+    }
+
+    /// What the plugin answers with no network: the HTTP client's own error,
+    /// with the address in it.
+    fn no_network() -> tauri_plugin_updater::Error {
+        let closed = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.local_addr().unwrap()
+        };
+        let request = async {
+            local_client(Duration::from_secs(20))
+                .get(format!("http://{closed}/latest.json"))
+                .send()
+                .await
+        };
+        tauri_plugin_updater::Error::Reqwest(block_on(request).expect_err("nothing listens there"))
+    }
+
+    /// The client [`updater_builder`] has the plugin use, with a limit of its
+    /// own and no proxy.
+    fn local_client(limit: Duration) -> reqwest::Client {
+        jotra_ai::connection::ensure_crypto_provider();
+        ends_when_silent_for(limit)(reqwest::Client::builder().no_proxy())
+            .build()
+            .unwrap()
+    }
+
+    /// Answers one request on this machine with `bytes` bytes, one each
+    /// `pause`, under a length of `promised`, and holds the connection until
+    /// the client lets go.
+    fn serve_slowly(promised: usize, bytes: usize, pause: Duration) -> String {
+        use std::io::{Read, Write};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = [0u8; 4096];
+            let _ = stream.read(&mut request);
+            let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {promised}\r\n\r\n");
+            let _ = stream.write_all(head.as_bytes());
+            for _ in 0..bytes {
+                std::thread::sleep(pause);
+                let _ = stream.write_all(b"x");
+            }
+            while stream.read(&mut request).is_ok_and(|read| read > 0) {}
+        });
+        format!("http://{address}/Jotra.app.tar.gz")
+    }
+
+    /// The bytes at `url`, or the error the download ended with. Fails the
+    /// test when the download does not end.
+    fn download_from(url: &str, limit: Duration) -> Result<usize, reqwest::Error> {
+        block_on(async {
+            tokio::time::timeout(Duration::from_secs(20), async {
+                let response = local_client(limit).get(url).send().await?;
+                Ok(response.bytes().await?.len())
+            })
+            .await
+            .expect("the download never ended")
+        })
     }
 
     /// A window that keeps every phase it is shown.
@@ -654,7 +825,7 @@ mod tests {
             .await;
         }
 
-        async fn download(&self) -> Result<(), String> {
+        async fn download(&self) -> Result<(), Failure> {
             self.downloads.fetch_add(1, Ordering::SeqCst);
             self.phases().advance([UpdateEvent::DownloadCompleted]);
             Ok(())
@@ -697,7 +868,7 @@ mod tests {
         let cases: [Case; 3] = [
             (|| Ok(Some(offer())), true),
             (|| Ok(None), false),
-            (|| Err("network down".to_string()), false),
+            (|| Err(network_down()), false),
         ];
         for (answer, shown_when_silent) in cases {
             let asked_for = Desk::at(UpdatePhase::Idle);
@@ -760,7 +931,7 @@ mod tests {
             desk.phases(),
             desk.ask(Ok(Some(offer()))),
             |()| async {
-                check(desk.phases(), desk.ask(Err("network down".to_string()))).await;
+                check(desk.phases(), desk.ask(Err(network_down()))).await;
                 assert!(matches!(desk.phase(), UpdatePhase::Downloading { .. }));
                 desk.download().await
             },
@@ -774,7 +945,10 @@ mod tests {
     fn a_check_over_a_silent_one_asks_once_and_is_answered_by_its_end() {
         let cases: [(Answer<()>, UpdatePhase); 3] = [
             (Ok(None), UpdatePhase::UpToDate),
-            (Err("network down".to_string()), failed("network down")),
+            (
+                Err(network_down()),
+                failed("Could not reach the update server."),
+            ),
             (Ok(Some(offer())), available()),
         ];
         for (answer, ended) in cases {
@@ -789,6 +963,98 @@ mod tests {
             assert_eq!(desk.requests(), 1);
             assert_eq!(desk.shown(), [CHECKING, ended]);
         }
+    }
+
+    #[test]
+    fn later_on_an_installed_update_tells_the_window_nothing_and_a_check_offers_the_restart() {
+        let desk = Desk::at(UpdatePhase::Ready);
+        desk.phases().dismiss();
+        assert!(desk.shown().is_empty(), "the window has hidden its banner");
+        assert_eq!(desk.phase(), UpdatePhase::Ready);
+
+        block_on(async {
+            assert!(!check_silently(desk.phases(), desk.ask(Ok(Some(offer())))).await);
+            check(desk.phases(), desk.ask(Ok(Some(offer())))).await;
+        });
+        assert_eq!(desk.requests(), 0, "the version just installed is not new");
+        assert_eq!(desk.shown(), [UpdatePhase::Ready]);
+    }
+
+    #[test]
+    fn a_dismissal_of_anything_else_is_shown() {
+        for phase in [
+            UpdatePhase::UpToDate,
+            available(),
+            failed("Could not reach the update server."),
+        ] {
+            let desk = Desk::at(phase);
+            desk.phases().dismiss();
+            assert_eq!(desk.shown(), [UpdatePhase::Idle]);
+        }
+        let checking = Desk::at(CHECKING);
+        checking.phases().dismiss();
+        assert_eq!(checking.shown(), [CHECKING], "the check is still out");
+    }
+
+    #[test]
+    fn a_check_with_no_network_says_the_server_could_not_be_reached() {
+        let offline = no_network();
+        assert!(offline.to_string().contains("http://127.0.0.1"));
+        let desk = Desk::at(UpdatePhase::Idle);
+        block_on(check(
+            desk.phases(),
+            answer_within(CHECK_TIMEOUT, async {
+                Err::<Option<Offer<()>>, _>(offline)
+            }),
+        ));
+        assert_eq!(desk.phase(), failed("Could not reach the update server."));
+    }
+
+    #[test]
+    fn the_person_is_told_what_failed_in_one_of_four_sentences() {
+        use tauri_plugin_updater::Error as E;
+        let unreachable = ["Could not reach the update server."; 2];
+        let refused = ["The update did not pass its signature check."; 2];
+        let anything_else = [
+            "Jotra could not check for updates.",
+            "The update could not be installed.",
+        ];
+        for (error, told) in [
+            (no_network(), unreachable),
+            (E::Network("status: 503".to_string()), unreachable),
+            (E::ReleaseNotFound, unreachable),
+            (E::SignatureUtf8("?".to_string()), refused),
+            (E::MissingSignedVersion, refused),
+            (
+                E::SignedVersionMismatch {
+                    signed: "1.1.0".to_string(),
+                    announced: "1.2.0".to_string(),
+                },
+                refused,
+            ),
+            (E::TempDirNotFound, anything_else),
+            (E::TargetNotFound("darwin".to_string()), anything_else),
+        ] {
+            let ended = [UpdateFailure::CheckFailed, UpdateFailure::InstallFailed]
+                .map(|otherwise| failure_of(&error, otherwise).sentence());
+            assert_eq!(ended, told, "{error}");
+        }
+    }
+
+    #[test]
+    fn a_download_that_receives_nothing_more_ends() {
+        let url = serve_slowly(10, 1, Duration::ZERO);
+        let error = download_from(&url, Duration::from_millis(300)).expect_err("it stalled");
+        assert!(error.is_timeout(), "{error:?}");
+    }
+
+    #[test]
+    fn a_slow_download_that_still_moves_goes_on_past_the_limit() {
+        let limit = Duration::from_secs(3);
+        let started = Instant::now();
+        let url = serve_slowly(8, 8, Duration::from_millis(400));
+        assert_eq!(download_from(&url, limit).expect("the whole file"), 8);
+        assert!(started.elapsed() > limit);
     }
 
     #[test]
@@ -817,10 +1083,26 @@ mod tests {
         block_on(install(
             desk.phases(),
             desk.ask(Ok(Some(offer()))),
-            |()| async { Err("signature verification failed".to_string()) },
+            |()| async {
+                Err(Failure::of(
+                    &tauri_plugin_updater::Error::MissingSignedVersion,
+                    UpdateFailure::InstallFailed,
+                ))
+            },
         ));
-        assert_eq!(desk.phase(), failed("signature verification failed"));
+        assert_eq!(
+            desk.phase(),
+            failed("The update did not pass its signature check.")
+        );
         assert_eq!(desk.shown().last(), Some(&desk.phase()));
+    }
+
+    #[test]
+    fn the_log_says_what_went_wrong_with_the_request_and_not_where_it_went() {
+        let detail = Failure::of(&no_network(), UpdateFailure::CheckFailed).detail;
+        assert!(detail.contains("<redacted-url>"), "{detail}");
+        assert!(!detail.contains("latest.json"), "{detail}");
+        assert!(detail.contains("os error"), "{detail}");
     }
 
     #[test]
@@ -832,7 +1114,7 @@ mod tests {
                 .await
                 .expect_err("the server never answers");
         });
-        assert_eq!(desk.phase(), failed("Update failed."));
+        assert_eq!(desk.phase(), failed("Jotra could not check for updates."));
         assert_eq!(desk.shown().last(), Some(&desk.phase()));
 
         block_on(check(desk.phases(), desk.ask(Ok(None))));
@@ -850,7 +1132,22 @@ mod tests {
             )
             .await
         });
-        assert_eq!(answer.expect("the check ends"), Err(NO_ANSWER.to_string()));
+        let failure = answer.expect("the check ends").expect_err("no answer");
+        assert_eq!(failure.told, UpdateFailure::Unreachable);
+    }
+
+    #[test]
+    fn an_install_dropped_before_it_ends_says_it_was_not_installed() {
+        let desk = Desk::at(available());
+        block_on(async {
+            let dropped = install(desk.phases(), desk.ask(Ok(Some(offer()))), |()| {
+                std::future::pending::<Result<(), Failure>>()
+            });
+            tokio::time::timeout(Duration::from_millis(10), dropped)
+                .await
+                .expect_err("the download never ends");
+        });
+        assert_eq!(desk.phase(), failed("The update could not be installed."));
     }
 
     fn appimage_tree(root: &Path) -> PathBuf {
@@ -924,7 +1221,7 @@ mod tests {
     fn silent_check_only_surfaces_an_available_update() {
         // The whole reason the silent path exists: nothing user-visible unless
         // there is a real update to show.
-        for quiet in [Ok(None), Err("network down".to_string())] {
+        for quiet in [Ok(None), Err(network_down())] {
             let desk = Desk::at(UpdatePhase::Idle);
             assert!(block_on(check_silently(desk.phases(), desk.ask(quiet))));
             assert!(desk.shown().is_empty());

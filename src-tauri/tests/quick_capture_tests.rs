@@ -10,7 +10,9 @@ use jotra_core::config::FileExtension;
 use jotra_core::events::bus::JotraEvent;
 use jotra_core::startup::dated_note_name;
 use jotra_core::watcher::change_event::ExternalChange;
-use jotra_tauri_lib::commands::buffer::save_buffer_content_inner;
+use jotra_tauri_lib::commands::buffer::{
+    read_buffer_content_inner, reopen_with_encoding_inner, save_buffer_content_inner,
+};
 use jotra_tauri_lib::commands::capture::{capture_append_inner, capture_target_inner};
 use jotra_tauri_lib::commands::notes::todays_note_inner;
 use jotra_tauri_lib::state::AppState;
@@ -169,6 +171,97 @@ fn an_entry_the_encoding_cannot_hold_writes_nothing() {
 
     assert!(error.starts_with("ERR_ENCODING_LOSSY"), "{error}");
     assert_eq!(std::fs::read(&f.today).unwrap(), before);
+}
+
+/// Opens Today's File in a tab that reads it, and answers the tab's id.
+fn open_today(state: &AppState) -> String {
+    let opened = todays_note_inner(state, noon()).expect("today's file opens");
+    let id = opened.opened.doc.expect("into a tab").id;
+    read_buffer_content_inner(state, &id).expect("the tab reads its file");
+    id
+}
+
+/// A text as one encoding writes it.
+type Encode = fn(&str) -> Vec<u8>;
+
+#[test]
+fn an_open_file_another_program_converted_is_added_to_in_its_new_encoding() {
+    const ENTRY: &str = "cr\u{e8}me br\u{fb}l\u{e9}e";
+    let utf_8 = |text: &str| text.as_bytes().to_vec();
+    let utf_16 = |text: &str| {
+        let units = "\u{feff}".encode_utf16().chain(text.encode_utf16());
+        units.flat_map(u16::to_le_bytes).collect::<Vec<u8>>()
+    };
+    let conversions: [(&str, Encode, Encode); 3] = [
+        ("Windows-1252 to UTF-8", windows_1252, utf_8),
+        ("UTF-8 to UTF-16", utf_8, utf_16),
+        ("UTF-8 to Windows-1252", utf_8, windows_1252),
+    ];
+    for (conversion, was, is) in conversions {
+        let f = fixture();
+        std::fs::write(&f.today, was(FRENCH)).expect("seed");
+        open_today(&f.state);
+        std::fs::write(&f.today, is(FRENCH)).expect("convert");
+
+        let added = capture_append_inner(&f.state, noon(), ENTRY);
+
+        assert!(added.is_ok(), "{conversion}: {added:?}");
+        assert_eq!(
+            std::fs::read(&f.today).unwrap(),
+            is(&format!("{FRENCH}{ENTRY}\n")),
+            "{conversion}"
+        );
+    }
+}
+
+/// The two characters of `GBK` are four bytes that are also two characters of
+/// UTF-8, so only the choice made for the file's tab says which they are. The
+/// session keeps the bytes it was made for, and the row outlives the session.
+#[test]
+fn an_open_file_that_reads_two_ways_is_added_to_in_the_encoding_chosen_for_it() {
+    const TEXT: &str = "\u{6a21}\u{5f0f}";
+    const GBK: &[u8] = b"\xC4\xA3\xCA\xBD";
+    for relaunched in [false, true] {
+        let (data, notes) = (
+            tempfile::tempdir().expect("tempdir"),
+            tempfile::tempdir().expect("tempdir"),
+        );
+        let mut state = launch(data.path(), notes.path());
+        let today = state
+            .notes_root()
+            .join(dated_note_name(noon(), FileExtension::Txt));
+        std::fs::write(&today, GBK).expect("seed");
+        let id = open_today(&state);
+        reopen_with_encoding_inner(&state, &id, "GBK").expect("the choice");
+        if relaunched {
+            drop(state);
+            state = launch(data.path(), notes.path());
+        }
+
+        for _ in 0..2 {
+            capture_append_inner(&state, noon(), TEXT).expect("the entry lands");
+        }
+
+        assert_eq!(
+            std::fs::read(&today).unwrap(),
+            [GBK, b"\n", GBK, b"\n", GBK, b"\n"].concat(),
+            "relaunched: {relaunched}"
+        );
+    }
+}
+
+/// Read with a character standing in for the damaged byte, the file would be
+/// written back with that character over it.
+#[test]
+fn a_file_with_a_damaged_character_is_left_as_it_is() {
+    let f = fixture();
+    let damaged = b"caf\xC3\xA9 cr\xC3\xA8me \xFF\n";
+    std::fs::write(&f.today, damaged).expect("seed");
+
+    let error = capture_append_inner(&f.state, noon(), "second").expect_err("turned down");
+
+    assert!(error.contains("is not a text file"), "{error}");
+    assert_eq!(std::fs::read(&f.today).unwrap(), damaged);
 }
 
 #[test]
