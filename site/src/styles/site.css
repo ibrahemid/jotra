@@ -1006,6 +1006,21 @@ button {
     white-space: normal;
   }
 
+  /* A path, or a table of three columns, holds to the width of the page. */
+  .prose code {
+    overflow-wrap: anywhere;
+  }
+
+  .prose th,
+  .prose td {
+    padding-right: var(--jotra-space-4);
+  }
+
+  .prose th:last-child,
+  .prose td:last-child {
+    padding-right: 0;
+  }
+
   /* No room beside the label for a status, so it covers the label while it shows. */
   .dl-tool {
     display: grid;
