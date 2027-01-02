@@ -20,7 +20,7 @@
 //! again here: what earns an entry, what a note is keyed by, and what has to
 //! go. This module is the filesystem and the database.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -36,7 +36,9 @@ use tracing::warn;
 
 use crate::errors::{StorageError, StorageResult};
 use crate::maintenance::{checkpoint_truncate, read_stats, MaintenanceOutcome};
-use crate::paths::relative_slug;
+use crate::notes_index::index_key;
+use crate::notes_move::FolderMove;
+use crate::paths::{relative_slug, strip_verbatim_prefix};
 
 /// The folder the texts live in, under Jotra's data directory.
 const BLOB_DIR: &str = "history";
@@ -122,9 +124,23 @@ pub struct PruneOutcome {
 pub struct NoteHistoryStore {
     conn: Mutex<Connection>,
     blobs: PathBuf,
-    notes_root: RwLock<Option<PathBuf>>,
+    notes_root: RwLock<Option<NotesRoot>>,
     probe: RwLock<Option<Arc<dyn IdentityProbe>>>,
 }
+
+/// The folder whose notes are versioned.
+#[derive(Debug, Clone)]
+struct NotesRoot {
+    /// As the caller spells it, which is how it spells the notes it asks about.
+    folder: PathBuf,
+    /// As every key under it is spelled ([`index_key`]).
+    key: PathBuf,
+}
+
+/// The notes [`NoteHistoryStore::rekey_root`] gave another path, each with the
+/// one it had, for [`NoteHistoryStore::undo_rekey`].
+#[derive(Debug, Default)]
+pub struct RekeyedNotes(BTreeMap<i64, String>);
 
 impl NoteHistoryStore {
     /// Opens, and creates if it has to, the store under `jotra_dir`.
@@ -149,12 +165,18 @@ impl NoteHistoryStore {
 
     /// Tells the store which folder the notes are in.
     ///
-    /// Every key is folder-relative, so the store has to be told, and told
-    /// again when the folder moves. A store that has not been told keys
-    /// nothing: [`Self::key_for`] answers `None` and every capture is a no-op,
-    /// which is what a launch that has not resolved its notes folder yet
-    /// should do rather than fill a store with keys it cannot use later.
+    /// Only files of that folder are keyed, so the store has to be told, and
+    /// told again when Jotra uses another one. What it holds of the folder left
+    /// stays under that folder's paths ([`Self::rekey_root`] is for a folder
+    /// whose files moved). A store that has not been told keys nothing:
+    /// [`Self::key_for`] answers `None` and every capture is a no-op, which is
+    /// what a launch that has not resolved its notes folder yet should do
+    /// rather than keep versions of files nobody asked it to.
     pub fn set_notes_root(&self, root: PathBuf) {
+        let root = NotesRoot {
+            key: PathBuf::from(index_key(&root)),
+            folder: root,
+        };
         match self.notes_root.write() {
             Ok(mut held) => *held = Some(root),
             Err(poisoned) => *poisoned.into_inner() = Some(root),
@@ -194,8 +216,83 @@ impl NoteHistoryStore {
     /// is about to be forgotten.
     pub fn key_at(&self, path: &Path, identity: Option<FileIdentity>) -> Option<VersionKey> {
         let root = self.notes_root()?;
-        let slug = relative_slug(&root, path)?;
-        Some(VersionKey::new(identity, PathBuf::from(slug)))
+        let slug = relative_slug(&root.folder, path)?;
+        Some(VersionKey::new(identity, under(&root.key, &slug)))
+    }
+
+    /// Makes the notes an earlier build keyed by their place inside the notes
+    /// folder files of `folder`, and answers how many there were.
+    ///
+    /// `folder` is taken as it is spelled and never looked up: it is the folder
+    /// those notes were kept for, which may be on a disk that is not there. A
+    /// note the store holds under both spellings becomes one.
+    ///
+    /// # Errors
+    ///
+    /// [`StorageError::Database`] when the index cannot be read or written, and
+    /// then no note changed.
+    pub fn place_rows(&self, folder: &Path) -> StorageResult<usize> {
+        let folder = strip_verbatim_prefix(folder.to_path_buf());
+        let mut held = self.conn();
+        let transaction = held.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut placed = 0;
+        for (note, path) in note_rows(&transaction)? {
+            if Path::new(&path).is_absolute() {
+                continue;
+            }
+            put_at(&transaction, note, &path_text(&under(&folder, &path)))?;
+            placed += 1;
+        }
+        transaction.commit()?;
+        Ok(placed)
+    }
+
+    /// Points the history of every file `moved` took at where that file is now,
+    /// and answers the notes whose path changed.
+    ///
+    /// A note the store already holds at that place is another file's: it takes
+    /// the path the moved one had, so neither history is lost and neither is
+    /// mixed into the other.
+    ///
+    /// # Errors
+    ///
+    /// [`StorageError::Database`] when the index cannot be read or written, and
+    /// then no note changed.
+    pub fn rekey_root(&self, moved: &FolderMove<'_>) -> StorageResult<RekeyedNotes> {
+        let mut held = self.conn();
+        let transaction = held.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut before = BTreeMap::new();
+        for (note, path) in note_rows(&transaction)? {
+            let Some(destination) = moved.destination(&path) else {
+                continue;
+            };
+            change_places(&transaction, note, &destination, &mut before)?;
+        }
+        transaction.commit()?;
+        Ok(RekeyedNotes(before))
+    }
+
+    /// Gives every note of `rekeyed` the path it had before, for a move that did
+    /// not happen after all.
+    ///
+    /// # Errors
+    ///
+    /// [`StorageError::Database`] when the index cannot be read or written, and
+    /// then every note keeps the path it has.
+    pub fn undo_rekey(&self, rekeyed: RekeyedNotes) -> StorageResult<()> {
+        let mut held = self.conn();
+        let transaction = held.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut waiting = Vec::new();
+        for (note, path) in rekeyed.0 {
+            if set_path(&transaction, note, &aside(note))? {
+                waiting.push((note, path));
+            }
+        }
+        for (note, path) in waiting {
+            put_at(&transaction, note, &path)?;
+        }
+        transaction.commit()?;
+        Ok(())
     }
 
     /// Points the history of the file at `path` at that path, when the store
@@ -213,10 +310,54 @@ impl NoteHistoryStore {
     ///
     /// [`StorageError::Database`] when the index cannot be read or written.
     pub fn follow_rename(&self, path: &Path) -> StorageResult<()> {
+        let Some(at) = self.key_at(path, None) else {
+            return Ok(());
+        };
+        if note_at(&self.conn(), &path_text(&at.path))?.is_some() {
+            return Ok(());
+        }
         let Some(key) = self.key_for(path) else {
             return Ok(());
         };
         resolve_note(&self.conn(), &key, Mint::No)?;
+        Ok(())
+    }
+
+    /// Points the history of the file that went from `from` to `to` at `to`, for
+    /// a move Jotra made or was told of.
+    ///
+    /// The file is found by its identity, and by the path it left where the store
+    /// knows no such identity: on a volume with no stable ids, and after another
+    /// program replaced the file. A note the store holds at `to` is another
+    /// file's and takes the path the moved one had, as in [`Self::rekey_root`]. A
+    /// file that left the notes folder keeps its history where it was.
+    ///
+    /// # Errors
+    ///
+    /// [`StorageError::Database`] when the index cannot be read or written, and
+    /// then no note changed.
+    pub fn follow_move(&self, from: &Path, to: &Path) -> StorageResult<()> {
+        let Some(key) = self.key_for(to) else {
+            return Ok(());
+        };
+        let left = self.key_at(from, None).map(|left| path_text(&left.path));
+        let mut held = self.conn();
+        let transaction = held.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let note = match note_with_identity(&transaction, &key)? {
+            Some(note) => Some(note),
+            None => match &left {
+                Some(left) => note_at(&transaction, left)?,
+                None => None,
+            },
+        };
+        if let Some(note) = note {
+            let to = path_text(&key.path);
+            change_places(&transaction, note, &to, &mut BTreeMap::new())?;
+            if let Some((name, birth)) = key.durable_identity().map(encode_identity) {
+                claim_identity(&transaction, note, &name, birth.as_deref())?;
+            }
+        }
+        transaction.commit()?;
         Ok(())
     }
 
@@ -418,11 +559,22 @@ impl NoteHistoryStore {
         Ok(bytes)
     }
 
-    /// Where the note an entry belongs to sits inside the notes folder.
+    /// The file of every note the store holds, for [`FolderMove::new`].
     ///
-    /// Folder-relative, like every path this module holds. The caller joins
-    /// it onto the notes folder it is working against, so a store carried to
-    /// another machine names notes rather than somebody's home directory.
+    /// # Errors
+    ///
+    /// [`StorageError::Database`] when the index cannot be read.
+    pub fn files(&self) -> StorageResult<Vec<String>> {
+        let notes = note_rows(&self.conn())?;
+        Ok(notes.into_iter().map(|(_, path)| path).collect())
+    }
+
+    /// The file of the note an entry belongs to.
+    ///
+    /// It can be one of a folder Jotra used before, so the caller checks it
+    /// against the folder it is working in. It is relative to that folder only
+    /// for a note another process of an earlier build kept since
+    /// [`Self::place_rows`] ran.
     ///
     /// # Errors
     ///
@@ -562,7 +714,7 @@ impl NoteHistoryStore {
     }
 
     /// The notes folder the store keys against, when it has been told one.
-    fn notes_root(&self) -> Option<PathBuf> {
+    fn notes_root(&self) -> Option<NotesRoot> {
         match self.notes_root.read() {
             Ok(held) => held.clone(),
             Err(poisoned) => poisoned.into_inner().clone(),
@@ -867,12 +1019,7 @@ fn resolve_note(conn: &Connection, key: &VersionKey, mint: Mint) -> StorageResul
     let path = key.path.to_string_lossy().into_owned();
     let identity = key.durable_identity().map(encode_identity);
 
-    let by_path: Option<i64> = conn
-        .query_row("SELECT id FROM notes WHERE path = ?1", [&path], |row| {
-            row.get(0)
-        })
-        .optional()?;
-    if let Some(id) = by_path {
+    if let Some(id) = note_at(conn, &path)? {
         if let Some((name, birth)) = &identity {
             claim_identity(conn, id, name, birth.as_deref())?;
         }
@@ -922,6 +1069,132 @@ fn resolve_note(conn: &Connection, key: &VersionKey, mint: Mint) -> StorageResul
         rusqlite::params![&path, &name, &birth],
     )?;
     Ok(Some(conn.last_insert_rowid()))
+}
+
+/// The note at `path`.
+fn note_at(conn: &Connection, path: &str) -> StorageResult<Option<i64>> {
+    Ok(conn
+        .query_row("SELECT id FROM notes WHERE path = ?1", [path], |row| {
+            row.get(0)
+        })
+        .optional()?)
+}
+
+/// The note whose file is the one `key` identifies, wherever the store has it:
+/// `None` for a file with no durable identity, and for an id that was given to
+/// another file since ([`FileIdentity::is_same_file`]).
+fn note_with_identity(conn: &Connection, key: &VersionKey) -> StorageResult<Option<i64>> {
+    let Some(seen) = key.durable_identity() else {
+        return Ok(None);
+    };
+    let (name, _) = encode_identity(seen);
+    let found: Option<(i64, Option<String>)> = conn
+        .query_row(
+            "SELECT id, birth_ns FROM notes WHERE identity = ?1",
+            [&name],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    Ok(found.and_then(|(id, birth)| {
+        decode_identity(&name, birth.as_deref())
+            .is_some_and(|recorded| seen.is_same_file(&recorded))
+            .then_some(id)
+    }))
+}
+
+/// The file `slug` names inside `folder`: one name between slashes, each joined
+/// on its own, so a path is spelled the way the platform spells one.
+fn under(folder: &Path, slug: &str) -> PathBuf {
+    let mut file = folder.to_path_buf();
+    file.extend(slug.split('/').filter(|name| !name.is_empty()));
+    file
+}
+
+fn path_text(path: &Path) -> String {
+    path.to_string_lossy().into_owned()
+}
+
+/// Every note and its path, in the order they were made.
+fn note_rows(conn: &Connection) -> StorageResult<Vec<(i64, String)>> {
+    let mut statement = conn.prepare("SELECT id, path FROM notes ORDER BY id")?;
+    let rows = statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+    Ok(rows.collect::<Result<Vec<_>, _>>()?)
+}
+
+/// Gives `note` the path `path`, and answers whether the store still holds it.
+fn set_path(conn: &Connection, note: i64, path: &str) -> StorageResult<bool> {
+    let changed = conn.execute(
+        "UPDATE notes SET path = ?1 WHERE id = ?2",
+        rusqlite::params![path, note],
+    )?;
+    Ok(changed > 0)
+}
+
+/// The note at `path`, other than `note`.
+fn other_at(conn: &Connection, note: i64, path: &str) -> StorageResult<Option<i64>> {
+    Ok(conn
+        .query_row(
+            "SELECT id FROM notes WHERE path = ?1 AND id <> ?2",
+            rusqlite::params![path, note],
+            |row| row.get(0),
+        )
+        .optional()?)
+}
+
+/// A path no file has, for a note to wait under while others take their places:
+/// `notes.path` is unique at every step.
+fn aside(note: i64) -> String {
+    format!("aside:{note}")
+}
+
+/// Gives `note` the path `destination`, and the note that holds it the one
+/// `note` had. The first path each of them had goes into `before`.
+fn change_places(
+    conn: &Connection,
+    note: i64,
+    destination: &str,
+    before: &mut BTreeMap<i64, String>,
+) -> StorageResult<()> {
+    let path: String = conn.query_row("SELECT path FROM notes WHERE id = ?1", [note], |row| {
+        row.get(0)
+    })?;
+    if path == destination {
+        return Ok(());
+    }
+    if let Some(other) = other_at(conn, note, destination)? {
+        before
+            .entry(other)
+            .or_insert_with(|| destination.to_string());
+        set_path(conn, other, &aside(other))?;
+        set_path(conn, note, destination)?;
+        set_path(conn, other, &path)?;
+    } else {
+        set_path(conn, note, destination)?;
+    }
+    before.entry(note).or_insert(path);
+    Ok(())
+}
+
+/// Gives `note` the path `path`. A note already there is the same file under
+/// two rows, and its versions become `note`'s.
+fn put_at(conn: &Connection, note: i64, path: &str) -> StorageResult<()> {
+    if let Some(other) = other_at(conn, note, path)? {
+        conn.execute(
+            "UPDATE versions SET note_id = ?1 WHERE note_id = ?2",
+            rusqlite::params![note, other],
+        )?;
+        let (identity, birth): (Option<String>, Option<String>) = conn.query_row(
+            "SELECT identity, birth_ns FROM notes WHERE id = ?1",
+            [other],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        conn.execute("DELETE FROM notes WHERE id = ?1", [other])?;
+        if let Some(identity) = identity {
+            claim_identity(conn, note, &identity, birth.as_deref())?;
+        }
+    }
+    set_path(conn, note, path)?;
+    Ok(())
 }
 
 /// Puts an identity on one note row, taking it off whatever row held it.

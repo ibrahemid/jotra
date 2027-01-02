@@ -1,9 +1,8 @@
 //! What the version panel asks for: the list, one text, a restore, a copy.
 //!
-//! Everything here names a note by the version store's own key — an entry id
-//! or a folder-relative name — and never by a path from the frontend. The one
-//! path a caller does pass is the tab's own source path, and it is only ever
-//! used to find that note's entries.
+//! Everything here names a note by an entry of the version store and never by
+//! a path from the frontend. The one path a caller does pass is the tab's own
+//! source path, and it is only ever used to find that note's entries.
 //!
 //! A restore is a write like any other, so it goes through
 //! [`write_note_guarded`] with the guard's answer intact: a note that changed
@@ -25,6 +24,7 @@ use jotra_core::hash::{digest_hex, Sha256Digest};
 use jotra_core::note_history::{no_versions_reason, NoVersionsReason};
 use jotra_core::notes::guard::DiskState;
 use jotra_core::notes::{WriteOrigin, Writer};
+use jotra_core::text_encoding::{decode_file_in, KnownEncoding, TextEncoding};
 use jotra_storage::buffer_store::BeforeWrite;
 use jotra_storage::errors::StorageError;
 use jotra_storage::guarded::{
@@ -32,12 +32,18 @@ use jotra_storage::guarded::{
     GuardedWrite, WriteCapture,
 };
 use jotra_storage::note_history::NoteHistoryStore;
-use jotra_storage::paths::file_name_only;
+use jotra_storage::paths::{file_name_only, relative_slug};
 use jotra_storage::write_lock::WriteLock;
 use serde::Serialize;
 
 use crate::commands::offload::{run_blocking, ERR_COMMAND_STOPPED};
 use crate::state::AppState;
+use crate::watcher::open_files::OpenNotes;
+
+/// The encoding the tab holding a note reads given bytes of it in (ADR-049).
+/// `None` when no tab holds the note, which is then read as an open would read
+/// it.
+pub type TabReading<'a> = &'a dyn Fn(&[u8]) -> Option<TextEncoding>;
 
 /// One text a note held, as the panel lists it.
 #[derive(Debug, Clone, Serialize)]
@@ -118,10 +124,8 @@ pub fn note_versions_inner(store: &NoteHistoryStore, path: &Path) -> Result<Note
         });
     };
     let entries = store.versions(&note).map_err(|_| {
-        format!(
-            "{} has no readable history.",
-            file_name_only(&path.to_string_lossy())
-        )
+        let name = file_name_only(&path.to_string_lossy());
+        format!("{} has no readable history.", quoted(&name))
     })?;
     let no_versions_reason = entries.is_empty().then(|| no_versions_reason(size, true));
     Ok(NoteVersions {
@@ -141,7 +145,8 @@ pub fn note_versions_inner(store: &NoteHistoryStore, path: &Path) -> Result<Note
 /// What changes between the note's file as it is now and one version of it,
 /// as the lines restoring that version would remove and add.
 ///
-/// The file on disk is what a restore replaces, so it is what is compared.
+/// The file on disk is what a restore replaces, so it is what is compared. Both
+/// texts are read in the encoding `tab` names for them.
 ///
 /// # Errors
 ///
@@ -151,21 +156,22 @@ pub fn compare_note_version_inner(
     notes_root: &Path,
     store: &NoteHistoryStore,
     version_id: i64,
+    tab: TabReading<'_>,
 ) -> Result<Vec<Hunk>, String> {
     let (file, note) = note_file_of(notes_root, store, version_id)?;
     let version = store.content(version_id).map_err(|e| unreadable(&e))?;
     let current = match std::fs::read(&file) {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
-        Err(_) => return Err(format!("{note} could not be read.")),
+        Err(_) => return Err(format!("{} could not be read.", quoted(&note))),
     };
-    line_diff(&as_text(&current), &as_text(&version))
+    line_diff(&as_text(&current, tab), &as_text(&version, tab))
         .map_err(|_| "This version is too large to compare.".to_string())
 }
 
-/// A file's bytes as the editor reads them (ADR-049).
-fn as_text(bytes: &[u8]) -> String {
-    match jotra_core::text_encoding::decode_file(bytes) {
+/// A note's bytes as the editor shows them (ADR-049).
+fn as_text(bytes: &[u8], tab: TabReading<'_>) -> String {
+    match decode_file_in(bytes, tab(bytes)) {
         Some(decoded) => decoded.text.into_owned(),
         None => String::from_utf8_lossy(bytes).into_owned(),
     }
@@ -179,11 +185,12 @@ fn as_text(bytes: &[u8]) -> String {
 pub fn note_version_content_inner(
     store: &NoteHistoryStore,
     version_id: i64,
+    tab: TabReading<'_>,
 ) -> Result<String, String> {
     let bytes = store.content(version_id).map_err(|e| unreadable(&e))?;
     // A version keeps the file's bytes as they were, in the file's encoding,
-    // and is read the way the file would be (ADR-049).
-    Ok(as_text(&bytes))
+    // and is read the way the file is (ADR-049).
+    Ok(as_text(&bytes, tab))
 }
 
 /// Writes the text of one entry back to its note.
@@ -211,7 +218,7 @@ pub fn restore_note_version_inner(
 ) -> Result<RestoredVersion, String> {
     let (file, note) = note_file_of(notes_root, store, version_id)?;
     let bytes = store.content(version_id).map_err(|e| unreadable(&e))?;
-    let keep = keep_versions(store);
+    let keep = keep_versions(store, &file);
     let lock = WriteLock::in_data_folder(jotra_dir);
     let written = write_note_guarded(
         GuardedWrite {
@@ -263,7 +270,8 @@ pub fn restore_note_version_inner(
     }
 }
 
-/// Writes the text of one entry beside its note as a dated file.
+/// Writes one entry beside its note as a dated file, the bytes as they were
+/// kept: the copy is in the encoding the note was in.
 ///
 /// The way to read an old version without giving up the current one: the note
 /// is left exactly as it is.
@@ -282,23 +290,23 @@ pub fn copy_note_version_inner(
     jotra_dir: &Path,
     store: &NoteHistoryStore,
     version_id: i64,
+    tab: TabReading<'_>,
     now: DateTime<Utc>,
     stamp: BeforeWrite<'_>,
 ) -> Result<VersionCopy, String> {
     let (file, note) = note_file_of(notes_root, store, version_id)?;
     let bytes = store.content(version_id).map_err(|e| unreadable(&e))?;
-    let length = bytes.len() as u64;
-    let text = jotra_core::text_encoding::decode_file(&bytes)
-        .ok_or_else(|| format!("{note} is not text."))?
-        .text;
-    match write_recovered_copy(&file, &text, now, stamp) {
+    if decode_file_in(&bytes, tab(&bytes)).is_none() {
+        return Err(format!("{} is not text.", quoted(&note)));
+    }
+    match write_recovered_copy(&file, &bytes, now, stamp) {
         Ok(copy) => {
             record(
                 jotra_dir,
                 "copy_note_version",
                 &note,
                 Decision::Allow,
-                Some(length),
+                Some(bytes.len() as u64),
             );
             Ok(VersionCopy {
                 name: file_name_only(&copy.to_string_lossy()),
@@ -313,7 +321,10 @@ pub fn copy_note_version_inner(
                 Decision::Refuse,
                 None,
             );
-            Err(format!("The copy of {note} could not be written."))
+            Err(format!(
+                "The copy of {} could not be written.",
+                quoted(&note)
+            ))
         }
     }
 }
@@ -350,27 +361,42 @@ fn record(jotra_dir: &Path, action: &str, note: &str, decision: Decision, bytes:
     }
 }
 
-/// The file an entry belongs to, and the name to put in front of a person.
+/// The file an entry belongs to, and the name to put in front of a person: its
+/// place inside the notes folder.
 ///
-/// The store keeps notes folder-relative, so the path is built here and
-/// checked against the folder it was built from: an entry naming anything that
-/// resolves outside it is refused rather than written to.
+/// The store keeps versions of every folder Jotra used, so the entry's path is
+/// checked against the one it uses now: an entry naming anything that resolves
+/// outside it is refused rather than written to. The path as it is kept is
+/// compared first, so a folder left on a disk that no longer answers is not
+/// asked.
 pub fn note_file_of(
     notes_root: &Path,
     store: &NoteHistoryStore,
     version_id: i64,
 ) -> Result<(PathBuf, String), String> {
-    let slug = store.note_of(version_id).map_err(|e| unreadable(&e))?;
-    let note = slug.to_string_lossy().into_owned();
+    let kept = store.note_of(version_id).map_err(|e| unreadable(&e))?;
     let root =
         crate::security::canonicalize_root(notes_root).unwrap_or_else(|_| notes_root.to_path_buf());
-    let candidate = root.join(&slug);
-    let outside = || format!("{note} is not in your folder.");
-    let resolved = crate::security::resolve_for_containment(&candidate).ok_or_else(outside)?;
-    if !jotra_core::notes::containment::is_inside(&root, Path::new(&resolved)) {
-        return Err(outside());
+    let file = root.join(kept);
+    let note =
+        relative_slug(&root, &file).unwrap_or_else(|| file_name_only(&file.to_string_lossy()));
+    let is_inside = |file: &Path| jotra_core::notes::containment::is_inside(&root, file);
+    let resolved = Some(&file)
+        .filter(|file| is_inside(file))
+        .and_then(|file| crate::security::resolve_for_containment(file))
+        .map(PathBuf::from)
+        .filter(|file| is_inside(file));
+    match resolved {
+        Some(file) => Ok((file, note)),
+        None => Err(format!("{} is not in your folder.", quoted(&note))),
     }
-    Ok((PathBuf::from(resolved), note))
+}
+
+/// A file's name the way a sentence carries it. The window leaves out a refusal
+/// that does not begin like a sentence, which a name in lower case or in Arabic
+/// does not.
+fn quoted(name: &str) -> String {
+    format!("\"{name}\"")
 }
 
 /// The tab holding `file`, when one has it open.
@@ -380,6 +406,12 @@ fn open_tab_id(state: &AppState, file: &Path) -> Option<String> {
         .find_active_by_source_path(&file.to_string_lossy())
         .ok()??;
     Some(doc.id)
+}
+
+/// The tab holding the note a version is of, when one has it open.
+fn tab_of_version(state: &AppState, version_id: i64) -> Option<String> {
+    let (file, _) = note_file_of(&state.notes_root(), &state.note_history, version_id).ok()?;
+    open_tab_id(state, &file)
 }
 
 /// Milliseconds since the epoch, and zero for a clock before it.
@@ -410,11 +442,12 @@ fn unreadable(error: &StorageError) -> String {
 /// the folder does, and the one thing a person needs from a refusal is where
 /// the text they asked for went instead.
 fn refusal(note: &str, error: &StorageError) -> String {
+    let note = quoted(note);
     match error {
         StorageError::SourceChangedOnDisk { conflict_copy, .. } => match conflict_copy {
             Some(copy) => format!(
                 "{note} changed on disk. The version you asked for is beside it in {}.",
-                file_name_only(copy)
+                quoted(&file_name_only(copy))
             ),
             None => format!(
                 "{note} changed on disk, and the version you asked for could not be written beside it."
@@ -436,26 +469,57 @@ pub async fn note_versions<R: tauri::Runtime>(
     .await
 }
 
-/// IPC: [`note_version_content_inner`].
+/// [`note_version_content_inner`] as the tab holding the note shows it.
+///
+/// # Errors
+///
+/// Whatever the read itself failed for.
+pub fn note_version_content_for_tab(state: &AppState, version_id: i64) -> Result<String, String> {
+    let tab = tab_of_version(state, version_id);
+    note_version_content_inner(&state.note_history, version_id, &|bytes| {
+        state.open_tabs().encoding_of(tab.as_deref()?, bytes)
+    })
+}
+
+/// [`compare_note_version_inner`] in the app's notes folder, as the tab holding
+/// the note shows both texts.
+///
+/// # Errors
+///
+/// Whatever the comparison itself failed for.
+pub fn compare_note_version_for_tab(
+    state: &AppState,
+    version_id: i64,
+) -> Result<Vec<Hunk>, String> {
+    let tab = tab_of_version(state, version_id);
+    compare_note_version_inner(
+        &state.notes_root(),
+        &state.note_history,
+        version_id,
+        &|bytes| state.open_tabs().encoding_of(tab.as_deref()?, bytes),
+    )
+}
+
+/// IPC: [`note_version_content_for_tab`].
 #[tauri::command]
 pub async fn note_version_content<R: tauri::Runtime>(
     app: tauri::AppHandle<R>,
     version_id: i64,
 ) -> Result<String, String> {
     run_blocking(app, ERR_COMMAND_STOPPED, move |state| {
-        note_version_content_inner(&state.note_history, version_id)
+        note_version_content_for_tab(state, version_id)
     })
     .await
 }
 
-/// IPC: [`compare_note_version_inner`] in the app's notes folder.
+/// IPC: [`compare_note_version_for_tab`].
 #[tauri::command]
 pub async fn compare_note_version<R: tauri::Runtime>(
     app: tauri::AppHandle<R>,
     version_id: i64,
 ) -> Result<Vec<Hunk>, String> {
     run_blocking(app, ERR_COMMAND_STOPPED, move |state| {
-        compare_note_version_inner(&state.notes_root(), &state.note_history, version_id)
+        compare_note_version_for_tab(state, version_id)
     })
     .await
 }
@@ -498,6 +562,15 @@ pub fn restore_note_version_for_tab(
     // dated copy. A note nothing has open has no record to keep.
     if let Some(id) = tab {
         state.set_disk_state(&id, restored.disk_state);
+        // The row follows a file another program converted, so a version from
+        // before that is in the encoding an open of it would find.
+        let recorded = state.open_tabs().encoding_of(&id, &restored.content);
+        let encoding = decode_file_in(&restored.content, recorded)
+            .map(|found| found.encoding)
+            .or(recorded)
+            .unwrap_or_else(TextEncoding::utf8);
+        let known = KnownEncoding::of(&restored.content, restored.disk_state.hash, encoding);
+        state.lock_store().remember_known_encoding(&id, known);
         // A restored version is not the editor's write, so an opted-in file's
         // scripts go with the text it replaced (ADR-043).
         crate::commands::preview::lapse_scripts_opt_in_now(state, &id);
@@ -516,7 +589,7 @@ pub fn restore_note_version_for_tab(
                 &id,
                 &file,
                 Some(&restored.content),
-                crate::watcher::moves::encoding_of_note(state, &id),
+                encoding,
                 Some(Writer::Jotra),
             ));
     }
@@ -552,11 +625,13 @@ pub fn copy_note_version_and_index(
 ) -> Result<VersionCopy, String> {
     let notes_root = state.notes_root();
     let stamp = crate::commands::buffer::ignore_stamper(state);
+    let tab = tab_of_version(state, version_id);
     let copy = copy_note_version_inner(
         &notes_root,
         &state.jotra_dir,
         &state.note_history,
         version_id,
+        &|bytes| state.open_tabs().encoding_of(tab.as_deref()?, bytes),
         Utc::now(),
         Some(&stamp),
     )?;

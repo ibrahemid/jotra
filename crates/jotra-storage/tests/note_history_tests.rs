@@ -14,6 +14,8 @@ use jotra_core::notes::identity::{FileIdentity, IdentityProbe};
 use jotra_core::notes::WriteOrigin;
 use jotra_storage::errors::StorageError;
 use jotra_storage::note_history::{Kept, NoteHistoryStore};
+use jotra_storage::notes_index::index_key;
+use jotra_storage::notes_move::FolderMove;
 use tempfile::TempDir;
 
 /// The platform's answer on Unix, and a description everywhere else.
@@ -454,6 +456,130 @@ fn a_save_over_a_renamed_note_nobody_followed_starts_a_history_of_its_own() {
 }
 
 #[test]
+fn a_move_takes_the_history_to_the_new_name_by_the_old_one() {
+    // No identity is known for the file here, as on a volume with no stable
+    // ids: what names its history is the path it left.
+    let data = TempDir::new().expect("temp dir");
+    let notes = data.path().join("notes");
+    std::fs::create_dir_all(&notes).expect("the notes folder");
+    let store = NoteHistoryStore::open(data.path()).expect("open the store");
+    store.set_notes_root(notes.clone());
+    let (from, to) = (notes.join("Launch.md"), notes.join("Ship it.md"));
+    std::fs::write(&from, "one\n").expect("write");
+    let key = store.key_for(&from).expect("key");
+    store
+        .capture(&key, b"one\n", at(1_000), &WriteOrigin::Editor)
+        .expect("capture");
+
+    std::fs::rename(&from, &to).expect("rename");
+    store.follow_move(&from, &to).expect("follow");
+
+    let versions = |path: &Path| {
+        store
+            .versions(&store.key_for(path).expect("key"))
+            .expect("versions")
+            .len()
+    };
+    assert_eq!((versions(&from), versions(&to)), (0, 1));
+}
+
+#[test]
+fn a_move_onto_the_name_of_a_deleted_file_mixes_neither_history_into_the_other() {
+    let fixture = Fixture::new();
+    for (name, text) in [("Launch.md", "one\n"), ("Ship it.md", "another file\n")] {
+        let path = fixture.note(name, text);
+        fixture
+            .store
+            .capture(
+                &fixture.key(&path),
+                text.as_bytes(),
+                at(1_000),
+                &WriteOrigin::Editor,
+            )
+            .expect("capture");
+    }
+    let (from, to) = (
+        fixture.notes.join("Launch.md"),
+        fixture.notes.join("Ship it.md"),
+    );
+    std::fs::remove_file(&to).expect("delete");
+    std::fs::rename(&from, &to).expect("rename");
+
+    fixture.store.follow_move(&from, &to).expect("follow");
+
+    let texts = |path: &Path| -> Vec<Vec<u8>> {
+        let key = fixture.store.key_at(path, None).expect("key");
+        fixture
+            .store
+            .versions(&key)
+            .expect("versions")
+            .into_iter()
+            .map(|entry| fixture.store.content(entry.id).expect("content"))
+            .collect()
+    };
+    assert_eq!(texts(&to), [b"one\n".to_vec()]);
+    assert_eq!(texts(&from), [b"another file\n".to_vec()]);
+}
+
+#[cfg(unix)]
+#[test]
+fn two_files_that_trade_names_each_keep_their_own_history() {
+    let fixture = Fixture::new();
+    let (first, second) = (
+        fixture.note("First.md", "the first\n"),
+        fixture.note("Second.md", "the second\n"),
+    );
+    for (path, text) in [(&first, "the first\n"), (&second, "the second\n")] {
+        fixture
+            .store
+            .capture(
+                &fixture.key(path),
+                text.as_bytes(),
+                at(1_000),
+                &WriteOrigin::Editor,
+            )
+            .expect("capture");
+    }
+    let aside = fixture.notes.join("Aside.md");
+    std::fs::rename(&first, &aside).expect("rename");
+    std::fs::rename(&second, &first).expect("rename");
+    std::fs::rename(&aside, &second).expect("rename");
+
+    fixture.store.follow_move(&first, &second).expect("follow");
+    fixture.store.follow_move(&second, &first).expect("follow");
+
+    for (path, text) in [(&first, "the second\n"), (&second, "the first\n")] {
+        let versions = fixture
+            .store
+            .versions(&fixture.key(path))
+            .expect("versions");
+        assert_eq!(versions.len(), 1);
+        assert_eq!(
+            fixture.store.content(versions[0].id).expect("content"),
+            text.as_bytes()
+        );
+    }
+}
+
+#[test]
+fn a_file_moved_out_of_the_folder_leaves_its_history_where_it_was() {
+    let fixture = Fixture::new();
+    let path = fixture.note("Launch.md", "one\n");
+    let key = fixture.key(&path);
+    fixture
+        .store
+        .capture(&key, b"one\n", at(1_000), &WriteOrigin::Editor)
+        .expect("capture");
+    let outside = fixture.jotra_dir.join("Launch.md");
+    std::fs::rename(&path, &outside).expect("move it out");
+
+    fixture.store.follow_move(&path, &outside).expect("follow");
+
+    let left = fixture.store.key_at(&path, None).expect("key");
+    assert_eq!(fixture.store.versions(&left).expect("versions").len(), 1);
+}
+
+#[test]
 fn following_a_file_the_store_does_not_hold_changes_nothing() {
     let fixture = Fixture::new();
     let kept = fixture.note("Launch.md", "one\n");
@@ -521,19 +647,267 @@ fn moving_the_notes_folder_keeps_every_notes_history() {
         .capture(&key, b"one\n", at(1_000), &WriteOrigin::Editor)
         .expect("capture");
 
+    let from = PathBuf::from(index_key(&fixture.notes));
     let moved = fixture._home.path().join("Notes moved");
     std::fs::rename(&fixture.notes, &moved).expect("move the folder");
-    fixture.store.set_notes_root(moved.clone());
-
-    let after = fixture
+    let to = PathBuf::from(index_key(&moved));
+    fixture
         .store
-        .key_for(&moved.join("Ideas/Launch.md"))
-        .expect("key");
+        .rekey_root(&FolderMove::new(&from, &to, &["Ideas".to_string()], []))
+        .expect("follow the files");
+    fixture.store.set_notes_root(moved.clone());
+    fixture.store.set_probe(Arc::new(NoStableId));
+
     assert_eq!(
-        fixture.store.versions(&after).expect("versions").len(),
-        1,
-        "history is keyed by identity and a folder-relative name, not by where the folder sits"
+        texts(&fixture, &moved.join("Ideas/Launch.md")),
+        ["one\n"],
+        "history follows a moved file by its path alone"
     );
+}
+
+/// The texts the store lists for the file at `path`, newest first.
+fn texts(fixture: &Fixture, path: &Path) -> Vec<String> {
+    let key = fixture.store.key_for(path).expect("a note in the folder");
+    fixture
+        .store
+        .versions(&key)
+        .expect("versions")
+        .iter()
+        .map(|entry| {
+            let text = fixture.store.content(entry.id).expect("content");
+            String::from_utf8(text).expect("utf-8")
+        })
+        .collect()
+}
+
+fn keep(fixture: &Fixture, path: &Path, text: &str, secs: u64) {
+    fixture
+        .store
+        .capture_replaced(&fixture.key(path), text.as_bytes(), at(secs))
+        .expect("capture");
+}
+
+/// A folder beside the notes folder, spelled as the index spells it.
+fn folder_beside(fixture: &Fixture, name: &str) -> PathBuf {
+    let folder = fixture._home.path().join(name);
+    std::fs::create_dir_all(&folder).expect("folder");
+    PathBuf::from(index_key(&folder))
+}
+
+#[test]
+fn a_key_is_the_whole_path_of_the_file_as_the_index_spells_it() {
+    let fixture = Fixture::new();
+    for name in ["Launch.md", "Ideas/Launch.md", "أفكار/خطة.md"] {
+        let path = fixture.note(name, "one\n");
+        assert_eq!(fixture.key(&path).path, PathBuf::from(index_key(&path)));
+    }
+}
+
+#[test]
+fn files_of_two_folders_that_share_a_name_have_histories_of_their_own() {
+    let fixture = Fixture::new();
+    let first = fixture.note("Todo.md", "mine\n");
+    keep(&fixture, &first, "mine before", 1_000);
+    let vault = folder_beside(&fixture, "Vault");
+    let second = vault.join("Todo.md");
+    std::fs::write(&second, "theirs\n").expect("write");
+
+    fixture.store.set_notes_root(vault.clone());
+    assert_eq!(texts(&fixture, &second), Vec::<String>::new());
+    keep(&fixture, &second, "theirs before", 2_000);
+    assert_eq!(texts(&fixture, &second), ["theirs before"]);
+
+    fixture.store.set_notes_root(fixture.notes.clone());
+    assert_eq!(texts(&fixture, &first), ["mine before"]);
+}
+
+/// The rows an earlier build left: a note named by its place in the folder.
+fn named_by_its_place(fixture: &Fixture, place: &str, text: &str, secs: u64) {
+    let key = VersionKey::new(None, PathBuf::from(place));
+    fixture
+        .store
+        .capture_replaced(&key, text.as_bytes(), at(secs))
+        .expect("capture");
+}
+
+#[test]
+fn notes_an_earlier_build_named_by_their_place_become_files_of_the_folder() {
+    let fixture = Fixture::with_probe(Arc::new(NoStableId));
+    named_by_its_place(&fixture, "Launch.md", "one", 1_000);
+    named_by_its_place(&fixture, "Ideas/Plan.md", "two", 1_000);
+    let folder = PathBuf::from(index_key(&fixture.notes));
+
+    assert_eq!(fixture.store.place_rows(&folder).expect("place"), 2);
+
+    assert_eq!(texts(&fixture, &fixture.notes.join("Launch.md")), ["one"]);
+    assert_eq!(
+        texts(&fixture, &fixture.notes.join("Ideas/Plan.md")),
+        ["two"]
+    );
+    assert_eq!(
+        fixture.store.place_rows(&folder).expect("again"),
+        0,
+        "the next launch has nothing to place"
+    );
+}
+
+#[test]
+fn a_folder_that_is_not_there_still_gets_its_notes() {
+    let fixture = Fixture::with_probe(Arc::new(NoStableId));
+    named_by_its_place(
+        &fixture,
+        "Launch.md",
+        "kept for the folder that is away",
+        1_000,
+    );
+    let away = PathBuf::from(index_key(fixture._home.path())).join("Away");
+
+    fixture.store.place_rows(&away).expect("place");
+
+    assert_eq!(
+        texts(&fixture, &fixture.notes.join("Launch.md")),
+        Vec::<String>::new(),
+        "the folder Jotra fell back to has a file of its own there"
+    );
+    std::fs::create_dir(&away).expect("the folder is back");
+    fixture.store.set_notes_root(away.clone());
+    assert_eq!(
+        texts(&fixture, &away.join("Launch.md")),
+        ["kept for the folder that is away"]
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_note_kept_under_both_spellings_becomes_one() {
+    let fixture = Fixture::new();
+    let path = fixture.note("Launch.md", "now\n");
+    named_by_its_place(&fixture, "Launch.md", "before the update", 1_000);
+    keep(&fixture, &path, "after the update", 2_000);
+
+    fixture
+        .store
+        .place_rows(&PathBuf::from(index_key(&fixture.notes)))
+        .expect("place");
+
+    assert_eq!(
+        texts(&fixture, &path),
+        ["after the update", "before the update"]
+    );
+    let renamed = fixture.notes.join("Ship it.md");
+    std::fs::rename(&path, &renamed).expect("rename");
+    assert_eq!(
+        texts(&fixture, &renamed).len(),
+        2,
+        "the one note still knows its file"
+    );
+}
+
+#[test]
+fn a_moved_file_and_the_one_that_had_its_place_keep_their_own_histories() {
+    let fixture = Fixture::with_probe(Arc::new(NoStableId));
+    let from = PathBuf::from(index_key(&fixture.notes));
+    let to = folder_beside(&fixture, "Vault");
+    fixture.store.set_notes_root(from.clone());
+    keep(&fixture, &from.join("Todo.md"), "mine", 1_000);
+    keep(&fixture, &from.join("Plan.md"), "the plan", 1_000);
+    fixture.store.set_notes_root(to.clone());
+    keep(&fixture, &to.join("Todo.md"), "theirs", 1_000);
+
+    let entries = ["Plan.md".to_string(), "Todo.md".to_string()];
+    let rekeyed = fixture
+        .store
+        .rekey_root(&FolderMove::new(&from, &to, &entries, []))
+        .expect("follow the files");
+
+    assert_eq!(texts(&fixture, &to.join("Todo.md")), ["mine"]);
+    assert_eq!(texts(&fixture, &to.join("Plan.md")), ["the plan"]);
+    fixture.store.set_notes_root(from.clone());
+    assert_eq!(texts(&fixture, &from.join("Todo.md")), ["theirs"]);
+
+    fixture.store.undo_rekey(rekeyed).expect("put back");
+
+    assert_eq!(texts(&fixture, &from.join("Todo.md")), ["mine"]);
+    assert_eq!(texts(&fixture, &from.join("Plan.md")), ["the plan"]);
+    fixture.store.set_notes_root(to.clone());
+    assert_eq!(texts(&fixture, &to.join("Todo.md")), ["theirs"]);
+    assert_eq!(texts(&fixture, &to.join("Plan.md")), Vec::<String>::new());
+}
+
+#[test]
+fn the_history_of_a_file_that_is_gone_stays_when_another_has_its_place() {
+    let fixture = Fixture::with_probe(Arc::new(NoStableId));
+    let from = PathBuf::from(index_key(&fixture.notes));
+    let to = folder_beside(&fixture, "Vault");
+    std::fs::write(to.join("Todo.md"), "theirs").expect("write");
+    fixture.store.set_notes_root(from.clone());
+    let gone = [from.join("Plan.md"), from.join("Todo.md")];
+    keep(&fixture, &gone[0], "the plan", 1_000);
+    keep(&fixture, &gone[1], "mine", 1_000);
+
+    let named = fixture.store.files().expect("files");
+    assert_eq!(named, gone.each_ref().map(|file| file.to_string_lossy()));
+    fixture
+        .store
+        .rekey_root(&FolderMove::new(&from, &to, &[], named))
+        .expect("follow the files");
+
+    assert_eq!(texts(&fixture, &from.join("Todo.md")), ["mine"]);
+    fixture.store.set_notes_root(to.clone());
+    assert_eq!(texts(&fixture, &to.join("Todo.md")), Vec::<String>::new());
+    assert_eq!(texts(&fixture, &to.join("Plan.md")), ["the plan"]);
+}
+
+/// Moving the files of a folder into the folder above it, where the place one
+/// of them takes is the one another is leaving.
+#[test]
+fn files_that_take_each_others_places_keep_their_own_histories() {
+    let fixture = Fixture::with_probe(Arc::new(NoStableId));
+    let to = PathBuf::from(index_key(&fixture.notes));
+    let from = to.join("Jotra");
+    std::fs::create_dir_all(from.join("Jotra")).expect("folders");
+    fixture.store.set_notes_root(to.clone());
+    for (file, text) in [
+        (to.join("a.md"), "above"),
+        (from.join("a.md"), "in the folder"),
+        (from.join("Jotra").join("a.md"), "below"),
+    ] {
+        keep(&fixture, &file, text, 1_000);
+    }
+
+    let entries = ["Jotra".to_string(), "a.md".to_string()];
+    let rekeyed = fixture
+        .store
+        .rekey_root(&FolderMove::new(&from, &to, &entries, []))
+        .expect("follow the files");
+    assert_eq!(texts(&fixture, &to.join("a.md")), ["in the folder"]);
+    assert_eq!(texts(&fixture, &from.join("a.md")), ["below"]);
+
+    fixture.store.undo_rekey(rekeyed).expect("put back");
+    assert_eq!(texts(&fixture, &to.join("a.md")), ["above"]);
+    assert_eq!(texts(&fixture, &from.join("a.md")), ["in the folder"]);
+    assert_eq!(texts(&fixture, &from.join("Jotra").join("a.md")), ["below"]);
+}
+
+/// `jotra mcp` keeps versions through a connection of its own, and can reach a
+/// file while the app is undoing the move that took it.
+#[test]
+fn a_version_kept_during_a_move_that_is_undone_joins_its_file() {
+    let fixture = Fixture::with_probe(Arc::new(NoStableId));
+    let from = PathBuf::from(index_key(&fixture.notes));
+    let to = folder_beside(&fixture, "Vault");
+    fixture.store.set_notes_root(from.clone());
+    let file = from.join("Todo.md");
+    keep(&fixture, &file, "before", 1_000);
+    let rekeyed = fixture
+        .store
+        .rekey_root(&FolderMove::new(&from, &to, &["Todo.md".to_string()], []))
+        .expect("follow the files");
+
+    keep(&fixture, &file, "a program's", 2_000);
+    fixture.store.undo_rekey(rekeyed).expect("put back");
+
+    assert_eq!(texts(&fixture, &file), ["a program's", "before"]);
 }
 
 #[test]
@@ -818,8 +1192,8 @@ fn a_notes_folder_spelled_as_the_app_carries_it_still_names_its_notes() {
         .expect("a note inside the folder");
     assert_eq!(
         key.path,
-        PathBuf::from("Ideas/Launch.md"),
-        "one spelling of a note's name on every platform"
+        PathBuf::from(index_key(&path)),
+        "one spelling of a file, whichever one the folder came in"
     );
 }
 

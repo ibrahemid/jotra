@@ -70,10 +70,10 @@ pub const MAX_NOTE_BYTES: u64 = 2 * 1024 * 1024;
 /// nothing left to read an id from, and it loses every note on a volume that
 /// has no stable id to give.
 ///
-/// `path` is the note's place inside the notes folder — `Ideas/Launch.md`,
-/// never an absolute path. The folder can then be moved, or spelled two ways
-/// by two callers, without the store noticing (ADR-031 §5.2, and the two
-/// Windows spellings U7 spent a CI round on).
+/// `path` is the whole path of the file, as the index spells it. Two folders
+/// each hold a `Todo.md`, and Jotra can use one after the other, so a place
+/// inside the folder alone would give both files one history (ADR-031 rule
+/// 1.3).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VersionKey {
     /// What the filesystem calls the file, when it will say.
@@ -84,13 +84,12 @@ pub struct VersionKey {
     /// contents, so matching on it would answer "the same file" for a file
     /// that merely looks like the one that was there.
     pub identity: Option<FileIdentity>,
-    /// Where the note sits inside the notes folder.
+    /// Where the file is, from the root of its disk.
     pub path: PathBuf,
 }
 
 impl VersionKey {
-    /// A key for the note at `path` inside the notes folder, as `identity`
-    /// describes it.
+    /// A key for the file at `path`, as `identity` describes it.
     pub fn new(identity: Option<FileIdentity>, path: PathBuf) -> Self {
         Self { identity, path }
     }
