@@ -6,7 +6,8 @@ from the build, and the updater key has a custody rule and a transition path
 package manager owns is told to update through it, and the silent check runs
 again each day while Writ stays running (Installs a package manager owns;
 Consent and visibility). Amended 2027-01-02: `install.sh` and the AUR package
-each list the keys they accept (Key custody and transition).
+each list the keys they accept (Key custody and transition), and one check or
+install runs at a time (Consent and visibility).
 **Date:** 2026-05-21
 
 ## Context
@@ -58,6 +59,12 @@ the last silent check is a day old, so a copy left resident for weeks still
 hears of a release, and a machine that slept past the day checks within an
 hour of waking. `updater.auto_check` is read on every look. A silent check
 does not start while a download, an install or a restart is pending.
+
+One check or install runs at a time, and `jotra_core::update` says who may
+start. A check asked for while the silent one is out joins it and shows how it
+ends. An install starts only from an update on offer. Any other start is
+answered with the phase as it is. A check with no answer in 30 seconds ends as
+failed, and a check in flight cannot be dismissed.
 
 ### Installs a package manager owns
 

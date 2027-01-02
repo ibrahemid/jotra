@@ -1,14 +1,57 @@
-use jotra_core::update::{UpdateEvent, UpdatePhase};
+use jotra_core::update::{Start, UpdateEvent, UpdatePhase};
+
+/// A check the person asked for.
+const CHECKING: UpdatePhase = UpdatePhase::Checking { silent: false };
+/// A check nobody asked for.
+const CHECKING_SILENTLY: UpdatePhase = UpdatePhase::Checking { silent: true };
+
+fn available() -> UpdatePhase {
+    UpdatePhase::Available {
+        version: "0.9.0".to_string(),
+    }
+}
+
+fn managed() -> UpdatePhase {
+    UpdatePhase::Managed {
+        version: "0.9.0".to_string(),
+    }
+}
+
+fn downloading() -> UpdatePhase {
+    UpdatePhase::Downloading {
+        downloaded: 10,
+        total: Some(20),
+    }
+}
+
+fn failed(message: &str) -> UpdatePhase {
+    UpdatePhase::Failed {
+        message: message.to_string(),
+    }
+}
+
+fn found(managed: bool) -> UpdateEvent {
+    UpdateEvent::UpdateFound {
+        version: "0.9.0".to_string(),
+        managed,
+    }
+}
+
+fn errored(message: &str) -> UpdateEvent {
+    UpdateEvent::Errored {
+        message: message.to_string(),
+    }
+}
 
 #[test]
 fn idle_starts_checking() {
     let next = UpdatePhase::Idle.apply(UpdateEvent::CheckStarted).unwrap();
-    assert_eq!(next, UpdatePhase::Checking);
+    assert_eq!(next, CHECKING);
 }
 
 #[test]
 fn checking_found_update_carries_version() {
-    let next = UpdatePhase::Checking
+    let next = CHECKING
         .apply(UpdateEvent::UpdateFound {
             version: "0.9.0".to_string(),
             managed: false,
@@ -24,13 +67,13 @@ fn checking_found_update_carries_version() {
 
 #[test]
 fn checking_no_update_is_up_to_date() {
-    let next = UpdatePhase::Checking.apply(UpdateEvent::NoUpdate).unwrap();
+    let next = CHECKING.apply(UpdateEvent::NoUpdate).unwrap();
     assert_eq!(next, UpdatePhase::UpToDate);
 }
 
 #[test]
 fn checking_error_carries_message_to_failed() {
-    let next = UpdatePhase::Checking
+    let next = CHECKING
         .apply(UpdateEvent::Errored {
             message: "network down".to_string(),
         })
@@ -122,7 +165,7 @@ fn up_to_date_can_recheck() {
     let next = UpdatePhase::UpToDate
         .apply(UpdateEvent::CheckStarted)
         .unwrap();
-    assert_eq!(next, UpdatePhase::Checking);
+    assert_eq!(next, CHECKING);
 }
 
 #[test]
@@ -132,7 +175,7 @@ fn failed_can_retry_check() {
     }
     .apply(UpdateEvent::CheckStarted)
     .unwrap();
-    assert_eq!(next, UpdatePhase::Checking);
+    assert_eq!(next, CHECKING);
 }
 
 #[test]
@@ -156,7 +199,7 @@ fn idle_cannot_skip_to_downloading() {
 
 #[test]
 fn checking_cannot_skip_download_to_installing() {
-    let result = UpdatePhase::Checking.apply(UpdateEvent::DownloadCompleted);
+    let result = CHECKING.apply(UpdateEvent::DownloadCompleted);
     assert!(result.is_err());
 }
 
@@ -212,7 +255,7 @@ fn idle_phase_serializes_as_bare_status() {
 
 #[test]
 fn an_update_found_on_a_managed_install_is_managed_not_available() {
-    let next = UpdatePhase::Checking
+    let next = CHECKING
         .apply(UpdateEvent::UpdateFound {
             version: "0.9.0".to_string(),
             managed: true,
@@ -246,10 +289,7 @@ fn a_managed_update_can_be_dismissed_and_checked_again() {
         managed.apply(UpdateEvent::Dismissed).unwrap(),
         UpdatePhase::Idle
     );
-    assert_eq!(
-        managed.apply(UpdateEvent::CheckStarted).unwrap(),
-        UpdatePhase::Checking
-    );
+    assert_eq!(managed.apply(UpdateEvent::CheckStarted).unwrap(), CHECKING);
 }
 
 #[test]
@@ -266,10 +306,11 @@ fn managed_phase_serializes_with_its_own_status() {
 fn a_silent_check_starts_only_when_no_phase_is_showing() {
     assert_eq!(
         UpdatePhase::Idle.start_silent_check(),
-        Some(UpdatePhase::Checking)
+        Some(CHECKING_SILENTLY)
     );
     let showing_or_in_flight = [
-        UpdatePhase::Checking,
+        CHECKING,
+        CHECKING_SILENTLY,
         UpdatePhase::UpToDate,
         UpdatePhase::Available {
             version: "0.9.0".to_string(),
@@ -289,5 +330,165 @@ fn a_silent_check_starts_only_when_no_phase_is_showing() {
     ];
     for phase in showing_or_in_flight {
         assert_eq!(phase.start_silent_check(), None);
+    }
+}
+
+#[test]
+fn a_check_the_person_asks_for_runs_from_every_phase_with_nothing_in_flight() {
+    for phase in [
+        UpdatePhase::Idle,
+        UpdatePhase::UpToDate,
+        available(),
+        managed(),
+        failed("network down"),
+    ] {
+        assert_eq!(
+            phase.start_check(),
+            Start {
+                phase: CHECKING,
+                runs: true
+            },
+            "{phase:?}"
+        );
+    }
+}
+
+#[test]
+fn a_check_the_person_asks_for_over_a_silent_one_joins_it_and_shows_how_it_ends() {
+    let joined = CHECKING_SILENTLY.start_check();
+    assert!(
+        !joined.runs,
+        "the silent check has already asked the server"
+    );
+    assert!(joined.phase.is_shown_after(&CHECKING_SILENTLY));
+
+    for (event, ended) in [
+        (UpdateEvent::NoUpdate, UpdatePhase::UpToDate),
+        (errored("network down"), failed("network down")),
+        (found(false), available()),
+        (found(true), managed()),
+    ] {
+        let next = joined.phase.apply(event).unwrap();
+        assert_eq!(next, ended);
+        assert!(next.is_shown_after(&joined.phase), "{next:?}");
+    }
+}
+
+#[test]
+fn an_install_runs_from_an_offered_update() {
+    assert_eq!(
+        available().start_install(),
+        Start {
+            phase: CHECKING,
+            runs: true
+        }
+    );
+    assert!(CHECKING.is_shown_after(&available()));
+}
+
+#[test]
+fn an_install_is_refused_while_a_check_or_an_install_is_under_way() {
+    for phase in [
+        CHECKING,
+        downloading(),
+        UpdatePhase::Installing,
+        UpdatePhase::Ready,
+    ] {
+        assert_eq!(
+            phase.start_install(),
+            Start {
+                phase: phase.clone(),
+                runs: false
+            }
+        );
+    }
+}
+
+#[test]
+fn an_install_is_refused_where_no_update_is_on_offer() {
+    for phase in [
+        UpdatePhase::Idle,
+        UpdatePhase::UpToDate,
+        managed(),
+        failed("network down"),
+    ] {
+        assert_eq!(
+            phase.start_install(),
+            Start {
+                phase: phase.clone(),
+                runs: false
+            }
+        );
+    }
+}
+
+#[test]
+fn an_install_over_a_silent_check_waits_for_its_end_to_be_shown() {
+    let start = CHECKING_SILENTLY.start_install();
+    assert!(!start.runs);
+    assert_eq!(start.phase, CHECKING);
+}
+
+#[test]
+fn a_check_is_refused_while_another_one_or_an_install_is_under_way() {
+    for phase in [
+        CHECKING,
+        downloading(),
+        UpdatePhase::Installing,
+        UpdatePhase::Ready,
+    ] {
+        let start = phase.start_check();
+        assert!(!start.runs, "{phase:?}");
+        assert_eq!(start.phase, phase);
+        assert!(start.phase.is_shown_after(&phase), "{phase:?}");
+    }
+}
+
+#[test]
+fn a_silent_check_shows_nothing_until_it_finds_an_update() {
+    assert!(!CHECKING_SILENTLY.is_shown_after(&UpdatePhase::Idle));
+    for event in [UpdateEvent::NoUpdate, errored("network down")] {
+        let ended = CHECKING_SILENTLY.apply(event).unwrap();
+        assert_eq!(ended, UpdatePhase::Idle);
+        assert!(!ended.is_shown_after(&CHECKING_SILENTLY));
+    }
+    for (event, offered) in [(found(false), available()), (found(true), managed())] {
+        let ended = CHECKING_SILENTLY.apply(event).unwrap();
+        assert_eq!(ended, offered);
+        assert!(ended.is_shown_after(&CHECKING_SILENTLY));
+    }
+}
+
+#[test]
+fn a_dismissal_is_shown() {
+    for phase in [
+        UpdatePhase::UpToDate,
+        available(),
+        managed(),
+        UpdatePhase::Ready,
+        failed("network down"),
+    ] {
+        let next = phase.apply(UpdateEvent::Dismissed).unwrap();
+        assert_eq!(next, UpdatePhase::Idle);
+        assert!(next.is_shown_after(&phase), "{phase:?}");
+    }
+}
+
+#[test]
+fn a_check_in_flight_cannot_be_dismissed() {
+    for phase in [CHECKING, CHECKING_SILENTLY] {
+        let err = phase.apply(UpdateEvent::Dismissed).unwrap_err();
+        assert_eq!(err.from, "checking");
+        assert_eq!(err.event, "dismissed");
+    }
+}
+
+#[test]
+fn a_check_serializes_as_a_bare_status_silent_or_not() {
+    for phase in [CHECKING, CHECKING_SILENTLY] {
+        assert_eq!(
+            serde_json::to_value(phase).unwrap(),
+            serde_json::json!({ "status": "checking" })
+        );
     }
 }
