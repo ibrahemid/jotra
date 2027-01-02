@@ -551,8 +551,8 @@ the whole of its work.
 | `open_file_confirmed` | 300 MB log | 311 ms | 0 ms | 313 ms |
 | `read_buffer_content` | the same file | 315 ms | 0 ms | 300 ms |
 | `save_buffer_content` | the same file, one byte changed | 1,107 ms | 0 ms | 960 ms |
-| `save_buffer_content` (raw body) | the same file, one byte changed | not measured yet | | |
-| `save_buffer_changes` | the same file, one byte changed as a change set | not measured yet | | |
+| `save_buffer_content` (raw body) | the same file, one byte changed | async from its first version | 0 ms | 1,034 ms (Apple M1 Pro) |
+| `save_buffer_changes` | the same file, one byte changed as a change set | async from its first version | 0 ms | 1,368 ms (Apple M1 Pro) |
 | `preview_force_render` | 5 MB note, 54,359 wikilinks to 200 notes | 287 ms | 0 ms | 143 ms |
 | `search_workspace_files` | 200,000 files, slowest of six keystrokes | 104 ms | 0 ms | 104 ms |
 | `install_cli` | administrator password dialog | the whole dialog | 0 ms | the person |
@@ -588,8 +588,8 @@ Notes:
 - `save_buffer_content` takes the text as a raw body with the note in the
   `jotra-note-id` header (EP-13): nothing is serialised to JSON or parsed on
   either side. The large tiers send `save_buffer_changes` from the first
-  save after the open. Both rows are in the 300 MB timed test; the release
-  numbers are taken by the next `scripts/perf-gate.sh` run.
+  save after the open. Both rows are in the 300 MB timed test. Their numbers
+  are an Apple M1 Pro's; the table's other rows are an M4 MacBook Air's.
 
 ### Re-baselining
 
