@@ -14,6 +14,7 @@ set -euo pipefail
 
 ENTITLEMENTS="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/src-tauri/entitlements.plist"
 DEVICES=()
+IMAGES=()
 SCRATCH=()
 
 fail() {
@@ -21,28 +22,50 @@ fail() {
   exit 1
 }
 
-is_detached() {
+# image_of <device>: the path of the image hdiutil lists the device under, as
+# hdiutil spells it, or nothing when no image lists it.
+image_of() {
   hdiutil info -plist | python3 -c 'import plistlib, sys
 images = plistlib.loads(sys.stdin.buffer.read()).get("images", [])
-sys.exit(any(e.get("dev-entry") == sys.argv[1] for i in images for e in i.get("system-entities", [])))' "$1"
+print(next((i.get("image-path", "") for i in images
+            if any(e.get("dev-entry") == sys.argv[1] for e in i.get("system-entities", []))), ""))' "$1"
+}
+
+# holds_image <device> <image path>: 0 while that image lists the device, 1 once
+# it does not, 2 when hdiutil gave no listing.
+holds_image() {
+  local listed
+  listed="$(image_of "$1")" || return 2
+  [ "$listed" = "$2" ]
+}
+
+# detach_held <device> <image path> [-force]: 0 once the image has let the device
+# go. Another image can take a freed node, so the image is asked before each detach.
+detach_held() {
+  local device="$1" image="$2" held=0
+  shift 2
+  holds_image "$device" "$image" || held=$?
+  if [ "$held" -eq 0 ]; then
+    hdiutil detach "$device" "$@" -quiet && return 0
+    holds_image "$device" "$image" || held=$?
+  fi
+  [ "$held" -eq 1 ]
 }
 
 # By device node: a detach that unmounts and then fails to eject leaves only the device.
 detach() {
-  local device="$1" attempt
+  local device="$1" image="$2" attempt
   for attempt in 1 2 3 4 5; do
-    if hdiutil detach "$device" -quiet || is_detached "$device"; then
-      return 0
-    fi
+    detach_held "$device" "$image" && return 0
     sleep "$attempt"
   done
-  hdiutil detach "$device" -force -quiet || is_detached "$device" || fail "could not detach $device"
+  detach_held "$device" "$image" -force || fail "could not detach $device"
 }
 
 cleanup() {
-  local device dir
-  for device in ${DEVICES[@]+"${DEVICES[@]}"}; do
-    hdiutil detach "$device" -force -quiet >/dev/null 2>&1 || true
+  local index dir
+  for index in "${!DEVICES[@]}"; do
+    detach_held "${DEVICES[index]}" "${IMAGES[index]}" -force >/dev/null 2>&1 || true
   done
   for dir in ${SCRATCH[@]+"${SCRATCH[@]}"}; do
     rm -rf "$dir"
@@ -70,7 +93,7 @@ new_scratch_dir() {
 }
 
 attach() {
-  local image="$1" mountpoint="$2" mode="$3" plist
+  local image="$1" mountpoint="$2" mode="$3" plist path
   plist="$(hdiutil attach "$image" "$mode" -nobrowse -noautoopen -noverify -mountpoint "$mountpoint" -plist)"
   ATTACHED_DEVICE="$(printf '%s' "$plist" | python3 -c 'import plistlib, re, sys
 entries = plistlib.loads(sys.stdin.buffer.read()).get("system-entities", [])
@@ -79,16 +102,27 @@ print(next(e["dev-entry"] for e in entries if re.fullmatch(r"/dev/disk[0-9]+", e
     hdiutil detach "$mountpoint" -force -quiet >/dev/null 2>&1 || true
     fail "no device node for $image in the hdiutil attach output"
   fi
+  path="$(image_of "$ATTACHED_DEVICE")" || path=""
+  if [ -z "$path" ]; then
+    hdiutil detach "$ATTACHED_DEVICE" -force -quiet >/dev/null 2>&1 || true
+    fail "hdiutil lists no disk image at $ATTACHED_DEVICE after attaching $image"
+  fi
   DEVICES+=("$ATTACHED_DEVICE")
+  IMAGES+=("$path")
 }
 
 release_device() {
-  local device="$1" kept=() entry
-  detach "$device"
-  for entry in ${DEVICES[@]+"${DEVICES[@]}"}; do
-    [ "$entry" = "$device" ] || kept+=("$entry")
+  local device="$1" index devices=() images=()
+  for index in "${!DEVICES[@]}"; do
+    if [ "${DEVICES[index]}" = "$device" ]; then
+      detach "$device" "${IMAGES[index]}"
+    else
+      devices+=("${DEVICES[index]}")
+      images+=("${IMAGES[index]}")
+    fi
   done
-  DEVICES=(${kept[@]+"${kept[@]}"})
+  DEVICES=(${devices[@]+"${devices[@]}"})
+  IMAGES=(${images[@]+"${images[@]}"})
 }
 
 bundle_executable() {

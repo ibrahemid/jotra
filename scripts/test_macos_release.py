@@ -52,6 +52,10 @@ exit 0
 PLAIN_STUB = RECORDER + "exit 0\n"
 
 # The first $HDIUTIL_BUSY_EJECTS detaches unmount the volume and then fail to eject the disk.
+# HDIUTIL_REUSED_AFTER names what hands the disk's node to $HDIUTIL_OTHER_IMAGE: a failed
+# `eject`, or the first `listing` (hdiutil info). Every path a listing shows starts with
+# $HDIUTIL_PATH_PREFIX. HDIUTIL_LISTING_FAILS is `always`, or `once` for the listing that
+# follows a failed eject.
 HDIUTIL_STUB = RECORDER + """
 state="$HDIUTIL_STATE"
 case "$1" in
@@ -100,19 +104,36 @@ EOF
       if [ -n "${HDIUTIL_EJECTED_ANYWAY:-}" ]; then
         rm -f "$state/$disk.image"
       fi
+      if [ "${HDIUTIL_REUSED_AFTER:-}" = eject ]; then
+        printf '%s' "$HDIUTIL_OTHER_IMAGE" > "$state/$disk.image"
+      fi
+      if [ "${HDIUTIL_LISTING_FAILS:-}" = once ]; then
+        touch "$state/listing-fails"
+      fi
       echo "hdiutil: couldn't eject $disk - Resource busy" >&2
       exit 16
     fi
     rm -f "$state/$disk.image"
     ;;
   info)
+    if [ "${HDIUTIL_LISTING_FAILS:-}" = always ] || [ -e "$state/listing-fails" ]; then
+      rm -f "$state/listing-fails"
+      echo "hdiutil: info failed - Resource temporarily unavailable" >&2
+      exit 1
+    fi
     printf '<?xml version="1.0" encoding="UTF-8"?>\\n<plist version="1.0"><dict><key>images</key><array>\\n'
     for record in "$state"/disk*.image; do
       [ -e "$record" ] || continue
-      printf '<dict><key>image-path</key><string>%s</string><key>system-entities</key><array>' "$(cat "$record")"
+      printf '<dict><key>image-path</key><string>%s</string><key>system-entities</key><array>' "${HDIUTIL_PATH_PREFIX:-}$(cat "$record")"
       printf '<dict><key>dev-entry</key><string>/dev/%s</string></dict></array></dict>\\n' "$(basename "$record" .image)"
     done
     printf '</array></dict></plist>\\n'
+    if [ "${HDIUTIL_REUSED_AFTER:-}" = listing ]; then
+      for record in "$state"/disk*.image; do
+        [ -e "$record" ] || continue
+        printf '%s' "$HDIUTIL_OTHER_IMAGE" > "$record"
+      done
+    fi
     ;;
 esac
 exit 0
@@ -331,13 +352,17 @@ class DetachStubTests(StubbedToolsTest):
         self.image.write_bytes(b"dmg")
 
     def extract(self, **env: str) -> subprocess.CompletedProcess[str]:
-        return self.run_script("extract-app", str(self.image), str(self.root / "out" / "Jotra.app"), DMG_APP="Jotra.app", **env)
+        dest = str(self.root / "out" / "Jotra.app")
+        return self.run_script("extract-app", str(self.image), dest, **{"DMG_APP": "Jotra.app", **env})
 
     def detach_targets(self) -> list[str]:
         return [call[2] for call in self.calls() if call[:2] == ["hdiutil", "detach"]]
 
     def still_attached(self) -> list[str]:
         return sorted(record.name for record in self.hdiutil_state.glob("*.image"))
+
+    def image_at(self, disk: str) -> str:
+        return (self.hdiutil_state / f"{disk}.image").read_text()
 
     def test_a_disk_that_unmounts_but_fails_to_eject_is_detached_by_its_device(self) -> None:
         result = self.extract(HDIUTIL_BUSY_EJECTS="1")
@@ -357,6 +382,40 @@ class DetachStubTests(StubbedToolsTest):
         self.assertIn("could not detach /dev/disk90", result.stderr)
         self.assertEqual(set(self.detach_targets()), {"/dev/disk90"})
         self.assertEqual(len(self.detach_targets()), 7)
+
+    def test_a_device_reused_by_another_image_is_left_to_it(self) -> None:
+        other = str(self.root / "other.dmg")
+        result = self.extract(HDIUTIL_BUSY_EJECTS="1", HDIUTIL_REUSED_AFTER="eject", HDIUTIL_OTHER_IMAGE=other)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.detach_targets(), ["/dev/disk90"])
+        self.assertEqual(self.image_at("disk90"), other)
+
+    def test_a_failed_run_leaves_a_device_another_image_holds(self) -> None:
+        other = str(self.root / "other.dmg")
+        result = self.extract(DMG_APP="", HDIUTIL_REUSED_AFTER="listing", HDIUTIL_OTHER_IMAGE=other)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("expected one .app", result.stderr)
+        self.assertEqual(self.detach_targets(), [])
+        self.assertEqual(self.image_at("disk90"), other)
+
+    def test_an_image_is_known_by_the_path_hdiutil_lists_it_under(self) -> None:
+        result = self.extract(HDIUTIL_BUSY_EJECTS="1", HDIUTIL_PATH_PREFIX="/private")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.detach_targets(), ["/dev/disk90", "/dev/disk90"])
+        self.assertEqual(self.still_attached(), [])
+
+    def test_a_listing_that_fails_does_not_read_as_a_detached_disk(self) -> None:
+        result = self.extract(HDIUTIL_BUSY_EJECTS="1", HDIUTIL_LISTING_FAILS="once")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.detach_targets(), ["/dev/disk90", "/dev/disk90"])
+        self.assertEqual(self.still_attached(), [])
+
+    def test_an_attached_image_hdiutil_does_not_list_is_detached_and_refused(self) -> None:
+        result = self.extract(HDIUTIL_LISTING_FAILS="always")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("hdiutil lists no disk image at /dev/disk90", result.stderr)
+        self.assertEqual(self.detach_targets(), ["/dev/disk90"])
+        self.assertEqual(self.still_attached(), [])
 
 
 @unittest.skipUnless(ON_MAC, "needs macOS with hdiutil and codesign")
