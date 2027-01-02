@@ -1,7 +1,8 @@
 use jotra_core::data_folder::DataFolderOrigin;
 use jotra_core::instance::{
-    held_folder_refusal, is_wait_token, on_held_folder, split_line_target, ContextAsk, HeldFolder,
-    OpenRequest, ReviewAsk, CONTEXT_ASK_FRESH_MS, MAX_WAIT_TOKEN_LEN, OPEN_REQUEST_FRESH_MS,
+    held_folder_refusal, is_wait_token, on_held_folder, split_line_target, Ask, ContextAsk,
+    HeldFolder, OpenRequest, ReviewAsk, RewriteAsk, CONTEXT_ASK_FRESH_MS, MAX_WAIT_TOKEN_LEN,
+    OPEN_REQUEST_FRESH_MS,
 };
 use jotra_core::write_review::{review_wait_for, CODEX_TOOL_TIMEOUT, REVIEW_WAIT};
 
@@ -102,6 +103,7 @@ fn a_review_ask_crosses_the_wire_opens_nothing_and_is_answered_while_the_write_w
         review: Some(ReviewAsk {
             token: token.to_string(),
             program: "claude-code".to_string(),
+            ..ReviewAsk::default()
         }),
         ..OpenRequest::default()
     };
@@ -124,6 +126,7 @@ fn a_review_ask_from_codex_is_not_answered_once_codex_has_stopped_waiting() {
         review: Some(ReviewAsk {
             token: "rv-1".to_string(),
             program: "codex-mcp-client".to_string(),
+            ..ReviewAsk::default()
         }),
         ..OpenRequest::default()
     };
@@ -132,6 +135,36 @@ fn a_review_ask_from_codex_is_not_answered_once_codex_has_stopped_waiting() {
     assert!(request.review_ask(waited).is_some());
     assert!(request.review_ask(waited + 1).is_none());
     assert!(request.review_ask(limit).is_none());
+}
+
+#[test]
+fn a_withdrawn_review_ask_takes_the_question_back_and_opens_nothing() {
+    let withdrawal = |token: &str| OpenRequest {
+        review: Some(ReviewAsk {
+            token: token.to_string(),
+            program: "claude-code".to_string(),
+            withdrawn: true,
+        }),
+        ..OpenRequest::default()
+    };
+    let request = withdrawal("rv-1");
+    let parsed: OpenRequest =
+        serde_json::from_str(&serde_json::to_string(&request).expect("write")).expect("parse");
+    assert_eq!(parsed, request);
+    assert!(!parsed.shows_the_window());
+    let taken_back = request.review.as_ref().expect("a review ask");
+    assert_eq!(parsed.asks(0), vec![Ask::ReviewWithdrawn(taken_back)]);
+    assert_eq!(withdrawal("../config.toml").asks(0), vec![]);
+}
+
+#[test]
+fn a_review_ask_that_was_not_taken_back_reads_and_is_written_as_before() {
+    let before = r#"{"paths":[],"sent_at_ms":0,"review":{"token":"rv-1","program":"claude-code"}}"#;
+    let parsed: OpenRequest = serde_json::from_str(before).expect("parse");
+    let ask = parsed.review.as_ref().expect("a review ask");
+    assert_eq!(parsed.asks(0), vec![Ask::Review(ask)]);
+    let written = serde_json::to_string(&parsed).expect("write");
+    assert!(!written.contains("withdrawn"), "{written}");
 }
 
 #[test]
@@ -282,22 +315,65 @@ fn a_dev_build_on_the_home_folder_another_copy_holds_stops_instead_of_handing_ov
     assert!(message.contains("JOTRA_DATA_DIR"), "{message}");
 }
 
-#[test]
-fn a_rewrite_ask_crosses_the_wire_opens_nothing_and_is_taken_while_the_command_waits() {
-    let ask = |token: &str| OpenRequest {
-        rewrite: Some(jotra_core::instance::RewriteAsk {
+fn rewrite(token: &str) -> OpenRequest {
+    OpenRequest {
+        rewrite: Some(RewriteAsk {
             token: token.to_string(),
         }),
         ..OpenRequest::default()
-    };
-    let request = ask("rw-1");
+    }
+}
+
+#[test]
+fn a_rewrite_ask_crosses_the_wire_and_opens_nothing_however_old_it_is() {
+    let request = rewrite("rw-1");
     let parsed: OpenRequest =
         serde_json::from_str(&serde_json::to_string(&request).expect("write")).expect("parse");
     assert_eq!(parsed, request);
     assert!(!parsed.shows_the_window());
 
-    let waited = i64::try_from(jotra_core::rewrite_order::REWRITE_WAIT.as_millis()).expect("fits");
-    assert!(ask("rw-1").rewrite_ask(waited).is_some());
-    assert!(ask("rw-1").rewrite_ask(waited + 1).is_none());
-    assert!(ask("../config.toml").rewrite_ask(0).is_none());
+    let asked = request.rewrite.as_ref().expect("a rewrite ask");
+    assert_eq!(request.rewrite_ask(), Some(asked));
+    assert_eq!(request.asks(i64::MAX), vec![Ask::Rewrite(asked)]);
+    assert_eq!(rewrite("../config.toml").rewrite_ask(), None);
+}
+
+#[test]
+fn a_request_lists_everything_it_asks_for() {
+    let context = ContextAsk {
+        token: "cx-1".to_string(),
+        program: "Claude Code".to_string(),
+    };
+    let review = ReviewAsk {
+        token: "rv-1".to_string(),
+        program: "claude-code".to_string(),
+        ..ReviewAsk::default()
+    };
+    let asked = RewriteAsk {
+        token: "rw-1".to_string(),
+    };
+    let everything = OpenRequest {
+        context: Some(context.clone()),
+        review: Some(review.clone()),
+        rewrite: Some(asked.clone()),
+        ..sent_at(0)
+    };
+    assert_eq!(
+        everything.asks(0),
+        vec![
+            Ask::Context(&context),
+            Ask::Review(&review),
+            Ask::Rewrite(&asked),
+            Ask::Window,
+        ]
+    );
+    assert_eq!(OpenRequest::default().asks(0), vec![Ask::Window]);
+    assert_eq!(sent_at(0).asks(0), vec![Ask::Window]);
+
+    let stale = OpenRequest {
+        context: Some(context),
+        ..OpenRequest::default()
+    };
+    assert_eq!(stale.asks(CONTEXT_ASK_FRESH_MS + 1), vec![]);
+    assert_eq!(rewrite("../config.toml").asks(0), vec![]);
 }

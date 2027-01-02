@@ -1,9 +1,10 @@
 use chrono::{DateTime, Utc};
+use jotra_core::hash::{digest_from_hex, digest_hex, Sha256Digest};
 use jotra_core::recovery::UnsavedText;
 use rusqlite::{params, Connection, OptionalExtension};
 use tracing::warn;
 
-use crate::errors::StorageResult;
+use crate::errors::{StorageError, StorageResult};
 
 /// A journal row that could not be read back.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -32,7 +33,8 @@ pub struct JournalRead {
 /// entry is released: no save touches it, and a launch puts its text on disk.
 /// A note can hold any number of released entries. An entry keeps its own
 /// lifetime: deleting the note's row leaves it, until a launch puts its text
-/// on disk or the person discards it.
+/// on disk or the person discards it. Text that is only a part of a note's has
+/// an entry under an id of its own ([`Self::record_apart`]).
 pub struct UnsavedJournal<'a> {
     conn: &'a Connection,
 }
@@ -45,7 +47,8 @@ impl<'a> UnsavedJournal<'a> {
 
     /// Keeps `text` as what note `buffer_id`'s tab holds that no file does,
     /// replacing what the tab's entry held before. Released entries are left
-    /// as they are.
+    /// as they are. Nothing is said about the bytes the text was typed over
+    /// ([`Self::record_over`]).
     ///
     /// The write is made durable when it commits, rather than at the next
     /// checkpoint ([`with_full_sync`]): this is the record a power cut is
@@ -56,12 +59,31 @@ impl<'a> UnsavedJournal<'a> {
     ///
     /// # Errors
     ///
-    /// [`crate::errors::StorageError::Database`] when the note has no row
-    /// (an entry starts from one) or the write fails.
+    /// [`StorageError::Database`] when the note has no row (an entry starts
+    /// from one) or the write fails.
     pub fn record(
         &self,
         buffer_id: &str,
         path: Option<&str>,
+        text: &str,
+        recorded_at: DateTime<Utc>,
+    ) -> StorageResult<()> {
+        self.record_over(buffer_id, path, None, text, recorded_at)
+    }
+
+    /// [`Self::record`], with `typed_over` the SHA-256 of the bytes the note's
+    /// file held when the tab last read or wrote it
+    /// ([`UnsavedText::typed_over`]). `None` leaves what the tab's entry says
+    /// of them as it is.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::record`].
+    pub fn record_over(
+        &self,
+        buffer_id: &str,
+        path: Option<&str>,
+        typed_over: Option<Sha256Digest>,
         text: &str,
         recorded_at: DateTime<Utc>,
     ) -> StorageResult<()> {
@@ -70,34 +92,95 @@ impl<'a> UnsavedJournal<'a> {
             params![buffer_id],
             |_| Ok(()),
         )?;
-        let hash = text_hash(text);
-        if self.tab_entry_holds(buffer_id, path, &hash)? {
-            return Ok(());
-        }
-        with_full_sync(self.conn, || {
-            upsert(self.conn, buffer_id, path, text, &hash, recorded_at)
-        })
+        self.keep(buffer_id, path, typed_over, text, recorded_at)
     }
 
-    /// Whether note `buffer_id`'s tab entry holds text whose hash is `hash`,
-    /// under `path`.
-    fn tab_entry_holds(
+    /// Keeps `text` under `id`, which no note has: a part of a note's text, which
+    /// no tab shows as the note and no save of the note settles. `path` is the
+    /// file it was typed for. It is replaced and cleared as a tab's entry is, and
+    /// a launch writes it out as it does the text of a note whose row was deleted.
+    ///
+    /// # Errors
+    ///
+    /// [`StorageError::Consistency`] when a note has the id, and
+    /// [`StorageError::Database`] when the write fails.
+    pub fn record_apart(
+        &self,
+        id: &str,
+        path: Option<&str>,
+        text: &str,
+        recorded_at: DateTime<Utc>,
+    ) -> StorageResult<()> {
+        let of_a_note = self
+            .conn
+            .query_row("SELECT 1 FROM buffers WHERE id = ?1", params![id], |_| {
+                Ok(())
+            })
+            .optional()?;
+        if of_a_note.is_some() {
+            return Err(StorageError::Consistency {
+                message: format!("{id} is a file's, and its text cannot be kept apart"),
+            });
+        }
+        self.keep(id, path, None, text, recorded_at)
+    }
+
+    fn keep(
         &self,
         buffer_id: &str,
         path: Option<&str>,
-        hash: &str,
-    ) -> StorageResult<bool> {
-        let held: Option<(String, Option<String>)> = self
+        typed_over: Option<Sha256Digest>,
+        text: &str,
+        recorded_at: DateTime<Utc>,
+    ) -> StorageResult<()> {
+        let hash = text_hash(text);
+        let typed_over = typed_over.map(digest_hex);
+        let held = self.tab_entry(buffer_id)?;
+        let is_kept = held.is_some_and(|held| {
+            held.hash == hash
+                && held.path.as_deref() == path
+                && (typed_over.is_none() || held.typed_over == typed_over)
+        });
+        if is_kept {
+            return Ok(());
+        }
+        with_full_sync(self.conn, || {
+            write_entry(
+                self.conn,
+                buffer_id,
+                path,
+                typed_over.as_deref(),
+                text,
+                &hash,
+                recorded_at,
+            )
+        })
+    }
+
+    /// Whether note `buffer_id`'s tab entry holds `text`, compared by hash.
+    pub fn tab_entry_holds(&self, buffer_id: &str, text: &str) -> StorageResult<bool> {
+        let held = self.tab_entry(buffer_id)?;
+        Ok(held.is_some_and(|held| held.hash == text_hash(text)))
+    }
+
+    /// What note `buffer_id`'s tab entry says of its text, which is not read.
+    fn tab_entry(&self, buffer_id: &str) -> StorageResult<Option<TabEntry>> {
+        let entry = self
             .conn
             .query_row(
-                "SELECT text_hash, path FROM unsaved_text WHERE buffer_id = ?1 AND in_tab = 1",
+                "SELECT text_hash, path, typed_over FROM unsaved_text
+                 WHERE buffer_id = ?1 AND in_tab = 1",
                 params![buffer_id],
-                |row| Ok((row.get(0)?, row.get(1)?)),
+                |row| {
+                    Ok(TabEntry {
+                        hash: row.get(0)?,
+                        path: row.get(1)?,
+                        typed_over: row.get(2)?,
+                    })
+                },
             )
             .optional()?;
-        Ok(held.is_some_and(|(held_hash, held_path)| {
-            held_hash == hash && held_path.as_deref() == path
-        }))
+        Ok(entry)
     }
 
     /// Drops the entry of note `buffer_id`'s tab, returning whether there was
@@ -129,13 +212,44 @@ impl<'a> UnsavedJournal<'a> {
             .execute("UPDATE unsaved_text SET in_tab = 0 WHERE in_tab = 1", [])?)
     }
 
+    /// Records that the person has been offered `text`
+    /// ([`UnsavedText::offered`]) when note `buffer_id`'s tab entry holds it,
+    /// compared by hash, returning whether it does. Other text kept for the tab
+    /// later has not been offered.
+    pub fn mark_offered(&self, buffer_id: &str, text: &str) -> StorageResult<bool> {
+        let marked = self.conn.execute(
+            "UPDATE unsaved_text SET offered = 1
+             WHERE buffer_id = ?1 AND in_tab = 1 AND text_hash = ?2",
+            params![buffer_id, text_hash(text)],
+        )?;
+        Ok(marked > 0)
+    }
+
+    /// Makes entry `entry_id` the tab entry of note `buffer_id`, a new one with
+    /// no file, returning whether the entry was there. It is no longer text of
+    /// the note or the file it was typed for.
+    ///
+    /// # Errors
+    ///
+    /// [`StorageError::Database`] when that note's tab has an entry or the
+    /// write fails.
+    pub fn give_to_new_note(&self, entry_id: i64, buffer_id: &str) -> StorageResult<bool> {
+        let given = self.conn.execute(
+            "UPDATE unsaved_text
+             SET buffer_id = ?2, path = NULL, typed_over = NULL, in_tab = 1
+             WHERE id = ?1",
+            params![entry_id, buffer_id],
+        )?;
+        Ok(given > 0)
+    }
+
     /// Makes entry `entry_id` its note's tab entry again, for text a launch
     /// hands to the tab, returning whether the entry was there.
     ///
     /// # Errors
     ///
-    /// [`crate::errors::StorageError::Database`] when the note's tab already
-    /// has an entry (a note has one at most) or the write fails.
+    /// [`StorageError::Database`] when the note's tab already has an entry (a
+    /// note has one at most) or the write fails.
     pub fn give_to_tab(&self, entry_id: i64) -> StorageResult<bool> {
         let given = self.conn.execute(
             "UPDATE unsaved_text SET in_tab = 1 WHERE id = ?1",
@@ -181,11 +295,9 @@ impl<'a> UnsavedJournal<'a> {
     /// that reached no file, so removing it is the one thing that cannot be
     /// undone; the rest of the journal is read regardless.
     pub fn read(&self) -> StorageResult<JournalRead> {
-        let mut stmt = self.conn.prepare(
-            "SELECT id, buffer_id, path, text, recorded_at, in_tab
-             FROM unsaved_text
-             ORDER BY recorded_at, id",
-        )?;
+        let mut stmt = self
+            .conn
+            .prepare(&format!("{SELECT_ENTRIES} ORDER BY recorded_at, id"))?;
         let mut rows = stmt.query([])?;
         let mut read = JournalRead::default();
         while let Some(row) = rows.next()? {
@@ -193,17 +305,48 @@ impl<'a> UnsavedJournal<'a> {
             match decode(row) {
                 Ok(entry) => read.entries.push(entry),
                 Err(reason) => {
-                    warn!(
-                        row = rowid,
-                        reason = %reason,
-                        "an unsaved-text journal entry could not be decoded; it was kept"
-                    );
+                    log_undecodable(rowid, &reason);
                     read.undecodable.push(UndecodableEntry { rowid, reason });
                 }
             }
         }
         Ok(read)
     }
+
+    /// The newest text kept for note `buffer_id`. One that does not decode is
+    /// logged and passed over ([`Self::read`]).
+    pub fn newest_of(&self, buffer_id: &str) -> StorageResult<Option<UnsavedText>> {
+        let mut stmt = self.conn.prepare(&format!(
+            "{SELECT_ENTRIES} WHERE buffer_id = ?1 ORDER BY recorded_at DESC, id DESC"
+        ))?;
+        let mut rows = stmt.query(params![buffer_id])?;
+        while let Some(row) = rows.next()? {
+            match decode(row) {
+                Ok(entry) => return Ok(Some(entry)),
+                Err(reason) => log_undecodable(row.get(0)?, &reason),
+            }
+        }
+        Ok(None)
+    }
+}
+
+/// Reads the columns [`decode`] takes, in its order.
+const SELECT_ENTRIES: &str =
+    "SELECT id, buffer_id, path, text, recorded_at, in_tab, typed_over, offered FROM unsaved_text";
+
+fn log_undecodable(rowid: i64, reason: &str) {
+    warn!(
+        row = rowid,
+        reason = %reason,
+        "an unsaved-text journal entry could not be decoded; it was kept"
+    );
+}
+
+/// What the entry of a note's tab says of the text it holds.
+struct TabEntry {
+    hash: String,
+    path: Option<String>,
+    typed_over: Option<String>,
 }
 
 /// Writes the note's tab entry, or replaces it when its text or path changed,
@@ -218,17 +361,45 @@ pub(crate) fn upsert(
     hash: &str,
     recorded_at: DateTime<Utc>,
 ) -> rusqlite::Result<usize> {
+    write_entry(conn, buffer_id, path, None, text, hash, recorded_at)
+}
+
+/// [`upsert`], with the digest in hex of the bytes the text was typed over.
+/// Without one the entry keeps what it says of them. Other text than it held is
+/// text nobody has been offered yet.
+fn write_entry(
+    conn: &Connection,
+    buffer_id: &str,
+    path: Option<&str>,
+    typed_over: Option<&str>,
+    text: &str,
+    hash: &str,
+    recorded_at: DateTime<Utc>,
+) -> rusqlite::Result<usize> {
     conn.execute(
-        "INSERT INTO unsaved_text (buffer_id, path, text, text_hash, recorded_at, in_tab)
-         VALUES (?1, ?2, ?3, ?4, ?5, 1)
+        "INSERT INTO unsaved_text
+             (buffer_id, path, text, text_hash, recorded_at, in_tab, typed_over)
+         VALUES (?1, ?2, ?3, ?4, ?5, 1, ?6)
          ON CONFLICT (buffer_id) WHERE in_tab = 1 DO UPDATE SET
              path = excluded.path,
              text = excluded.text,
              text_hash = excluded.text_hash,
-             recorded_at = excluded.recorded_at
+             recorded_at = excluded.recorded_at,
+             typed_over = COALESCE(excluded.typed_over, unsaved_text.typed_over),
+             offered = CASE WHEN unsaved_text.text_hash IS excluded.text_hash
+                            THEN unsaved_text.offered ELSE 0 END
          WHERE unsaved_text.text_hash IS NOT excluded.text_hash
-            OR unsaved_text.path IS NOT excluded.path",
-        params![buffer_id, path, text, hash, recorded_at.to_rfc3339()],
+            OR unsaved_text.path IS NOT excluded.path
+            OR unsaved_text.typed_over IS NOT
+                   COALESCE(excluded.typed_over, unsaved_text.typed_over)",
+        params![
+            buffer_id,
+            path,
+            text,
+            hash,
+            recorded_at.to_rfc3339(),
+            typed_over
+        ],
     )
 }
 
@@ -248,6 +419,8 @@ fn decode(row: &rusqlite::Row<'_>) -> Result<UnsavedText, String> {
         .map(|at| at.with_timezone(&Utc))
         .map_err(|e| format!("recorded_at: {e}"))?;
     let in_tab: i64 = row.get(5).map_err(|e| format!("in_tab: {e}"))?;
+    let typed_over: Option<String> = row.get(6).map_err(|e| format!("typed_over: {e}"))?;
+    let offered: i64 = row.get(7).map_err(|e| format!("offered: {e}"))?;
     Ok(UnsavedText {
         entry_id,
         buffer_id,
@@ -255,6 +428,8 @@ fn decode(row: &rusqlite::Row<'_>) -> Result<UnsavedText, String> {
         text,
         recorded_at,
         in_tab: in_tab != 0,
+        typed_over: typed_over.as_deref().and_then(digest_from_hex),
+        offered: offered != 0,
     })
 }
 

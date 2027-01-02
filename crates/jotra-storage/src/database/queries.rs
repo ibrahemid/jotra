@@ -127,17 +127,23 @@ pub fn find_buffer(conn: &Connection, id: &str) -> StorageResult<Option<BufferDo
     Ok(stmt.query_row(params![id], row_to_document).optional()?)
 }
 
-/// Lists buffers filtered by status literal (`"active"` or `"history"`).
+/// Lists buffers filtered by status literal (`"active"` or `"history"`): open
+/// ones as their tabs stand, closed ones starting at the one closed last. Of
+/// tabs closed at the same moment the one further right comes first.
 pub fn list_buffers_by_status(
     conn: &Connection,
     status: &str,
 ) -> StorageResult<Vec<BufferDocument>> {
-    let mut stmt = conn.prepare(
+    let order = match status {
+        "history" => "COALESCE(closed_at, updated_at) DESC, tab_order DESC, rowid DESC",
+        _ => "tab_order ASC, rowid ASC",
+    };
+    let mut stmt = conn.prepare(&format!(
         "SELECT id, title, filename, status, language, source_path,
                 cursor_pos, scroll_pos, tab_order, created_at, updated_at, closed_at,
                 read_only, size_bytes, line_ending, encoding, wrap_choice, highlight_choice
-         FROM buffers WHERE status = ?1 ORDER BY tab_order ASC, rowid ASC",
-    )?;
+         FROM buffers WHERE status = ?1 ORDER BY {order}"
+    ))?;
     let rows = stmt.query_map(params![status], row_to_document)?;
     let mut docs = Vec::new();
     for row in rows {
@@ -298,6 +304,21 @@ pub fn clear_source_path(conn: &Connection, id: &str, source_path: &str) -> Stor
         params![id, source_path],
     )?;
     Ok(changed > 0)
+}
+
+/// Drops the unsaved-text journal entry of note `buffer_id`'s tab when the
+/// text it holds hashes to `text_hash`, and answers whether it did. An entry
+/// holding any other text stays, and so do the entries released from the tab.
+pub fn clear_unsaved_text_holding(
+    conn: &Connection,
+    buffer_id: &str,
+    text_hash: &str,
+) -> StorageResult<bool> {
+    let removed = conn.execute(
+        "DELETE FROM unsaved_text WHERE buffer_id = ?1 AND in_tab = 1 AND text_hash = ?2",
+        params![buffer_id, text_hash],
+    )?;
+    Ok(removed > 0)
 }
 
 /// Records that the notes migration wrote this row's text to `migrated_path`.
@@ -521,13 +542,13 @@ pub fn update_language(conn: &Connection, id: &str, language: Option<&str>) -> S
     Ok(())
 }
 
-/// Records whether `feature` is on for a buffer's file. Not an edit to its
-/// text, so `updated_at` stays.
+/// Records whether `feature` is on for a buffer's file, or no choice of it with
+/// `None`. Not an edit to its text, so `updated_at` stays.
 pub fn update_view_choice(
     conn: &Connection,
     id: &str,
     feature: ViewFeature,
-    on: bool,
+    on: Option<bool>,
 ) -> StorageResult<()> {
     let sql = match feature {
         ViewFeature::Wrap => "UPDATE buffers SET wrap_choice = ?1 WHERE id = ?2",
@@ -610,6 +631,7 @@ pub fn update_timestamp(conn: &Connection, id: &str) -> StorageResult<()> {
 mod tests {
     use super::*;
     use crate::database::migrations::run_migrations;
+    use chrono::TimeDelta;
     use jotra_core::buffer::document::BufferDocument;
 
     fn doc_fixture() -> BufferDocument {
@@ -636,6 +658,53 @@ mod tests {
                 highlight: Some(false),
             },
         }
+    }
+
+    fn ids(conn: &Connection, status: &str) -> Vec<String> {
+        let docs = list_buffers_by_status(conn, status).unwrap();
+        docs.into_iter().map(|doc| doc.id).collect()
+    }
+
+    #[test]
+    fn closed_files_are_listed_newest_first_and_open_ones_as_their_tabs_stand() {
+        let conn = Connection::open_in_memory().unwrap();
+        run_migrations(&conn).unwrap();
+        let start = Utc::now();
+        let row = |id: &str, tab_order, closed_at| BufferDocument {
+            id: id.to_string(),
+            filename: format!("{id}.txt"),
+            status: match closed_at {
+                Some(_) => BufferStatus::History,
+                None => BufferStatus::Active,
+            },
+            tab_order,
+            closed_at,
+            ..doc_fixture()
+        };
+        for (id, tab_order, later) in [
+            ("first", 0, TimeDelta::zero()),
+            ("a-moment-later", 4, TimeDelta::microseconds(7)),
+            ("together-left", 1, TimeDelta::seconds(9)),
+            ("together-right", 2, TimeDelta::seconds(9)),
+            ("last", 3, TimeDelta::seconds(10)),
+        ] {
+            insert_buffer(&conn, &row(id, tab_order, Some(start + later))).unwrap();
+        }
+        for (id, tab_order) in [("right", 1), ("left", 0)] {
+            insert_buffer(&conn, &row(id, tab_order, None)).unwrap();
+        }
+
+        assert_eq!(
+            ids(&conn, "history"),
+            [
+                "last",
+                "together-right",
+                "together-left",
+                "a-moment-later",
+                "first"
+            ]
+        );
+        assert_eq!(ids(&conn, "active"), ["left", "right"]);
     }
 
     #[test]

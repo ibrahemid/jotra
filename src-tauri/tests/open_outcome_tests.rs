@@ -14,9 +14,11 @@ use app_state::AppStateBuilder;
 use std::io::Write;
 
 use jotra_core::buffer::document::BufferStatus;
+use jotra_core::config::FileExtension;
 use jotra_core::file_ops::{
     FileOpenMode, ERR_OPEN_TOO_LARGE, THRESHOLD_LARGE_BYTES, THRESHOLD_MAX_BYTES,
 };
+use jotra_core::notes::containment::lookup::{self, StoppedShare};
 use jotra_tauri_lib::commands::buffer::{
     close_buffer_inner, list_active_buffers_inner, read_buffer_content_inner,
 };
@@ -25,7 +27,10 @@ use jotra_tauri_lib::commands::file::{
     ERR_OPEN_NOT_AUTHORIZED,
 };
 use jotra_tauri_lib::commands::history::{restore_buffer_confirmed_inner, restore_buffer_inner};
+use jotra_tauri_lib::commands::workspace::{clear_workspace_root_inner, hold_workspace_root};
+use jotra_tauri_lib::first_run::finish_first_run_inner;
 use jotra_tauri_lib::security::canonicalize_for_authorization;
+use jotra_tauri_lib::startup::mark_frontend_ready;
 use jotra_tauri_lib::state::AppState;
 use tempfile::TempDir;
 
@@ -351,7 +356,7 @@ fn a_closed_file_that_grew_past_fifty_mib_is_asked_about_before_it_reopens() {
     let dir = TempDir::new().unwrap();
     let state = make_state(&dir);
     let (file, id) = closed_file(&state, "grew.log");
-    grow(&file, SIXTY_MB);
+    sparse_text_file(&file, SIXTY_MB);
 
     let asked = restore_buffer_inner(&state, &id).expect("an answer");
 
@@ -917,4 +922,371 @@ fn a_waiting_command_is_answered_when_its_renamed_tab_closes() {
 
     close_buffer_inner(&state, &id).expect("close");
     assert!(!marker.exists(), "closing the renamed tab answers the wait");
+}
+
+/// `name` beside the notes folder, made, and its path as Jotra spells it once
+/// it is open.
+fn folder_beside(dir: &TempDir, name: &str) -> String {
+    let folder = dir.path().join(name);
+    std::fs::create_dir_all(&folder).unwrap();
+    spelled(&folder)
+}
+
+fn spelled(path: &std::path::Path) -> String {
+    jotra_tauri_lib::security::canonicalize_root(path)
+        .unwrap()
+        .to_string_lossy()
+        .into_owned()
+}
+
+fn opened_folder(state: &AppState) -> Option<String> {
+    state
+        .workspace_root
+        .lock()
+        .unwrap()
+        .as_ref()
+        .map(|root| root.to_string_lossy().into_owned())
+}
+
+/// What the bus says about the opened folder from here on.
+fn folder_changes(state: &AppState) -> std::sync::mpsc::Receiver<Option<String>> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    state.event_bus.subscribe(move |event| {
+        if let jotra_core::events::bus::JotraEvent::WorkspaceRootChanged { root } = event {
+            let _ = tx.send(root.clone());
+        }
+    });
+    rx
+}
+
+// `jotra .` on Windows and Linux: the second launch hands the folder over and
+// the running app opens it. Nothing waits for the frontend as a file does, and
+// a folder takes no grant to open it as a file.
+#[test]
+fn a_forwarded_folder_opens_and_parks_nothing() {
+    let dir = TempDir::new().unwrap();
+    let state = make_state(&dir);
+    let folder = folder_beside(&dir, "project");
+    let heard = folder_changes(&state);
+
+    let now =
+        jotra_tauri_lib::instance::route_forwarded(&state, &cli_request(&[&folder], &[], None));
+
+    assert_eq!(now, None, "there is no file to tell the frontend about");
+    assert_eq!(opened_folder(&state), Some(folder.clone()));
+    assert_eq!(heard.try_iter().collect::<Vec<_>>(), [Some(folder)]);
+    assert!(state.pending_opens.lock().unwrap().is_empty());
+    assert_eq!(state.authorized_paths.pending_open_len(), 0);
+}
+
+#[test]
+fn a_folder_forwarded_with_files_opens_and_the_files_go_their_own_way() {
+    let dir = TempDir::new().unwrap();
+    let state = make_state(&dir);
+    let folder = folder_beside(&dir, "project");
+    let elsewhere = folder_beside(&dir, "elsewhere");
+    let file = std::path::Path::new(&elsewhere).join("Plan.md");
+    std::fs::write(&file, "one\ntwo\n").unwrap();
+    let file = spelled(&file);
+    let request = cli_request(&[&folder, &file], &[(&file, 2)], None);
+
+    assert_eq!(
+        jotra_tauri_lib::instance::route_forwarded(&state, &request),
+        None
+    );
+    assert_eq!(opened_folder(&state), Some(folder.clone()));
+    assert_eq!(*state.pending_opens.lock().unwrap(), vec![file.clone()]);
+
+    state
+        .frontend_ready
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let now = jotra_tauri_lib::instance::route_forwarded(&state, &request).expect("the file");
+    assert_eq!(now.paths, vec![file.clone()]);
+    assert_eq!(now.lines.get(&file), Some(&2));
+    assert!(open_file_from_path(&state, &file)
+        .expect("the file opens")
+        .doc
+        .is_some());
+}
+
+#[test]
+fn the_last_of_several_forwarded_folders_is_the_one_opened() {
+    let dir = TempDir::new().unwrap();
+    let state = make_state(&dir);
+    let (first, last) = (folder_beside(&dir, "first"), folder_beside(&dir, "last"));
+    let heard = folder_changes(&state);
+
+    jotra_tauri_lib::instance::route_forwarded(&state, &cli_request(&[&first, &last], &[], None));
+
+    assert_eq!(opened_folder(&state), Some(last.clone()));
+    assert_eq!(
+        heard.try_iter().collect::<Vec<_>>(),
+        [Some(last)],
+        "the first was opened on the way"
+    );
+}
+
+#[test]
+fn a_forwarded_folder_that_is_gone_leaves_the_open_one() {
+    let dir = TempDir::new().unwrap();
+    let state = make_state(&dir);
+    let open = folder_beside(&dir, "open");
+    jotra_tauri_lib::instance::route_forwarded(&state, &cli_request(&[&open], &[], None));
+    let gone = folder_beside(&dir, "gone");
+    std::fs::remove_dir(&gone).unwrap();
+    let heard = folder_changes(&state);
+
+    let now = jotra_tauri_lib::instance::route_forwarded(&state, &cli_request(&[&gone], &[], None));
+
+    assert_eq!(now, None);
+    assert_eq!(opened_folder(&state), Some(open));
+    assert_eq!(heard.try_iter().next(), None);
+    assert!(state.pending_opens.lock().unwrap().is_empty());
+}
+
+#[test]
+fn a_forwarded_folder_the_settings_cannot_record_leaves_the_files_to_open() {
+    let dir = TempDir::new().unwrap();
+    let state = make_state(&dir);
+    let folder = folder_beside(&dir, "project");
+    let file = std::path::Path::new(&folder).join("Plan.md");
+    std::fs::write(&file, "plan\n").unwrap();
+    let file = spelled(&file);
+    // A folder where config.toml goes, so nothing can be written to it.
+    std::fs::create_dir_all(state.jotra_dir.join("config.toml").join("held")).unwrap();
+
+    jotra_tauri_lib::instance::route_forwarded(&state, &cli_request(&[&folder, &file], &[], None));
+
+    assert_eq!(opened_folder(&state), None);
+    assert_eq!(*state.pending_opens.lock().unwrap(), vec![file]);
+}
+
+/// Forwards `folder`, which is on a share that stopped answering, on a thread
+/// of its own, and comes back once it waits for that share.
+fn forward_from_a_silent_share<'scope>(
+    scope: &'scope std::thread::Scope<'scope, '_>,
+    state: &'scope AppState,
+    folder: &'scope str,
+    share: &StoppedShare,
+) -> std::thread::ScopedJoinHandle<'scope, ()> {
+    let forwarding = scope.spawn(move || {
+        jotra_tauri_lib::instance::route_forwarded(state, &cli_request(&[folder], &[], None));
+    });
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while share.waiting() == 0 {
+        assert!(std::time::Instant::now() < deadline, "nothing asked it");
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    forwarding
+}
+
+fn stop_answering(folder: &str) -> StoppedShare {
+    lookup::stop_answering(std::path::Path::new(folder))
+}
+
+// A request whose folder is silent holds up none behind it, so it can be ready
+// last. Asking for the folder that is open already is asking for one, too.
+#[test]
+fn a_forwarded_folder_that_answers_late_leaves_the_one_asked_for_after_it() {
+    let dir = TempDir::new().unwrap();
+    let (share, here) = (folder_beside(&dir, "share"), folder_beside(&dir, "here"));
+    for is_open_already in [false, true] {
+        let state = make_state(&dir);
+        if is_open_already {
+            hold_workspace_root(&state, std::path::Path::new(&here)).expect("open");
+        }
+        let stopped = stop_answering(&share);
+
+        std::thread::scope(|scope| {
+            forward_from_a_silent_share(scope, &state, &share, &stopped);
+            jotra_tauri_lib::instance::route_forwarded(&state, &cli_request(&[&here], &[], None));
+            drop(stopped);
+        });
+
+        assert_eq!(opened_folder(&state).as_ref(), Some(&here));
+    }
+}
+
+#[test]
+fn a_forwarded_folder_that_answers_late_leaves_what_the_person_did_since() {
+    let dir = TempDir::new().unwrap();
+    let (share, saved) = (folder_beside(&dir, "share"), folder_beside(&dir, "saved"));
+    for picked in [Some(folder_beside(&dir, "picked")), None] {
+        let state = make_state(&dir);
+        hold_workspace_root(&state, std::path::Path::new(&saved)).expect("open");
+        let stopped = stop_answering(&share);
+
+        std::thread::scope(|scope| {
+            forward_from_a_silent_share(scope, &state, &share, &stopped);
+            match &picked {
+                Some(folder) => hold_workspace_root(&state, folder.as_ref()).map(drop),
+                None => clear_workspace_root_inner(&state),
+            }
+            .expect("in the window");
+            drop(stopped);
+        });
+
+        assert_eq!(opened_folder(&state), picked);
+    }
+}
+
+// The open picked in the window waits here for the file-name index, with its
+// folder in the settings and not open yet.
+#[test]
+fn a_forwarded_folder_that_answers_late_leaves_the_one_being_opened() {
+    let dir = TempDir::new().unwrap();
+    let (share, picked) = (folder_beside(&dir, "share"), folder_beside(&dir, "picked"));
+    let state = make_state(&dir);
+    let stopped = stop_answering(&share);
+
+    std::thread::scope(|scope| {
+        forward_from_a_silent_share(scope, &state, &share, &stopped);
+        let index = state.workspace_index.write().unwrap();
+        let picking = scope.spawn(|| hold_workspace_root(&state, picked.as_ref()));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while state.config.lock().unwrap().workspace.root.is_none() {
+            assert!(std::time::Instant::now() < deadline, "it never began");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        drop(stopped);
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        drop(index);
+        picking.join().expect("the pick").expect("open");
+    });
+
+    assert_eq!(opened_folder(&state), Some(picked));
+}
+
+#[test]
+fn of_two_forwarded_folders_that_answer_late_the_one_asked_for_last_stays_open() {
+    let dir = TempDir::new().unwrap();
+    let (first, last) = (folder_beside(&dir, "first"), folder_beside(&dir, "last"));
+    for answers_first in [&first, &last] {
+        let state = make_state(&dir);
+        let silent = [stop_answering(&first), stop_answering(&last)];
+
+        std::thread::scope(|scope| {
+            let forwarding = [
+                forward_from_a_silent_share(scope, &state, &first, &silent[0]),
+                forward_from_a_silent_share(scope, &state, &last, &silent[1]),
+            ];
+            let mut ready: Vec<_> = silent.into_iter().zip(forwarding).collect();
+            if answers_first == &last {
+                ready.reverse();
+            }
+            for (share, forwarding) in ready {
+                drop(share);
+                forwarding.join().expect("it was routed");
+            }
+        });
+
+        assert_eq!(opened_folder(&state).as_ref(), Some(&last));
+    }
+}
+
+// Handing over the folder that is open already is asking to see it, so the
+// window is told again.
+#[test]
+fn a_forwarded_folder_that_is_open_already_is_said_again() {
+    let dir = TempDir::new().unwrap();
+    let state = make_state(&dir);
+    let folder = folder_beside(&dir, "project");
+    let request = cli_request(&[&folder], &[], None);
+    jotra_tauri_lib::instance::route_forwarded(&state, &request);
+    let heard = folder_changes(&state);
+
+    jotra_tauri_lib::instance::route_forwarded(&state, &request);
+
+    assert_eq!(opened_folder(&state), Some(folder.clone()));
+    assert_eq!(heard.try_iter().collect::<Vec<_>>(), [Some(folder)]);
+}
+
+#[test]
+fn a_forwarded_folder_inside_the_notes_folder_opens_and_the_notes_folder_stays() {
+    let dir = TempDir::new().unwrap();
+    let state = make_state(&dir);
+    let notes = state.notes_root();
+    std::fs::create_dir(notes.join("Projects")).unwrap();
+    let folder = spelled(&notes.join("Projects"));
+
+    jotra_tauri_lib::instance::route_forwarded(&state, &cli_request(&[&folder], &[], None));
+
+    assert_eq!(opened_folder(&state), Some(folder));
+    assert_eq!(state.notes_root(), notes);
+}
+
+// The window hears what came before it was there once, and a page that loads
+// again is told nothing twice.
+#[test]
+fn a_folder_and_a_file_forwarded_before_the_frontend_is_ready_reach_it_once() {
+    let dir = TempDir::new().unwrap();
+    let state = make_state(&dir);
+    let folder = folder_beside(&dir, "project");
+    let file = std::path::Path::new(&folder).join("Plan.md");
+    std::fs::write(&file, "plan\n").unwrap();
+    let file = spelled(&file);
+    jotra_tauri_lib::instance::route_forwarded(&state, &cli_request(&[&folder, &file], &[], None));
+    let heard = folder_changes(&state);
+
+    assert_eq!(mark_frontend_ready(&state), [file]);
+    assert_eq!(heard.try_iter().collect::<Vec<_>>(), [Some(folder)]);
+
+    assert!(mark_frontend_ready(&state).is_empty());
+    assert_eq!(heard.try_iter().next(), None);
+}
+
+// With no config.toml the next launch asks its question again, so a folder that
+// arrives under the question is written by the answer.
+#[test]
+fn a_folder_forwarded_under_the_first_question_is_saved_with_its_answer() {
+    let dir = TempDir::new().unwrap();
+    let state = AppStateBuilder::new(dir.path()).first_launch().build();
+    let folder = folder_beside(&dir, "project");
+
+    jotra_tauri_lib::instance::route_forwarded(&state, &cli_request(&[&folder], &[], None));
+
+    assert_eq!(opened_folder(&state), Some(folder.clone()));
+    assert!(!state.jotra_dir.join("config.toml").exists());
+
+    finish_first_run_inner(&state, FileExtension::Txt, &[]).expect("the answer");
+    let saved = state.config_store.read().expect("read config back");
+    assert_eq!(saved.workspace.root, Some(folder));
+}
+
+// A folder opens no tab, so there is no tab whose close would answer.
+#[test]
+fn a_waiting_command_that_names_only_a_folder_is_answered_at_once() {
+    let dir = TempDir::new().unwrap();
+    let state = make_state(&dir);
+    let folder = folder_beside(&dir, "project");
+    let marker = jotra_storage::instance::create_wait_marker(&state.jotra_dir, "t6").unwrap();
+
+    jotra_tauri_lib::instance::route_forwarded(&state, &cli_request(&[&folder], &[], Some("t6")));
+
+    assert_eq!(opened_folder(&state), Some(folder));
+    assert!(!marker.exists());
+}
+
+// The whole way of a second launch on Windows and Linux, from its arguments to
+// the running app, with nothing but the process boundary left out.
+#[test]
+fn a_second_launch_hands_over_its_files_and_the_last_folder_it_was_given() {
+    let dir = TempDir::new().unwrap();
+    let state = make_state(&dir);
+    let (first, last) = (folder_beside(&dir, "first"), folder_beside(&dir, "last"));
+    let file = std::path::Path::new(&first).join("Plan.md");
+    std::fs::write(&file, "plan\n").unwrap();
+    let file = spelled(&file);
+
+    let paths = jotra_tauri_lib::instance::launch_paths(
+        ["--login", &first, &file, &last]
+            .into_iter()
+            .map(std::ffi::OsString::from),
+    );
+    assert_eq!(paths, vec![file.clone(), last.clone()]);
+
+    let handed: Vec<&str> = paths.iter().map(String::as_str).collect();
+    jotra_tauri_lib::instance::route_forwarded(&state, &cli_request(&handed, &[], None));
+    assert_eq!(opened_folder(&state), Some(last));
+    assert_eq!(*state.pending_opens.lock().unwrap(), vec![file]);
 }

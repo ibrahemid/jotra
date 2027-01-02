@@ -19,19 +19,27 @@
 //! had when the row was written. Listing reads the folder's metadata and the
 //! index, and opens a conversation only when its file has no row or no longer
 //! matches it, so a list costs one small file however long the history is.
+//!
+//! A turn names its files inside the folder it was sent from
+//! ([`jotra_core::chat::StoredTurn::folder`]), so what was said about one
+//! folder's files is never read as being about another's. The store records
+//! that folder before Jotra uses another ([`ChatStore::stamp_turns`]) and
+//! follows it when it moves ([`ChatStore::rekey_root`]).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{LazyLock, Mutex};
 use std::time::UNIX_EPOCH;
 
 use jotra_core::chat::{Conversation, MAX_CONVERSATION_BYTES};
+use jotra_core::serial::{KeyedQueue, Turn};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::atomic::{write_atomic, AtomicWriteError};
+use crate::notes_move::FolderMove;
 
 /// The folder conversations live in, under the data directory.
 const CHATS_DIR: &str = "chats";
@@ -55,6 +63,14 @@ const INDEX_VERSION: u32 = 1;
 /// conversation's write under the same lock is what makes the size and time a
 /// row records belong to the summary beside them.
 static INDEX_LOCK: Mutex<()> = Mutex::new(());
+
+/// Who may change which conversation's file, keyed by the file.
+///
+/// A reply being saved, a rename, a card's decision and a delete each come from
+/// a thread of their own. Every one of them reads the file and writes it back,
+/// so each holds the file's turn from the read to the write. Taken before
+/// [`INDEX_LOCK`].
+static CHANGES: LazyLock<KeyedQueue> = LazyLock::new(KeyedQueue::new);
 
 /// Why a conversation was not read or written.
 ///
@@ -92,6 +108,21 @@ pub enum ChatStoreError {
     /// The replace a save performs did not happen.
     #[error("write error: {0}")]
     Write(#[from] AtomicWriteError),
+}
+
+impl ChatStoreError {
+    /// The one word a log line says about a failure, with nothing the file held
+    /// in it: what does not parse is turn text (ADR-031 rule 5.2).
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Self::NotFound(_) => "missing",
+            Self::TooLarge { .. } => "size",
+            Self::InvalidId(_) => "id",
+            Self::Io(_) => "io",
+            Self::Json(_) => "json",
+            Self::Write(_) => "write",
+        }
+    }
 }
 
 /// One row of the conversation list.
@@ -247,26 +278,7 @@ impl ChatStore {
     /// that does not parse is skipped with a warning naming the file, so one
     /// bad file does not hide the rest.
     pub fn list(&self) -> Result<Vec<ConversationSummary>, ChatStoreError> {
-        let entries = match fs::read_dir(&self.dir) {
-            Ok(entries) => entries,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(error) => return Err(error.into()),
-        };
-
-        let mut files: Vec<(String, PathBuf, FileStamp)> = Vec::new();
-        for entry in entries {
-            let entry = entry?;
-            let path = entry.path();
-            let Some(id) = conversation_id_of(&path) else {
-                continue;
-            };
-            let meta = entry.metadata()?;
-            if !meta.is_file() {
-                continue;
-            }
-            files.push((id, path, FileStamp::of(&meta)));
-        }
-
+        let files = self.stored()?;
         let _held = INDEX_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -291,15 +303,9 @@ impl ChatStore {
                         .insert(id.clone(), IndexRow::new(summary.clone(), *stamp));
                     summaries.push(summary);
                 }
-                // The file name, and nothing the file holds: what failed to
-                // parse is turn text.
                 Err(error) => {
                     index.rows.remove(id);
-                    tracing::warn!(
-                        file = %file_name(path),
-                        kind = error_kind(&error),
-                        "skipping a file that does not hold a conversation"
-                    );
+                    warn_of_skipped(path, &error);
                 }
             }
         }
@@ -334,28 +340,184 @@ impl ChatStore {
         Ok(serde_json::from_slice(&bytes)?)
     }
 
-    /// Replaces the conversation's file.
+    /// Replaces the conversation's file, whatever it holds.
     ///
     /// The cap is checked against the bytes that would be written rather than
     /// against a count of turns, because it is the file that has to stay
     /// readable. A refusal leaves whatever is on disk exactly as it was.
+    ///
+    /// For a conversation nobody else has yet. One that is stored is changed
+    /// through [`Self::change`], which loses nothing written since it was read.
     pub fn save(&self, conversation: &Conversation) -> Result<(), ChatStoreError> {
         let file = self.file(&conversation.id)?;
+        let _turn = turn_of(&file);
+        self.write(&file, conversation, MAX_CONVERSATION_BYTES)
+    }
+
+    /// Changes the conversation stored under `id`, and answers it as it is now.
+    ///
+    /// `change` is handed what the file holds and says whether to write it back.
+    /// Every other change to the file waits for this one, and one that waited
+    /// for a delete finds no conversation and writes none. Over the cap it is
+    /// refused, with the file left as it was.
+    pub fn change(
+        &self,
+        id: &str,
+        change: impl FnOnce(&mut Conversation) -> bool,
+    ) -> Result<Conversation, ChatStoreError> {
+        self.change_writing(id, change, |file, changed| {
+            self.write(file, changed, MAX_CONVERSATION_BYTES)
+        })
+    }
+
+    /// [`Self::change`] for a word about a turn the file already holds, such as
+    /// what became of an offer. The cap does not apply: a conversation with no
+    /// room for another message still says what was done with the ones it has.
+    pub fn annotate(
+        &self,
+        id: &str,
+        change: impl FnOnce(&mut Conversation) -> bool,
+    ) -> Result<Conversation, ChatStoreError> {
+        self.change_writing(id, change, |file, changed| {
+            self.write(file, changed, usize::MAX)
+        })
+    }
+
+    /// Loads, changes and hands to `write` one conversation, in its file's turn.
+    fn change_writing(
+        &self,
+        id: &str,
+        change: impl FnOnce(&mut Conversation) -> bool,
+        write: impl FnOnce(&Path, &Conversation) -> Result<(), ChatStoreError>,
+    ) -> Result<Conversation, ChatStoreError> {
+        let file = self.file(id)?;
+        let _turn = turn_of(&file);
+        let mut conversation = self.load(id)?;
+        if change(&mut conversation) {
+            write(&file, &conversation)?;
+        }
+        Ok(conversation)
+    }
+
+    /// Records `folder` for every turn that names files in a folder nobody
+    /// recorded ([`Conversation::stamp_folder`]), which is the folder in use
+    /// until Jotra uses another.
+    ///
+    /// A file that holds no conversation is skipped, because nothing can open
+    /// it. Any other failure is an error: a turn left without its folder would
+    /// be read as being about the files of the next one.
+    pub fn stamp_turns(&self, folder: &Path) -> Result<(), ChatStoreError> {
+        for (id, path, _) in self.stored()? {
+            match self.rewrite(&id, |conversation| conversation.stamp_folder(folder)) {
+                Ok(_) | Err(ChatStoreError::NotFound(_)) => {}
+                Err(error @ ChatStoreError::Json(_)) => warn_of_skipped(&path, &error),
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(())
+    }
+
+    /// Every file a turn names, in full and each once, for
+    /// [`FolderMove::new`]. A turn with no folder recorded names its files in
+    /// `in_use`.
+    pub fn files(&self, in_use: &Path) -> Result<Vec<String>, ChatStoreError> {
+        let mut named = BTreeSet::new();
+        for (id, path, _) in self.stored()? {
+            match self.load(&id) {
+                Ok(conversation) => named.extend(
+                    conversation
+                        .files(in_use)
+                        .map(|file| file.to_string_lossy().into_owned()),
+                ),
+                Err(ChatStoreError::NotFound(_)) => {}
+                Err(error) => warn_of_skipped(&path, &error),
+            }
+        }
+        Ok(named.into_iter().collect())
+    }
+
+    /// Follows a move of the folder in use ([`Conversation::follow_move`]), and
+    /// answers how many conversations named something that moved.
+    ///
+    /// The files are in the new folder by now, so a conversation that cannot be
+    /// written does not stop the others. Its turns keep the old names, which
+    /// name nothing.
+    pub fn rekey_root(&self, moved: &FolderMove<'_>) -> Result<usize, ChatStoreError> {
+        let mut followed = 0;
+        for (id, path, _) in self.stored()? {
+            let mut has_followed = false;
+            let written = self.rewrite(&id, |conversation| {
+                has_followed = conversation.follow_move(moved.from(), |named| moved.now_at(named));
+                has_followed
+            });
+            match written {
+                Ok(_) => followed += usize::from(has_followed),
+                Err(ChatStoreError::NotFound(_)) => {}
+                Err(error) => warn_of_skipped(&path, &error),
+            }
+        }
+        Ok(followed)
+    }
+
+    /// [`Self::annotate`] for a pass over every conversation: the index is left
+    /// to the next list, which reads the files whose size or time moved.
+    fn rewrite(
+        &self,
+        id: &str,
+        change: impl FnOnce(&mut Conversation) -> bool,
+    ) -> Result<Conversation, ChatStoreError> {
+        self.change_writing(id, change, |file, changed| {
+            Ok(write_atomic(file, &serde_json::to_vec_pretty(changed)?)?)
+        })
+    }
+
+    /// The conversation files the folder holds: none while it does not exist.
+    fn stored(&self) -> Result<Vec<(String, PathBuf, FileStamp)>, ChatStoreError> {
+        let entries = match fs::read_dir(&self.dir) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => return Err(error.into()),
+        };
+        let mut files = Vec::new();
+        for entry in entries {
+            let entry = entry?;
+            let path = entry.path();
+            let Some(id) = conversation_id_of(&path) else {
+                continue;
+            };
+            match entry.metadata() {
+                Ok(meta) if meta.is_file() => files.push((id, path, FileStamp::of(&meta))),
+                Ok(_) => {}
+                // Deleted since the folder was read.
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Ok(files)
+    }
+
+    /// Writes the file and its index row. Called with the file's turn held.
+    fn write(
+        &self,
+        file: &Path,
+        conversation: &Conversation,
+        limit: usize,
+    ) -> Result<(), ChatStoreError> {
         let bytes = serde_json::to_vec_pretty(conversation)?;
-        if bytes.len() > MAX_CONVERSATION_BYTES {
+        if bytes.len() > limit {
             return Err(ChatStoreError::TooLarge {
                 bytes: bytes.len(),
-                limit: MAX_CONVERSATION_BYTES,
+                limit,
             });
         }
         fs::create_dir_all(&self.dir)?;
         let _held = INDEX_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        write_atomic(&file, &bytes)?;
+        write_atomic(file, &bytes)?;
         // A row that cannot be written leaves the old one, which no longer
         // matches the file, so the next list reads this conversation instead.
-        match fs::metadata(&file) {
+        match fs::metadata(file) {
             Ok(meta) => {
                 let mut index = self.read_index();
                 index.rows.insert(
@@ -379,20 +541,21 @@ impl ChatStore {
     /// nothing. The title is the user's, so it is not cut the way a derived
     /// one is.
     pub fn rename(&self, id: &str, title: &str) -> Result<Conversation, ChatStoreError> {
-        let mut conversation = self.load(id)?;
         let trimmed = title.trim();
-        if !trimmed.is_empty() {
-            conversation.title = trimmed.to_string();
-        }
-        conversation.updated_at = Self::now();
-        self.save(&conversation)?;
-        Ok(conversation)
+        self.change(id, |conversation| {
+            if !trimmed.is_empty() {
+                conversation.title = trimmed.to_string();
+            }
+            conversation.updated_at = Self::now();
+            true
+        })
     }
 
     /// Unlinks the conversation's file. There is no trash for a conversation,
     /// because it is not a note.
     pub fn delete(&self, id: &str) -> Result<(), ChatStoreError> {
         let file = self.file(id)?;
+        let _turn = turn_of(&file);
         let _held = INDEX_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -440,7 +603,7 @@ impl ChatStore {
             });
         if let Err(error) = written {
             tracing::warn!(
-                kind = error_kind(&error),
+                kind = error.kind(),
                 "the conversation index was not written"
             );
         }
@@ -461,6 +624,11 @@ impl ChatStore {
     }
 }
 
+/// The turn of everything that changes `file` ([`CHANGES`]).
+fn turn_of(file: &Path) -> Turn {
+    CHANGES.turn(&file.to_string_lossy())
+}
+
 /// The id a conversation file is named by, or `None` for anything else in the
 /// folder: the index, a temporary file, a name that is not a UUID in the form
 /// [`ChatStore`] writes.
@@ -479,11 +647,11 @@ fn file_name(path: &Path) -> String {
         .unwrap_or_default()
 }
 
-/// The one word a skipped file's warning says about why, with nothing the file
-/// held in it.
-fn error_kind(error: &ChatStoreError) -> &'static str {
-    match error {
-        ChatStoreError::Json(_) => "json",
-        _ => "io",
-    }
+/// Names the file, and nothing it holds ([`ChatStoreError::kind`]).
+fn warn_of_skipped(path: &Path, error: &ChatStoreError) {
+    tracing::warn!(
+        file = %file_name(path),
+        kind = error.kind(),
+        "skipping a conversation file that could not be read or written"
+    );
 }

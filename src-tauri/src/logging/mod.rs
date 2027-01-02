@@ -328,7 +328,7 @@ mod tests {
             .split("on_before_exit(")
             .nth(1)
             .expect("the updater's exit hook");
-        let hook = &hook[..hook.find("})").expect("the hook's end")];
+        let hook = &hook[..hook.find("\n    })").expect("the hook's end")];
 
         assert!(hook.contains("crate::logging::flush_logs();"));
         assert!(

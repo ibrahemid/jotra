@@ -5,6 +5,7 @@ use jotra_core::cli_install::{
     self, carries_cli_signature, may_replace, InstallFacts, InstallTarget, InstalledEntry,
 };
 use jotra_core::legacy_names;
+use tauri::utils::config::BundleType;
 
 use crate::commands::offload::{run_detached, ERR_COMMAND_STOPPED};
 
@@ -18,9 +19,9 @@ pub struct InstallCliResult {
 pub struct CliStatus {
     pub installed: bool,
     pub path: String,
-    /// Whether the app installs the command itself. On Windows and from a
-    /// Linux package the installer puts it on the PATH, so there is nothing to
-    /// offer.
+    /// Whether the app installs the command itself. On Windows the installer
+    /// puts it on the PATH, and on Linux a package does, so there is nothing
+    /// to offer.
     pub can_install: bool,
     /// The app runs from a folder macOS made up for a quarantined download,
     /// and has to be moved before anything may point at it.
@@ -53,15 +54,22 @@ pub(crate) fn install_target() -> Option<InstallTarget> {
     })
 }
 
-/// Whether the running app came from a `.deb` or `.rpm`, which put the
-/// command in the folder beside it.
+/// Whether a Linux package put the running app there, and the command on the
+/// PATH with it.
 fn installed_from_linux_package() -> bool {
-    use tauri::utils::config::BundleType;
     cfg!(target_os = "linux")
-        && matches!(
+        && is_linux_package(
             tauri::utils::platform::bundle_type(),
-            Some(BundleType::Deb | BundleType::Rpm)
+            tauri::utils::platform::current_exe().ok().as_deref(),
         )
+}
+
+/// Whether an app of type `bundle` that runs from `exe` came from a `.deb`, an
+/// `.rpm`, or a package that unpacks the AppImage and leaves the package
+/// manager's marker in its tree.
+fn is_linux_package(bundle: Option<BundleType>, exe: Option<&Path>) -> bool {
+    matches!(bundle, Some(BundleType::Deb | BundleType::Rpm))
+        || exe.is_some_and(super::update::has_package_marker)
 }
 
 /// Whether the running app has to be moved before the command can point at it.
@@ -78,10 +86,14 @@ pub async fn cli_status() -> Result<CliStatus, String> {
 /// Whether the `jotra` command is installed, and where it is or goes.
 ///
 /// On Windows the installer puts the folder holding `jotra.exe` on the PATH,
-/// and a Linux package puts `jotra` beside the app in `/usr/bin`, so the
-/// command bundled beside the app is the installed one.
+/// so the command bundled beside the app is the installed one.
 pub fn cli_status_blocking() -> CliStatus {
-    match install_target() {
+    status_at(install_target())
+}
+
+/// [`cli_status_blocking`] for a command that belongs at `target`.
+fn status_at(target: Option<InstallTarget>) -> CliStatus {
+    match target {
         Some(InstallTarget::ByInstaller) => {
             let bundled = bundled_cli_path();
             CliStatus {
@@ -93,6 +105,12 @@ pub fn cli_status_blocking() -> CliStatus {
                 needs_move: false,
             }
         }
+        Some(InstallTarget::Package(path)) => CliStatus {
+            installed: is_installed(&path),
+            path: path.display().to_string(),
+            can_install: false,
+            needs_move: false,
+        },
         Some(InstallTarget::Link(path) | InstallTarget::Copy(path)) => CliStatus {
             installed: is_installed(&path),
             path: path.display().to_string(),
@@ -442,8 +460,15 @@ pub async fn install_cli() -> Result<InstallCliResult, String> {
 /// a copy in `~/.local/bin` for an AppImage. A legacy name already beside it
 /// is pointed at the same build.
 pub fn install_cli_blocking() -> Result<InstallCliResult, String> {
-    let target = match install_target() {
-        Some(InstallTarget::ByInstaller) => return Err(INSTALL_UNSUPPORTED.to_string()),
+    install_at(install_target())
+}
+
+/// [`install_cli_blocking`] for a command that belongs at `target`.
+fn install_at(target: Option<InstallTarget>) -> Result<InstallCliResult, String> {
+    let target = match target {
+        Some(InstallTarget::ByInstaller | InstallTarget::Package(_)) => {
+            return Err(INSTALL_UNSUPPORTED.to_string())
+        }
         None => return Err(NO_HOME.to_string()),
         Some(target) => target,
     };
@@ -455,7 +480,9 @@ pub fn install_cli_blocking() -> Result<InstallCliResult, String> {
     match target {
         InstallTarget::Copy(path) => install_copy(&sidecar, &path, companion.as_ref()),
         InstallTarget::Link(path) => install_link(&sidecar, &path, companion.as_ref()),
-        InstallTarget::ByInstaller => Err(INSTALL_UNSUPPORTED.to_string()),
+        InstallTarget::ByInstaller | InstallTarget::Package(_) => {
+            Err(INSTALL_UNSUPPORTED.to_string())
+        }
     }
 }
 
@@ -567,6 +594,43 @@ mod tests {
         if status.can_install {
             assert!(!status.path.is_empty());
         }
+    }
+
+    #[test]
+    fn a_tree_a_package_manager_unpacked_counts_as_a_linux_package() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("usr").join("bin").join("jotra-tauri");
+        std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        assert!(!is_linux_package(None, Some(&exe)));
+        assert!(is_linux_package(Some(BundleType::Deb), Some(&exe)));
+        assert!(!is_linux_package(None, None));
+
+        let marker = jotra_core::update::install::PACKAGE_MANAGER_MARKER;
+        std::fs::write(dir.path().join(marker), "pacman\n").unwrap();
+        assert!(is_linux_package(None, Some(&exe)));
+    }
+
+    #[test]
+    fn a_linux_packages_command_is_reported_where_it_is_and_never_installed() {
+        let dir = tempfile::tempdir().unwrap();
+        let command = dir.path().join("jotra");
+        let target = || Some(InstallTarget::Package(command.clone()));
+
+        let missing = status_at(target());
+        assert!(!missing.installed);
+        assert!(!missing.can_install, "an install is offered");
+
+        std::fs::write(&command, "the package's own").unwrap();
+        let in_place = status_at(target());
+        assert!(in_place.installed);
+        assert!(!in_place.can_install, "an install is offered");
+        assert_eq!(in_place.path, command.display().to_string());
+
+        assert_eq!(install_at(target()).unwrap_err(), INSTALL_UNSUPPORTED);
+        assert_eq!(
+            std::fs::read_to_string(&command).unwrap(),
+            "the package's own"
+        );
     }
 
     #[cfg(windows)]

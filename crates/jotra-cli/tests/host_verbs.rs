@@ -6,22 +6,26 @@
 //! folder held by the test, which plays the running app: it takes the request
 //! from the folder and answers the wait.
 
-use std::io::Write;
+use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
+use jotra_cli::PIPE_FIRST_BYTE_WAIT;
 use jotra_core::instance::OpenRequest;
 use jotra_core::rewrite_order::{RewriteAnswer, RewriteOrder};
 use jotra_storage::database::connection::open_database;
 use jotra_storage::database::migrations::run_migrations;
 use jotra_storage::instance::{acquire, release_wait, take_requests};
 use jotra_storage::note_history::NoteHistoryStore;
-use jotra_storage::notes_index;
+use jotra_storage::{notes_index, rewrite_order};
 use serde_json::Value;
 use tempfile::TempDir;
+
+mod support;
+use support::shut_stream;
 
 /// A data folder whose config names the notes folder, so the notes folder is
 /// the app's and a write keeps a version in the app's store.
@@ -125,46 +129,69 @@ fn json(output: &Output) -> Value {
         .unwrap_or_else(|_| panic!("one JSON document: {}", stdout(output)))
 }
 
-/// The test playing the running app, on a thread of its own.
-struct RunningApp {
-    command_ended: Arc<AtomicBool>,
-    thread: std::thread::JoinHandle<Option<OpenRequest>>,
+/// A file on a disk with no room left.
+#[cfg(target_os = "linux")]
+fn full_disk() -> Stdio {
+    let full = std::fs::File::options().write(true).open("/dev/full");
+    full.expect("/dev/full").into()
 }
 
-impl RunningApp {
-    /// The request the command sent, asked for once the command has ended.
-    fn request(self) -> OpenRequest {
+/// What stderr says of a text one of [`UNWRITABLE`] did not take.
+const NOT_WRITTEN: &str = "jotra: the output could not be written: ";
+
+/// The streams of this system that take no text.
+#[cfg(target_os = "linux")]
+const UNWRITABLE: &[fn() -> Stdio] = &[shut_stream, full_disk];
+#[cfg(not(target_os = "linux"))]
+const UNWRITABLE: &[fn() -> Stdio] = &[shut_stream];
+
+/// The test playing the running app, on a thread of its own.
+struct RunningApp<T> {
+    command_ended: Arc<AtomicBool>,
+    thread: std::thread::JoinHandle<Option<T>>,
+}
+
+impl<T> RunningApp<T> {
+    /// What the app took, asked for once the command has ended; fails with
+    /// `missing` when nothing came.
+    fn took(self, missing: &str) -> T {
         self.command_ended.store(true, Ordering::SeqCst);
-        self.thread
-            .join()
-            .expect("app")
-            .expect("the command ended without sending a request")
+        self.thread.join().expect("app").expect(missing)
     }
 
-    /// The request `child` sends, taken while it still runs.
-    fn request_from(self, child: &mut Child) -> OpenRequest {
+    /// Whether nothing came, asked for once the command has ended.
+    fn heard_nothing(self) -> bool {
+        self.command_ended.store(true, Ordering::SeqCst);
+        self.thread.join().expect("app").is_none()
+    }
+
+    /// [`Self::took`] from `child`, while it still runs.
+    fn took_from(self, child: &mut Child, missing: &str) -> T {
         while !self.thread.is_finished() && child.try_wait().expect("poll jotra").is_none() {
             std::thread::sleep(Duration::from_millis(5));
         }
-        self.request()
+        self.took(missing)
     }
 }
 
-/// Plays the running app: takes the first request that arrives, answers its
-/// wait after `answer_after`, and hands it back. It looks until a request
-/// arrives or the command has ended, however long the command takes to start.
-fn running_app(data: &Path, answer_after: Option<Duration>) -> RunningApp {
+/// Said when a command ended and the app playing along heard nothing of it.
+const NO_REQUEST: &str = "the command ended without sending a request";
+const NO_REWRITE: &str = "the command ended without asking for a rewrite";
+
+/// Plays the running app: hands the first request that arrives to `answer` and
+/// keeps what it returns. It looks until a request arrives or the command has
+/// ended, however long the command takes to start.
+fn running_app<T: Send + 'static>(
+    data: &Path,
+    answer: impl FnOnce(&Path, OpenRequest) -> T + Send + 'static,
+) -> RunningApp<T> {
     let data = data.to_path_buf();
     let command_ended = Arc::new(AtomicBool::new(false));
     let ended = Arc::clone(&command_ended);
     let thread = std::thread::spawn(move || loop {
         let last_look = ended.load(Ordering::SeqCst);
         if let Some(request) = take_requests(&data).into_iter().next() {
-            if let (Some(after), Some(token)) = (answer_after, request.wait_token()) {
-                std::thread::sleep(after);
-                release_wait(&data, token);
-            }
-            return Some(request);
+            return Some(answer(&data, request));
         }
         if last_look {
             return None;
@@ -174,6 +201,27 @@ fn running_app(data: &Path, answer_after: Option<Duration>) -> RunningApp {
     RunningApp {
         command_ended,
         thread,
+    }
+}
+
+/// Plays the running app for one rewrite: holds its file for the text, takes
+/// the text, leaves what `answer` makes of it, and keeps what it was asked.
+fn rewriting_app(
+    data: &Path,
+    answer: impl FnOnce(&RewriteOrder) -> RewriteAnswer + Send + 'static,
+) -> RunningApp<RewriteOrder> {
+    running_app(data, move |data, request| {
+        let token = request.rewrite.expect("a rewrite ask").token;
+        let _working = rewrite_order::hold_app(data, &token).expect("held");
+        let order = rewrite_order::take_order(data, &token).expect("order");
+        rewrite_order::write_answer(data, &token, &answer(&order)).expect("answer");
+        order
+    })
+}
+
+fn rewritten(text: &str) -> RewriteAnswer {
+    RewriteAnswer::Rewritten {
+        text: text.to_string(),
     }
 }
 
@@ -467,9 +515,9 @@ fn new_holds_piped_text() {
 fn open_by_name_at_a_line_hands_the_running_app_the_line() {
     let fixture = Fixture::new();
     let _app = acquire(&fixture.data).expect("the test plays the running app");
-    let app = running_app(&fixture.data, None);
+    let app = running_app(&fixture.data, |_, request| request);
     let output = fixture.run(&["open", "Plan:2", "--json"]);
-    let request = app.request();
+    let request = app.took(NO_REQUEST);
     assert_eq!(code(&output), 0, "{}", stderr(&output));
     let document = json(&output);
     assert_eq!(document["line"], 2);
@@ -493,9 +541,9 @@ fn open_of_a_name_nothing_has_exits_one_and_opens_nothing() {
 fn a_path_ending_in_a_line_opens_there() {
     let fixture = Fixture::new();
     let _app = acquire(&fixture.data).expect("the test plays the running app");
-    let app = running_app(&fixture.data, None);
+    let app = running_app(&fixture.data, |_, request| request);
     let output = fixture.run(&["Plan.txt:2"]);
-    let request = app.request();
+    let request = app.took(NO_REQUEST);
     assert_eq!(code(&output), 0, "{}", stderr(&output));
     let [sent] = request.paths.as_slice() else {
         panic!("one path: {:?}", request.paths);
@@ -507,15 +555,83 @@ fn a_path_ending_in_a_line_opens_there() {
     assert_eq!(request.lines.get(sent), Some(&2));
 }
 
+/// `open` names the app and not one of its running copies, so with the
+/// variable set the app on that folder is reached through its requests alone.
+/// The command gets no PATH to find `open` on: a launch fails the test and
+/// starts nothing.
+#[cfg(target_os = "macos")]
+#[test]
+fn every_open_goes_to_the_app_on_the_folder_the_variable_names() {
+    let fixture = Fixture::new();
+    let _app = acquire(&fixture.data).expect("the test plays the running app");
+    for (args, opened) in [
+        (&["Plan.txt"][..], Some("Plan.txt")),
+        (&["projects"], Some("projects")),
+        (&[], None),
+    ] {
+        let app = running_app(&fixture.data, |_, request| request);
+        let output = fixture
+            .command(args)
+            .env("PATH", "")
+            .output()
+            .expect("run jotra");
+        let request = app.took(NO_REQUEST);
+        assert_eq!(code(&output), 0, "{args:?}: {}", stderr(&output));
+        let sent: Vec<PathBuf> = request.paths.iter().map(canonical).collect();
+        let named: Vec<PathBuf> = opened
+            .iter()
+            .map(|name| canonical(fixture.notes.join(name)))
+            .collect();
+        assert_eq!(sent, named, "{args:?}");
+    }
+}
+
+#[test]
+fn a_path_with_nothing_at_it_is_named_and_exits_one() {
+    let fixture = Fixture::new();
+    let _app = acquire(&fixture.data).expect("the test plays the running app");
+    for args in [
+        &["Missing.txt"][..],
+        &["Plan.txt", "Missing.txt"],
+        &["Missing.txt:3"],
+        &["--wait", "Missing.txt"],
+    ] {
+        let app = running_app(&fixture.data, |data, request| {
+            if let Some(token) = request.wait_token() {
+                release_wait(data, token);
+            }
+        });
+        // No `open` to find, and a file that is no program as the app's: a
+        // launch fails the test and starts nothing.
+        let output = fixture
+            .command(args)
+            .env("PATH", "")
+            .env("JOTRA_GUI_BIN", fixture.notes.join("Plan.txt"))
+            .output()
+            .expect("run jotra");
+        assert!(app.heard_nothing(), "{args:?}: a request was sent");
+        assert_eq!(code(&output), 1, "{args:?}: {}", stderr(&output));
+        assert!(
+            stderr(&output).contains("Missing.txt cannot be opened: "),
+            "{args:?}: {}",
+            stderr(&output)
+        );
+    }
+}
+
 #[test]
 fn wait_returns_when_the_tab_closes() {
     let fixture = Fixture::new();
     std::fs::write(fixture.notes.join("COMMIT_EDITMSG"), "\n").expect("message");
     let _app = acquire(&fixture.data).expect("the test plays the running app");
-    let app = running_app(&fixture.data, Some(Duration::from_millis(300)));
+    let app = running_app(&fixture.data, |data, request| {
+        std::thread::sleep(Duration::from_millis(300));
+        release_wait(data, request.wait_token().expect("a wait token"));
+        request
+    });
     let started = Instant::now();
     let output = fixture.run(&["--wait", "COMMIT_EDITMSG"]);
-    let request = app.request();
+    let request = app.took(NO_REQUEST);
     assert_eq!(code(&output), 0, "{}", stderr(&output));
     assert!(request.wait_token().is_some());
     let [sent] = request.paths.as_slice() else {
@@ -537,14 +653,14 @@ fn wait_returns_when_the_app_ends() {
     let fixture = Fixture::new();
     std::fs::write(fixture.notes.join("COMMIT_EDITMSG"), "\n").expect("message");
     let held = acquire(&fixture.data).expect("the test plays the running app");
-    let app = running_app(&fixture.data, None);
+    let app = running_app(&fixture.data, |_, _| ());
     let mut child = fixture
         .command(&["--wait", "COMMIT_EDITMSG"])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .expect("run jotra");
-    app.request_from(&mut child);
+    app.took_from(&mut child, NO_REQUEST);
     std::thread::sleep(Duration::from_millis(200));
     drop(held);
     let output = child.wait_with_output().expect("wait");
@@ -571,46 +687,44 @@ fn no_open_saves_piped_text_and_prints_where() {
     assert_eq!(code(&given), 2);
 }
 
-/// Plays the running app for one rewrite: takes the text and answers with what
-/// `answer` makes of it.
-fn answer_one_rewrite(
-    data: PathBuf,
-    answer: impl Fn(RewriteOrder) -> RewriteAnswer + Send + 'static,
-) -> std::thread::JoinHandle<()> {
-    std::thread::spawn(move || {
-        let deadline = Instant::now() + Duration::from_secs(20);
-        while Instant::now() < deadline {
-            for request in take_requests(&data) {
-                let Some(ask) = request.rewrite else { continue };
-                let order =
-                    jotra_storage::rewrite_order::take_order(&data, &ask.token).expect("order");
-                jotra_storage::rewrite_order::write_answer(&data, &ask.token, &answer(order))
-                    .expect("answer");
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        panic!("no rewrite was asked for");
-    })
+#[test]
+fn a_saved_file_whose_path_cannot_be_printed_exits_one() {
+    let fixture = Fixture::new();
+    for stdout in UNWRITABLE {
+        let mut child = fixture
+            .command(&["--no-open", "--title", "build log"])
+            .stdin(Stdio::piped())
+            .stdout(stdout())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("run jotra");
+        let mut stdin = child.stdin.take().expect("stdin");
+        stdin.write_all(b"ok\n").expect("write stdin");
+        drop(stdin);
+        let output = child.wait_with_output().expect("wait for jotra");
+        assert_eq!(code(&output), 1, "{}", stderr(&output));
+        assert!(
+            stderr(&output).starts_with(NOT_WRITTEN),
+            "{}",
+            stderr(&output)
+        );
+    }
+    assert!(fixture.notes.join("build log.txt").exists());
 }
+
+// ------------------------------------------------------------------ rewrite
 
 #[test]
 fn rewrite_prints_what_the_running_app_made_of_a_file_and_leaves_the_file_alone() {
     let fixture = Fixture::new();
     let _app = acquire(&fixture.data).expect("the test plays the running app");
-    let app = answer_one_rewrite(fixture.data.clone(), |order| {
-        assert_eq!(order.instruction, "shout");
-        RewriteAnswer::Rewritten {
-            text: order.text.to_uppercase(),
-        }
-    });
+    let app = rewriting_app(&fixture.data, |order| rewritten(&order.text.to_uppercase()));
     let output = fixture.run(&["rewrite", "--instruction", "shout", "Plan.txt"]);
-    app.join().expect("app");
-    assert_eq!(output.status.code(), Some(0));
-    assert_eq!(
-        String::from_utf8_lossy(&output.stdout),
-        "LAUNCH THE SITE\nTHEN THE APP\n"
-    );
+    let order = app.took(NO_REWRITE);
+    assert_eq!(order.instruction, "shout");
+    assert_eq!(order.text, "launch the site\nthen the app\n");
+    assert_eq!(code(&output), 0, "{}", stderr(&output));
+    assert_eq!(stdout(&output), "LAUNCH THE SITE\nTHEN THE APP\n");
     assert_eq!(
         std::fs::read_to_string(fixture.notes.join("Plan.txt")).expect("plan"),
         "launch the site\nthen the app\n"
@@ -618,31 +732,296 @@ fn rewrite_prints_what_the_running_app_made_of_a_file_and_leaves_the_file_alone(
 }
 
 #[test]
-fn rewrite_takes_piped_text_and_says_why_the_app_refused() {
+fn rewrite_prints_one_json_document() {
     let fixture = Fixture::new();
     let _app = acquire(&fixture.data).expect("the test plays the running app");
-    let app = answer_one_rewrite(fixture.data.clone(), |order| {
-        assert_eq!(order.text, "piped text\n");
-        RewriteAnswer::NotRewritten {
-            reason: "Rewriting is turned off.".to_string(),
-        }
-    });
-    let output = fixture.piped(&["rewrite", "--instruction", "shorten"], "piped text\n");
-    app.join().expect("app");
-    assert_eq!(output.status.code(), Some(1));
-    assert!(output.stdout.is_empty());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("Rewriting is turned off."));
+    let app = rewriting_app(&fixture.data, |order| rewritten(&order.text.to_uppercase()));
+    let output = fixture.run(&["rewrite", "--instruction", "shout", "--json", "Plan.txt"]);
+    app.took(NO_REWRITE);
+    assert_eq!(code(&output), 0, "{}", stderr(&output));
+    assert_eq!(
+        stdout(&output),
+        "{\"text\":\"LAUNCH THE SITE\\nTHEN THE APP\\n\"}\n"
+    );
+}
+
+/// U+009D begins the sequence an escape and `]` begin, and a JSON writer leaves
+/// it as it is.
+#[test]
+fn rewrite_json_holds_no_control_character_a_terminal_acts_on() {
+    let fixture = Fixture::new();
+    let _app = acquire(&fixture.data).expect("the test plays the running app");
+    let answered = "a\u{1b}]52;c;eA==\u{7}b\u{9d}52;c;eA==\u{9c}c\u{7f} \u{200f}مرحبا\n";
+    let app = rewriting_app(&fixture.data, move |_| rewritten(answered));
+    let output = fixture.run(&["rewrite", "--instruction", "keep", "--json", "Plan.txt"]);
+    app.took(NO_REWRITE);
+    assert_eq!(json(&output)["text"], answered);
+    let printed = stdout(&output);
+    let document = printed.strip_suffix('\n').expect("one line");
+    assert!(!document.contains(char::is_control), "{document:?}");
 }
 
 #[test]
-fn rewrite_needs_jotra_running_and_an_instruction() {
+fn rewrite_gives_a_file_back_in_its_own_line_endings_with_its_own_end() {
+    for (held, answered, printed) in [
+        ("one\r\ntwo\r\n", "ONE\nTWO\n", "ONE\r\nTWO\r\n"),
+        ("one\r\ntwo", "ONE\nTWO\n", "ONE\r\nTWO"),
+        ("one\ntwo", "ONE\r\nTWO\r\n", "ONE\nTWO"),
+        ("one\ntwo\n", "ONE\nTWO", "ONE\nTWO\n"),
+    ] {
+        let fixture = Fixture::new();
+        std::fs::write(fixture.notes.join("Plan.txt"), held).expect("plan");
+        let _app = acquire(&fixture.data).expect("the test plays the running app");
+        let app = rewriting_app(&fixture.data, move |_| rewritten(answered));
+        let output = fixture.run(&["rewrite", "--instruction", "shout", "Plan.txt"]);
+        assert_eq!(app.took(NO_REWRITE).text, held);
+        assert_eq!(stdout(&output), printed, "{held:?}");
+    }
+}
+
+#[test]
+fn rewrite_takes_piped_text_and_says_why_the_app_refused() {
+    let fixture = Fixture::new();
+    let _app = acquire(&fixture.data).expect("the test plays the running app");
+    let app = rewriting_app(&fixture.data, |_| {
+        RewriteAnswer::refused("Rewriting is turned off.")
+    });
+    let output = fixture.piped(&["rewrite", "--instruction", "shorten"], "piped text\n");
+    assert_eq!(app.took(NO_REWRITE).text, "piped text\n");
+    assert_eq!(code(&output), 1);
+    assert_eq!(stdout(&output), "");
+    assert!(
+        stderr(&output).contains("jotra: Rewriting is turned off."),
+        "{}",
+        stderr(&output)
+    );
+}
+
+#[test]
+fn rewrite_says_it_is_waiting_when_the_answer_takes_a_while() {
+    let fixture = Fixture::new();
+    let _app = acquire(&fixture.data).expect("the test plays the running app");
+    let (tell, told) = mpsc::channel::<String>();
+    let app = rewriting_app(&fixture.data, move |order| {
+        let notice = told.recv_timeout(Duration::from_secs(60));
+        rewritten(&format!("{}{}", order.text, notice.unwrap_or_default()))
+    });
+    let mut child = fixture
+        .command(&["rewrite", "--instruction", "keep", "Plan.txt"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("run jotra");
+    let mut notice = String::new();
+    BufReader::new(child.stderr.take().expect("stderr"))
+        .read_line(&mut notice)
+        .expect("a line");
+    assert_eq!(notice, "jotra: waiting for the rewrite\n");
+    tell.send(notice.clone()).expect("the app waits for it");
+    let output = child.wait_with_output().expect("wait for jotra");
+    app.took(NO_REWRITE);
+    assert_eq!(
+        stdout(&output),
+        format!("launch the site\nthen the app\n{notice}"),
+        "the notice is on stderr alone"
+    );
+}
+
+#[test]
+fn a_stderr_that_cannot_be_written_does_not_end_a_rewrite() {
+    let fixture = Fixture::new();
+    let _app = acquire(&fixture.data).expect("the test plays the running app");
+    let app = rewriting_app(&fixture.data, |order| {
+        // Past the moment the command says that it is waiting.
+        std::thread::sleep(PIPE_FIRST_BYTE_WAIT + Duration::from_secs(2));
+        rewritten(&order.text.to_uppercase())
+    });
+    let output = fixture
+        .command(&["rewrite", "--instruction", "shout", "Plan.txt"])
+        .stderr(shut_stream())
+        .output()
+        .expect("run jotra");
+    app.took(NO_REWRITE);
+    assert_eq!(code(&output), 0);
+    assert_eq!(stdout(&output), "LAUNCH THE SITE\nTHEN THE APP\n");
+}
+
+#[test]
+fn a_message_nobody_can_read_leaves_the_exit_code_as_it_is() {
+    let fixture = Fixture::new();
+    for (args, stdin, expected) in [
+        (
+            &["rewrite", "--instruction", "shorten", "Plan.txt"][..],
+            Stdio::null as fn() -> Stdio,
+            1,
+        ),
+        (
+            &["rewrite", "--instruction", "shorten", "-"],
+            Stdio::null,
+            2,
+        ),
+        (&["Missing.txt"], Stdio::null, 1),
+        (&["--wait", "projects"], Stdio::null, 2),
+        (&["--no-open", "Plan.txt"], Stdio::null, 2),
+        (&["--no-open"], Stdio::piped, 0),
+    ] {
+        let output = fixture
+            .command(args)
+            .stdin(stdin())
+            .stderr(shut_stream())
+            .output()
+            .expect("run jotra");
+        assert_eq!(code(&output), expected, "{args:?}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_refusal_is_read_whole_from_a_full_stderr_that_will_not_block() {
+    use std::io::Read;
+    use std::os::fd::OwnedFd;
+    use std::os::unix::net::UnixStream;
+
+    let fixture = Fixture::new();
+    let (mut read, mut written) = UnixStream::pair().expect("a pair");
+    written.set_nonblocking(true).expect("nonblocking");
+    for size in [1024, 1] {
+        while written.write(&vec![b'.'; size]).is_ok() {}
+    }
+    let mut child = fixture
+        .command(&["rewrite", "--instruction", "shorten", "Plan.txt"])
+        .stderr(OwnedFd::from(written))
+        .spawn()
+        .expect("run jotra");
+    // Long enough that the command has come to the refusal.
+    std::thread::sleep(Duration::from_secs(1));
+    let mut said = String::new();
+    read.read_to_string(&mut said).expect("read");
+    assert_eq!(child.wait().expect("wait for jotra").code(), Some(1));
+    let refusal = said.trim_start_matches('.');
+    assert!(
+        refusal.starts_with("jotra: ") && refusal.ends_with("run this again\n"),
+        "{refusal:?}"
+    );
+}
+
+#[test]
+fn a_rewrite_that_cannot_be_written_out_says_so_and_exits_one() {
+    for stdout in UNWRITABLE {
+        for (held, answered) in [("one line", "ONE LINE"), ("one\ntwo\n", "ONE\nTWO\n")] {
+            let fixture = Fixture::new();
+            std::fs::write(fixture.notes.join("Plan.txt"), held).expect("plan");
+            let _app = acquire(&fixture.data).expect("the test plays the running app");
+            let app = rewriting_app(&fixture.data, move |_| rewritten(answered));
+            let output = fixture
+                .command(&["rewrite", "--instruction", "shout", "Plan.txt"])
+                .stdout(stdout())
+                .output()
+                .expect("run jotra");
+            app.took(NO_REWRITE);
+            assert_eq!(code(&output), 1, "{held:?}: {}", stderr(&output));
+            assert!(
+                stderr(&output).starts_with(NOT_WRITTEN),
+                "{held:?}: {}",
+                stderr(&output)
+            );
+        }
+    }
+}
+
+/// The program that started the command can leave it a stdout that refuses a
+/// write where another would wait for the reader.
+#[cfg(unix)]
+#[test]
+fn a_rewrite_longer_than_a_stdout_that_will_not_block_holds_is_printed_whole() {
+    use std::io::Read;
+    use std::os::fd::OwnedFd;
+    use std::os::unix::net::UnixStream;
+
+    let fixture = Fixture::new();
+    let _app = acquire(&fixture.data).expect("the test plays the running app");
+    let text = "a line of the answer\n".repeat(50_000);
+    let answered = text.clone();
+    let app = rewriting_app(&fixture.data, move |_| rewritten(&answered));
+    let (mut read, written) = UnixStream::pair().expect("a pair");
+    written.set_nonblocking(true).expect("nonblocking");
+    let reader = std::thread::spawn(move || {
+        let mut printed = String::new();
+        read.read_to_string(&mut printed).map(|_| printed)
+    });
+    let output = fixture
+        .command(&["rewrite", "--instruction", "shout", "Plan.txt"])
+        .stdout(OwnedFd::from(written))
+        .output()
+        .expect("run jotra");
+    app.took(NO_REWRITE);
+    let printed = reader.join().expect("reader").expect("read");
+    assert_eq!(code(&output), 0, "{}", stderr(&output));
+    assert!(
+        printed == text,
+        "{} of {} bytes came",
+        printed.len(),
+        text.len()
+    );
+}
+
+#[test]
+fn the_app_sees_a_rewrite_that_was_killed() {
+    let fixture = Fixture::new();
+    let _app = acquire(&fixture.data).expect("the test plays the running app");
+    let app = running_app(&fixture.data, |data, request| {
+        let token = request.rewrite.expect("a rewrite ask").token;
+        let working = rewrite_order::hold_app(data, &token).expect("held");
+        rewrite_order::take_order(data, &token).expect("order");
+        let was_there = rewrite_order::is_command_there(data, &token);
+        (token, working, was_there)
+    });
+    let mut child = fixture
+        .command(&["rewrite", "--instruction", "shorten", "Plan.txt"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("run jotra");
+    let (token, _working, was_there) = app.took_from(&mut child, NO_REWRITE);
+    assert!(was_there);
+
+    child.kill().expect("kill jotra");
+    child.wait().expect("jotra has ended");
+    // Windows frees what a process held a moment after it ends.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while rewrite_order::is_command_there(&fixture.data, &token) {
+        assert!(Instant::now() < deadline, "a killed command is still there");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn rewrite_needs_jotra_running() {
     let fixture = Fixture::new();
     let output = fixture.run(&["rewrite", "--instruction", "shorten", "Plan.txt"]);
-    assert_eq!(output.status.code(), Some(1));
-    assert!(String::from_utf8_lossy(&output.stderr).contains("Jotra is not running"));
+    assert_eq!(code(&output), 1);
+    assert_eq!(
+        stderr(&output),
+        "jotra: Jotra is not running. Open it, then run this again\n"
+    );
+}
 
-    let output = fixture.run(&["rewrite", "--instruction", " ", "Plan.txt"]);
-    assert_eq!(output.status.code(), Some(2));
-    let output = fixture.run(&["rewrite", "Plan.txt"]);
-    assert_eq!(output.status.code(), Some(2));
+#[test]
+fn rewrite_with_no_text_or_no_instruction_shows_a_line_to_try() {
+    let fixture = Fixture::new();
+    for args in [
+        &["rewrite", "--instruction", "shorten"][..],
+        &["rewrite", "--instruction", " ", "Plan.txt"],
+    ] {
+        let output = fixture.run(args);
+        assert_eq!(code(&output), 2, "{args:?}");
+        assert!(
+            stderr(&output).contains("Try: jotra rewrite --instruction shorten Plan"),
+            "{args:?}: {}",
+            stderr(&output)
+        );
+    }
+    assert_eq!(code(&fixture.run(&["rewrite", "Plan.txt"])), 2);
 }

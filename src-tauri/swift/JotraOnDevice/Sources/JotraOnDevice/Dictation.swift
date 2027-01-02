@@ -170,10 +170,8 @@ public func jotraDictationSupportedLocales(
 }
 
 /// The person's first preferred language as a locale identifier, with the
-/// system region added when the language names none. Free the result with
-/// `jotra_dictation_free_string`.
-@_cdecl("jotra_dictation_system_locale")
-public func jotraDictationSystemLocale() -> UnsafeMutablePointer<CChar>? {
+/// system region added when the language names none.
+private func systemLocaleIdentifier() -> String {
     let current = Locale.current
     let first = Locale.preferredLanguages.first ?? current.identifier
     let region: String?
@@ -186,9 +184,16 @@ public func jotraDictationSystemLocale() -> UnsafeMutablePointer<CChar>? {
         ownRegion = Locale(identifier: first).regionCode
     }
     guard ownRegion == nil, let region else {
-        return strdup(first)
+        return first
     }
-    return strdup("\(first)-\(region)")
+    return "\(first)-\(region)"
+}
+
+/// The system's locale identifier. Free the result with
+/// `jotra_dictation_free_string`.
+@_cdecl("jotra_dictation_system_locale")
+public func jotraDictationSystemLocale() -> UnsafeMutablePointer<CChar>? {
+    strdup(systemLocaleIdentifier())
 }
 
 /// Frees a string the bridge returned.
@@ -255,6 +260,41 @@ public func jotraDictationRelease(_ handle: UnsafeMutableRawPointer) {
 public func jotraDictationDownloadPercent(_ fraction: Double, _ total: Int64) -> Int32 {
     guard total > 0, fraction.isFinite else { return -1 }
     return Int32(min(max(fraction, 0), 1) * 100)
+}
+
+/// The language and region `identifier` names, whatever else it says.
+private func languageAndRegion(_ identifier: String) -> (language: String?, region: String?) {
+    let locale = Locale(identifier: identifier)
+    if #available(macOS 13, *) {
+        return (locale.language.languageCode?.identifier, locale.language.region?.identifier)
+    }
+    return (locale.languageCode, locale.regionCode)
+}
+
+/// The place in `reserved` of the first language that is neither `wanted` nor
+/// `system`. The system may list a variant of the locale it was given, so only
+/// language and region are compared.
+private func reservationToRelease(_ reserved: [String], wanted: String, system: String) -> Int? {
+    let kept = [wanted, system].map(languageAndRegion)
+    return reserved.firstIndex { identifier in
+        let own = languageAndRegion(identifier)
+        return !kept.contains { $0 == own }
+    }
+}
+
+/// Which of `count` reserved languages to release so `wanted` can be reserved,
+/// as its place among them, or -1 when none can be spared.
+@_cdecl("jotra_dictation_reservation_to_release")
+public func jotraDictationReservationToRelease(
+    _ reserved: UnsafePointer<UnsafePointer<CChar>>,
+    _ count: Int,
+    _ wanted: UnsafePointer<CChar>,
+    _ system: UnsafePointer<CChar>
+) -> Int32 {
+    let identifiers = UnsafeBufferPointer(start: reserved, count: count).map { String(cString: $0) }
+    let place = reservationToRelease(
+        identifiers, wanted: String(cString: wanted), system: String(cString: system))
+    return place.map(Int32.init) ?? -1
 }
 
 #if canImport(FoundationModels)
@@ -367,6 +407,40 @@ private func reportProgress(_ progress: Progress, _ session: JotraDictationSessi
     }
 }
 
+/// The download `transcriber` needs, if any. The system refuses a language past
+/// the most an app may reserve, so then one of the others makes room for it.
+@available(macOS 26.0, *)
+private func installationRequest(
+    _ transcriber: DictationTranscriber, _ locale: Locale, _ supported: [Locale]
+) async throws -> AssetInstallationRequest? {
+    do {
+        return try await AssetInventory.assetInstallationRequest(supporting: [transcriber])
+    } catch {
+        let wanted = locale.identifier(.bcp47)
+        let reserved = await AssetInventory.reservedLocales
+        let names = reserved.map { $0.identifier(.bcp47) }
+        guard reserved.count >= AssetInventory.maximumReservedLocales,
+            !names.contains(where: { languageAndRegion($0) == languageAndRegion(wanted) }),
+            let place = reservationToRelease(
+                names, wanted: wanted, system: systemLanguageLocale(supported)),
+            await AssetInventory.release(reservedLocale: reserved[place])
+        else { throw error }
+        return try await AssetInventory.assetInstallationRequest(supporting: [transcriber])
+    }
+}
+
+/// The locale the system language is dictated in: the system's own, or the
+/// first that speaks its language.
+@available(macOS 26.0, *)
+private func systemLanguageLocale(_ supported: [Locale]) -> String {
+    let system = systemLocaleIdentifier()
+    let own = languageAndRegion(system)
+    let names = supported.map { $0.identifier(.bcp47) }
+    return names.first { languageAndRegion($0) == own }
+        ?? names.first { languageAndRegion($0).language == own.language }
+        ?? system
+}
+
 /// Runs one session to its end: the locale check, the speech model download,
 /// the analyzer, and every result until the input ends.
 @available(macOS 26.0, *)
@@ -385,7 +459,7 @@ private func runDictation(_ session: JotraDictationSession, _ identifier: String
         attributeOptions: []
     )
     do {
-        if let request = try await AssetInventory.assetInstallationRequest(supporting: [transcriber]) {
+        if let request = try await installationRequest(transcriber, locale, supported) {
             let reporter = Task { await reportProgress(request.progress, session) }
             defer { reporter.cancel() }
             try await request.downloadAndInstall()

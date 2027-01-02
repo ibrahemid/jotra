@@ -1,8 +1,11 @@
 //! The data-folder lock and the requests a second launch leaves.
 
+use std::time::{Duration, Instant};
+
 use jotra_core::instance::OpenRequest;
 use jotra_storage::instance::{
-    acquire, is_held, lock_path, requests_dir, send_request, take_requests, InstanceLockError,
+    acquire, is_held, is_locked, lock_path, requests_dir, send_request, take_requests, HeldFile,
+    InstanceLockError,
 };
 
 fn request(paths: &[&str], sent_at_ms: i64) -> OpenRequest {
@@ -43,6 +46,51 @@ fn a_look_at_the_folder_another_command_is_taking_does_not_read_as_a_running_app
     assert!(is_held(dir.path()));
     drop(app);
     assert!(!is_held(dir.path()));
+}
+
+#[test]
+fn a_held_file_reads_as_locked_until_it_is_let_go_and_then_is_gone() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("t-1.app");
+    assert!(!is_locked(&path), "nobody holds a file that is not there");
+
+    let held = HeldFile::hold(&path).expect("hold");
+    assert!(is_locked(&path));
+    assert!(is_locked(&path), "a look does not let go of it");
+
+    drop(held);
+    assert!(!is_locked(&path));
+    assert!(!path.exists());
+
+    std::fs::write(&path, "").expect("what a killed process leaves");
+    assert!(!is_locked(&path));
+}
+
+#[test]
+fn a_look_at_a_file_does_not_keep_it_from_being_held() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("t-1.app");
+    let look = std::fs::File::create(&path).expect("file");
+    look.lock_shared().expect("the other side's look");
+    let ender = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(50));
+        drop(look);
+    });
+    let _held = HeldFile::hold(&path).expect("held once the look ends");
+    ender.join().expect("ender");
+    assert!(is_locked(&path));
+}
+
+#[test]
+fn a_file_somebody_holds_is_refused_rather_than_waited_for() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("t-1.app");
+    let _held = HeldFile::hold(&path).expect("hold");
+    let asked = Instant::now();
+    let refused = HeldFile::hold(&path).expect_err("held twice");
+    assert_eq!(refused.kind(), std::io::ErrorKind::WouldBlock);
+    assert!(asked.elapsed() < Duration::from_secs(20));
+    assert!(is_locked(&path), "the refusal leaves the holder alone");
 }
 
 #[test]

@@ -36,7 +36,7 @@ pub use limits::{QuietWatch, SessionLimits, QUEUE_LIMIT_MS, QUIET_STOP_MS};
 pub use on_device::error_from_bridge;
 pub use presets::{DictationPreset, PRESETS};
 pub use segmenter::{Segment, Segmenter, SegmenterParams};
-pub use speech::SpeechDetector;
+pub use speech::{Classified, SpeechDetector};
 pub use text::{clean_transcript, prompt_tail, CLEAN_UP_INSTRUCTION};
 pub use wav::encode_wav_16k_mono;
 

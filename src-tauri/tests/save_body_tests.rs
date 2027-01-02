@@ -1,5 +1,6 @@
 //! The editor's saves as they arrive over IPC: the whole text as a raw body,
-//! the large tiers' change sets, and where a tab was left (U32, EP-13).
+//! the large tiers' change sets, where a tab was left, what was chosen for its
+//! file and the order of the tabs (U32, EP-13).
 //!
 //! Commands are dispatched through Tauri's mock runtime with
 //! `Webview::on_message`, so the request reaches each command the way the
@@ -16,10 +17,12 @@ use jotra_core::hash::comparison_digest_hex;
 use jotra_core::notes::line_ending::LineEnding;
 use jotra_core::text_encoding::TextEncoding;
 use jotra_tauri_lib::commands::buffer::{
-    note_disk_state_inner, read_buffer_content_inner, NoteDiskAnswer, ERR_CHANGES_INVALID,
-    ERR_CHANGES_STALE, ERR_FILE_CHANGED_ON_DISK, ERR_SAVE_BODY, NOTE_ID_HEADER,
+    close_buffer_inner, note_disk_state_inner, read_buffer_content_inner, NoteDiskAnswer,
+    ERR_CHANGES_INVALID, ERR_CHANGES_STALE, ERR_FILE_CHANGED_ON_DISK, ERR_SAVE_BODY,
+    NOTE_ID_HEADER,
 };
 use jotra_tauri_lib::commands::file::open_file_from_path;
+use jotra_tauri_lib::commands::history::restore_buffer_inner;
 use jotra_tauri_lib::security::canonicalize_for_authorization;
 use jotra_tauri_lib::state::{restore_unsaved_text, AppState};
 use serde_json::{json, Value};
@@ -44,6 +47,10 @@ fn mock_app(state: AppState) -> (tauri::App<MockRuntime>, WebviewWindow<MockRunt
             jotra_tauri_lib::commands::buffer::save_buffer_content,
             jotra_tauri_lib::commands::buffer::save_buffer_changes,
             jotra_tauri_lib::commands::buffer::set_buffer_view_position,
+            jotra_tauri_lib::commands::buffer::set_buffer_view_choice,
+            jotra_tauri_lib::commands::buffer::reorder_tabs,
+            jotra_tauri_lib::commands::buffer::list_active_buffers,
+            jotra_tauri_lib::commands::buffer::get_buffer,
         ])
         .build(mock_context(noop_assets()))
         .expect("mock app");
@@ -88,6 +95,14 @@ fn call(
     {
         InvokeResponse::Ok(body) => Ok(body),
         InvokeResponse::Err(error) => Err(error.0),
+    }
+}
+
+/// What `cmd` answers to `args`, as the window reads it.
+fn ask(window: &WebviewWindow<MockRuntime>, cmd: &str, args: Value) -> Value {
+    match call(window, cmd, InvokeBody::Json(args), HeaderMap::new()).expect(cmd) {
+        InvokeResponseBody::Json(json) => serde_json::from_str(&json).expect("JSON"),
+        InvokeResponseBody::Raw(_) => panic!("{cmd} answers with JSON"),
     }
 }
 
@@ -683,4 +698,74 @@ fn the_view_position_reaches_the_row() {
         .get(&id)
         .unwrap();
     assert_eq!((row.cursor_pos, row.scroll_pos), (3, 1));
+}
+
+#[test]
+fn what_was_chosen_for_a_file_comes_back_with_its_tab() {
+    let dir = TempDir::new().unwrap();
+    let (app, window) = mock_app(make_state(&dir));
+    let path = dir.path().join("dump.json");
+    std::fs::write(&path, "{}\n").unwrap();
+    let id = open(&app, &path);
+    let choose = |feature: &str, on: Option<bool>| {
+        let args = json!({ "id": id, "feature": feature, "on": on });
+        ask(&window, "set_buffer_view_choice", args);
+    };
+    let choices_after_a_reopen = || {
+        let state = app.state::<AppState>();
+        close_buffer_inner(&state, &id).expect("close");
+        restore_buffer_inner(&state, &id).expect("reopen");
+        ask(&window, "get_buffer", json!({ "id": id }))["view_choices"].clone()
+    };
+    assert_eq!(choices_after_a_reopen(), json!({}));
+
+    choose("highlight", Some(false));
+    assert_eq!(choices_after_a_reopen(), json!({ "highlight": false }));
+    choose("wrap", Some(true));
+    assert_eq!(
+        choices_after_a_reopen(),
+        json!({ "wrap": true, "highlight": false })
+    );
+    choose("wrap", None);
+    assert_eq!(choices_after_a_reopen(), json!({ "highlight": false }));
+}
+
+#[test]
+fn the_tab_order_reaches_the_rows() {
+    let dir = TempDir::new().unwrap();
+    let (app, window) = mock_app(make_state(&dir));
+    let [a, b] = ["a.txt", "b.txt"].map(|name| {
+        let path = dir.path().join(name);
+        std::fs::write(&path, "text\n").unwrap();
+        open(&app, &path)
+    });
+
+    ask(&window, "reorder_tabs", json!({ "ids": [b, a] }));
+
+    let tabs = ask(&window, "list_active_buffers", json!({}));
+    let listed: Vec<&str> = tabs
+        .as_array()
+        .expect("a list")
+        .iter()
+        .map(|tab| tab["id"].as_str().expect("an id"))
+        .collect();
+    assert_eq!(listed, [b.as_str(), a.as_str()]);
+}
+
+/// The mock app has a list of commands of its own, so one left out of the
+/// app's compiles and passes every other test here.
+#[test]
+fn the_tab_commands_are_in_the_invoke_handler() {
+    const LIB_RS: &str = include_str!("../src/lib.rs");
+
+    for command in [
+        "commands::buffer::set_buffer_view_choice,",
+        "commands::buffer::reorder_tabs,",
+    ] {
+        assert!(
+            LIB_RS.contains(command),
+            "{} is not in the invoke handler, so the window cannot call it",
+            command.trim_end_matches(',')
+        );
+    }
 }

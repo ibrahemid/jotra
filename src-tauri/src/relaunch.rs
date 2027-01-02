@@ -21,11 +21,11 @@ use crate::state::AppState;
 
 /// How long a relaunch waits for a quit that is already writing.
 ///
-/// That quit waits for the window up to
-/// [`jotra_core::recovery::QUIT_FLUSH_TIMEOUT`], then stops chat replies,
-/// drains deferred reindexes and writes the clean marker; one still running
-/// after this is stuck.
-const QUIT_IN_FLIGHT_LIMIT: Duration = Duration::from_secs(8);
+/// That quit waits for the window up to [`crate::quit::flush_limit`], 7 s at
+/// the most, then stops chat replies, waits a second at most for the deferred
+/// reindexes and writes the clean marker; one still running after this is
+/// stuck.
+const QUIT_IN_FLIGHT_LIMIT: Duration = Duration::from_secs(13);
 
 /// What a relaunch may do once [`shut_down_for_relaunch`] returns.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -37,24 +37,33 @@ pub enum RelaunchShutdown {
     /// the process itself. A restart asks for nothing more; an installer that
     /// is about to exit has waited for that work to finish.
     AlreadyLeaving,
+    /// The person stays, because text of theirs is in no file. Nothing was shut
+    /// down, and the caller takes back what the quit stopped
+    /// ([`crate::resume_after_quit`]).
+    CalledOff,
 }
 
 /// Runs the quit's handshake and the shutdown work before a relaunch.
 ///
-/// Blocks for as long as the window takes to answer, bounded by
-/// [`jotra_core::recovery::QUIT_FLUSH_TIMEOUT`], so it must not run on the main
-/// thread: the window's answer is a command handled there.
+/// Blocks for as long as the window takes to answer, bounded by `flush_limit`
+/// ([`crate::quit::flush_limit`]) unless it asks the person something
+/// ([`crate::quit::QuitState::hold`]), so it must not run on the main thread:
+/// the window's answer is a command handled there.
 ///
 /// `finish_shutdown` is the work itself, passed in because it needs the
 /// running app's handle ([`crate::finish_shutdown`]).
 pub fn shut_down_for_relaunch(
     state: &AppState,
+    flush_limit: Duration,
     finish_shutdown: impl FnOnce(),
 ) -> RelaunchShutdown {
     match state.quit.begin(None) {
         QuitDecision::StartFlush => {}
         QuitDecision::Wait => {
             if !state.quit.wait_until_complete(QUIT_IN_FLIGHT_LIMIT) {
+                if state.quit.is_called_off() || !state.quit.has_begun() {
+                    return RelaunchShutdown::CalledOff;
+                }
                 tracing::warn!("the quit already writing did not finish before the relaunch");
             }
             return RelaunchShutdown::AlreadyLeaving;
@@ -68,7 +77,10 @@ pub fn shut_down_for_relaunch(
 
     if state.frontend_ready.load(Ordering::SeqCst) {
         state.event_bus.emit(JotraEvent::FlushBeforeQuit);
-        if !state.quit.wait_for_flush() {
+        if !state.quit.wait_for_flush(flush_limit) {
+            if state.quit.is_called_off() {
+                return RelaunchShutdown::CalledOff;
+            }
             tracing::warn!("the window did not confirm its flush before the relaunch");
         }
     }

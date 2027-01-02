@@ -13,6 +13,8 @@ pub mod containment;
 pub mod extensions;
 /// What a note says about itself: links, properties, tags and headings.
 pub mod facts;
+/// The name typed for a file outside the notes folder.
+pub mod file_name;
 /// The write guard: whether a save may land on the file it is aimed at.
 pub mod guard;
 /// The capability-scoped surface a program reaches a note through.
@@ -62,6 +64,14 @@ pub const MAX_TITLE_GRAPHEMES: usize = 120;
 /// enough for a title written in a script that costs more than one byte per
 /// character.
 pub const MAX_TITLE_BYTES: usize = 200;
+
+/// The longest extension a copy keeps. What follows the last dot of a name past
+/// it is part of a sentence.
+const MAX_EXTENSION_BYTES: usize = 32;
+
+/// What a copy's name adds to its file's: the longer of the two labels with a
+/// date, and the counter that keeps copies of one second apart.
+const COPY_SUFFIX_BYTES: usize = " (recovered YYYY-MM-DD HH.MM.SS)-9999".len();
 
 /// The start of every stem Jotra mints for a file nobody has named.
 const MINTED_PREFIX: &str = "jotra-";
@@ -150,6 +160,17 @@ pub fn resolve_notes_root(
         home,
         ..NotesRootSources::default()
     })
+}
+
+/// How `folder` is written as `config.notes.root`, or `None` when no text
+/// there names exactly that folder at the next launch.
+///
+/// A name that is not UTF-8 has no text, and [`resolve_notes_root`] trims the
+/// value it reads, so a name that ends in a space reads back as another one.
+pub fn recorded_root(folder: &Path) -> Option<String> {
+    let text = folder.to_str()?;
+    let read_back = resolve_notes_root(Some(text), None).ok()?;
+    (read_back.as_os_str() == folder.as_os_str()).then(|| text.to_string())
 }
 
 fn expand_home(value: &str, home: Option<&Path>) -> Result<PathBuf, NotesRootError> {
@@ -428,10 +449,9 @@ pub fn minted_stem(now: DateTime<Utc>) -> String {
 /// Whether `title` is one Jotra minted rather than one a person typed.
 ///
 /// Every note created before 0.4 was titled `jotra-<millis>`, which names
-/// nothing and would mint a filename nobody recognises. The notes migration
-/// and the first save of a new note both replace such a title with the note's
-/// date, so the rule has to be one function. A stem minted before the rename,
-/// under [`crate::legacy_names::MINTED_PREFIX`], counts the same way.
+/// nothing and would mint a filename nobody recognises, so [`note_file_stem`]
+/// dates it. A stem minted before the rename, under
+/// [`crate::legacy_names::MINTED_PREFIX`], counts the same way.
 pub fn is_minted_title(title: &str) -> bool {
     let title = title.trim();
     [MINTED_PREFIX, crate::legacy_names::MINTED_PREFIX]
@@ -440,14 +460,93 @@ pub fn is_minted_title(title: &str) -> bool {
         .any(|rest| rest.starts_with(|c: char| c.is_ascii_digit()))
 }
 
+/// Whether `title` is a stem [`minted_stem`] gives, with or without the counter
+/// the dedupe adds: the name of a file nobody has named yet.
+///
+/// Narrower than [`is_minted_title`]: a `jotra-<millis>` title from before 0.4
+/// names nothing a file can be found by, and this one is the name the file
+/// carries until a person or its first line gives it another.
+pub fn is_minted_stem(title: &str) -> bool {
+    let is_number = |part: &str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit());
+    let title = title.trim();
+    let Some(rest) = [MINTED_PREFIX, crate::legacy_names::MINTED_PREFIX]
+        .into_iter()
+        .find_map(|prefix| title.strip_prefix(prefix))
+    else {
+        return false;
+    };
+    let mut parts = rest.splitn(3, '-');
+    let is_dated = parts
+        .next()
+        .is_some_and(|date| date.len() == 6 && is_number(date));
+    let is_timed = parts
+        .next()
+        .is_some_and(|time| time.len() == 4 && is_number(time));
+    is_dated && is_timed && parts.next().is_none_or(is_number)
+}
+
+/// What the first line of a text says about the name of the file it is in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FirstLine<'a> {
+    /// Nobody is done with the line, or nothing is on it yet. A later save may
+    /// answer.
+    Unfinished,
+    /// The line is done and names nothing: the frontmatter fence, a link alone,
+    /// a marker with no text after it.
+    NamesNothing,
+    /// The line is done and this is its title.
+    Title(&'a str),
+}
+
+/// Reads the name a file nobody has named takes from the first line of
+/// `content`.
+///
+/// The line is done once a line break ends it: a save lands at every pause in
+/// the typing, and a name taken at a pause is half a name for good. `has_left`
+/// says the person has gone to another file or closed this one, and a title is
+/// then taken as it stands.
+pub fn first_line_of(content: &str, has_left: bool) -> FirstLine<'_> {
+    let line = content.lines().next().unwrap_or_default();
+    let has_ended = content.len() > line.len();
+    match crate::startup::first_line_title(content) {
+        Some(title) if has_ended || has_left => FirstLine::Title(title),
+        None if has_ended && !line.trim().is_empty() => FirstLine::NamesNothing,
+        _ => FirstLine::Unfinished,
+    }
+}
+
+/// The file name the file at `current`, which nobody has named, takes from
+/// `title`, the first line of its text.
+///
+/// The line is cleaned as any title is ([`rename_stem`]) and the format stays
+/// the file's own, wherever the file is. Nobody typed the line as a file name,
+/// so an extension it ends in is part of the title: `Read README.md` in a
+/// `.txt` file gives `Read README.md.txt` (ADR-041 §2).
+///
+/// `None` when nothing survives.
+pub fn first_line_file_name(current: &Path, title: &str) -> Option<String> {
+    let extension = current
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .unwrap_or_default();
+    let stem = note_stem_for(&rename_stem(current, title)?, extension)?;
+    Some(join_name(&stem, extension))
+}
+
 /// The filename stem a note earns from its title, dated when the title names
 /// nothing.
+///
+/// A name Jotra minted for a file nobody has named is that file's name
+/// ([`is_minted_stem`]), so it is kept rather than dated.
 ///
 /// `dated_from` supplies the fallback: the moment the note reaches a file for
 /// a new note, the row's creation time for one the migration is writing out.
 /// The result is sanitised and never empty, so the caller only has to dedupe
 /// it against the folder it is going into.
 pub fn note_file_stem(title: &str, dated_from: DateTime<Utc>) -> String {
+    if is_minted_stem(title) {
+        return title.trim().to_string();
+    }
     let fallback = date_stem(dated_from);
     if title.trim().is_empty() || is_minted_title(title) {
         return fallback;
@@ -598,6 +697,35 @@ pub fn conflict_file_name(stem: &str, extension: &str, now: DateTime<Utc>) -> St
 /// it lands under this name and both are on disk.
 pub fn recovered_file_name(stem: &str, extension: &str, now: DateTime<Utc>) -> String {
     dated_copy_name(stem, extension, "recovered", now)
+}
+
+/// The stem and the extension a dated copy of `name` takes, which are the
+/// file's own. The stem of a name that leaves no room for the date is cut
+/// between two characters, so that the copy can be written at all.
+pub fn copy_name_parts(name: &str) -> (&str, &str) {
+    let (stem, extension) = match name.rsplit_once('.') {
+        Some((stem, extension)) if !stem.is_empty() && extension.len() <= MAX_EXTENSION_BYTES => {
+            (stem, extension)
+        }
+        _ => (name, ""),
+    };
+    let room = file_name::MAX_FILE_NAME_BYTES - COPY_SUFFIX_BYTES - ".".len() - extension.len();
+    (cut_to_bytes(stem, room), extension)
+}
+
+/// As much of `value` as fits into `limit` bytes, cut between two characters as
+/// a reader sees them.
+fn cut_to_bytes(value: &str, limit: usize) -> &str {
+    if value.len() <= limit {
+        return value;
+    }
+    let end = value
+        .grapheme_indices(true)
+        .map(|(start, cluster)| start + cluster.len())
+        .take_while(|end| *end <= limit)
+        .last()
+        .unwrap_or(0);
+    &value[..end]
 }
 
 /// The shared shape of both: `<stem> (<label> YYYY-MM-DD HH.MM.SS).<extension>`.

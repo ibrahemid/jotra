@@ -1,38 +1,24 @@
-//! Device samples to 16 kHz mono `i16`: downmix, resample, convert.
+//! Device samples to 16 kHz mono `i16`: mix, resample, convert.
 
 use jotra_core::dictation::SAMPLE_RATE;
 use rubato::audioadapter_buffers::direct::InterleavedSlice;
 use rubato::{Fft, FixedSync, Resampler};
 
 use crate::error::CaptureError;
+use crate::mixer::{in_range, ChannelMixer};
 
 /// The resampler works on input chunks this long.
 const CHUNK_MS: u32 = 20;
 
-/// The mean of each frame's channels. A trailing partial frame is dropped.
-pub fn downmix(interleaved: &[f32], channels: u16) -> Vec<f32> {
-    let channels = usize::from(channels.max(1));
-    if channels == 1 {
-        return interleaved.to_vec();
-    }
-    let scale = 1.0 / channels as f32;
-    interleaved
-        .chunks_exact(channels)
-        .map(|frame| frame.iter().sum::<f32>() * scale)
-        .collect()
-}
-
 fn to_i16(sample: f32) -> i16 {
-    if sample.is_nan() {
-        return 0;
-    }
-    (sample.clamp(-1.0, 1.0) * f32::from(i16::MAX)).round() as i16
+    (in_range(sample) * f32::from(i16::MAX)).round() as i16
 }
 
 /// Converts one device's interleaved `f32` samples to 16 kHz mono `i16`.
 pub struct Converter {
     input_rate: u32,
     channels: u16,
+    mixer: ChannelMixer,
     resampler: Option<Fft<f32>>,
     pending: Vec<f32>,
     output: Vec<f32>,
@@ -81,6 +67,7 @@ impl Converter {
         Ok(Self {
             input_rate,
             channels,
+            mixer: ChannelMixer::new(input_rate, channels),
             resampler,
             pending: Vec::new(),
             output,
@@ -90,9 +77,14 @@ impl Converter {
         })
     }
 
+    /// Interleaved samples in `ms` of the device's audio.
+    pub(crate) fn input_samples(&self, ms: u32) -> usize {
+        (u64::from(self.input_rate) * u64::from(self.channels) * u64::from(ms) / 1_000) as usize
+    }
+
     /// Converts `interleaved` and returns the 16 kHz samples ready so far.
     pub fn push(&mut self, interleaved: &[f32]) -> Vec<i16> {
-        let mono = downmix(interleaved, self.channels);
+        let mono = self.mixer.mix(interleaved);
         self.input_total += mono.len() as u64;
         if self.resampler.is_none() {
             self.output_total += mono.len() as u64;

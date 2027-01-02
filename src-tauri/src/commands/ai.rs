@@ -8,14 +8,14 @@
 
 use jotra_ai::connection::{
     self, endpoint_state_from, needs_key_lookup, prepare_on_device, prepare_request,
-    run_rewrite_stream, StreamEvent,
+    run_rewrite_stream, StreamEvent, EMPTY_KEY,
 };
 use jotra_core::ai::models::{seed_model, ModelCatalog};
 use jotra_core::ai::on_device;
 use jotra_core::ai::providers::{self, ProviderInfo};
 use jotra_core::config::{AiConfig, JotraConfig};
 use jotra_core::polish::{self, PolishError};
-use tauri::{AppHandle, Manager, State};
+use tauri::{AppHandle, Manager, Runtime, State};
 use tokio_util::sync::CancellationToken;
 
 pub use jotra_ai::connection::{
@@ -24,94 +24,193 @@ pub use jotra_ai::connection::{
 };
 pub use jotra_ai::keys::{AiKeyState, KeyStore, MemoryKeyStore};
 
+use super::offload::{run_blocking, ERR_COMMAND_STOPPED};
 use crate::events::{emit_event, JotraFrontendEvent};
 use crate::poison::recover_poison;
 use crate::state::AppState;
 
+/// The answer where there is no key to look up.
+const NO_KEY: AiKeyState = AiKeyState {
+    is_set: false,
+    memory_only: false,
+};
+
+/// Whether the key store may be asked for `account`
+/// ([`AiConfig::may_hold_key`]). Read from the running config at each lookup,
+/// so a config.toml fixed while Jotra runs counts at once.
+fn may_hold_key(state: &AppState, account: &str) -> bool {
+    recover_poison(state.config.lock(), "commands::ai::may_hold_key")
+        .ai
+        .may_hold_key(account)
+}
+
 /// The key stored for one account, from the keychain or from this session's
 /// memory. The account is the provider id, so the surface asking for it never
-/// reaches another provider's credential.
-pub(crate) fn key_for(app: &AppHandle, account: &str) -> Option<String> {
-    app.state::<AiState>().key(account)
+/// reaches another provider's credential. The keychain can wait as long as its
+/// password prompt is open, so a command asks for it under [`run_blocking`].
+pub(crate) fn key_for<R: Runtime>(app: &AppHandle<R>, account: &str) -> Option<String> {
+    key_inner(&app.state::<AiState>(), &app.state::<AppState>(), account)
+}
+
+/// [`key_for`] without the app.
+pub fn key_inner(ai: &AiState, state: &AppState, account: &str) -> Option<String> {
+    ai.key(account, may_hold_key(state, account))
 }
 
 /// The key for one account from what this session already read, declining
 /// rather than reading the keychain ([`AiState::held_key`]).
 fn held_key_for(app: &AppHandle, account: &str) -> Result<Option<String>, KeyStoreUnread> {
-    app.state::<AiState>().held_key(account)
+    held_key_inner(&app.state::<AiState>(), &app.state::<AppState>(), account)
+}
+
+/// [`held_key_for`] without the app.
+pub fn held_key_inner(
+    ai: &AiState,
+    state: &AppState,
+    account: &str,
+) -> Result<Option<String>, KeyStoreUnread> {
+    ai.held_key(account, may_hold_key(state, account))
 }
 
 /// Whether a key is stored for one account, and whether it is confined to this
 /// session's memory.
-pub(crate) fn key_state_for(app: &AppHandle, account: &str) -> AiKeyState {
-    app.state::<AiState>().key_state(account)
+pub(crate) fn key_state_for<R: Runtime>(app: &AppHandle<R>, account: &str) -> AiKeyState {
+    key_state_inner(&app.state::<AiState>(), &app.state::<AppState>(), account)
+}
+
+/// [`key_state_for`] without the app.
+pub fn key_state_inner(ai: &AiState, state: &AppState, account: &str) -> AiKeyState {
+    ai.key_state(account, may_hold_key(state, account))
+}
+
+/// The state of the connection's own key. An endpoint that takes no key has
+/// none to ask the keychain about: on macOS that alone can raise a password
+/// prompt.
+pub fn connection_key_state(ai: &AiState, state: &AppState, cfg: &AiConfig) -> AiKeyState {
+    if needs_key_lookup(cfg) {
+        key_state_inner(ai, state, &cfg.provider)
+    } else {
+        NO_KEY
+    }
 }
 
 /// Stores a provider key. Prefers the OS keychain; on failure holds the key in
 /// memory for the session and reports that state. Never writes the key to disk
 /// and never returns it.
 #[tauri::command]
-pub fn ai_set_api_key(
-    ai: State<'_, AiState>,
-    state: State<'_, AppState>,
+pub async fn ai_set_api_key<R: Runtime>(
+    app: AppHandle<R>,
     provider: String,
     key: String,
 ) -> Result<AiKeyState, String> {
-    let set = ai.set_key(&provider, &key)?;
-    record_local_key(&state, &provider, !set.memory_only);
+    let task_app = app.clone();
+    run_blocking(app, ERR_COMMAND_STOPPED, move |state| {
+        set_api_key_inner(&task_app.state::<AiState>(), state, &provider, &key)
+    })
+    .await
+}
+
+/// [`ai_set_api_key`] without the IPC wrapper.
+///
+/// config.toml records a local provider before the keychain takes its key,
+/// because the next launch asks the keychain only for a provider it finds
+/// there. When the record cannot be written the key is held in memory alone,
+/// and when the keychain does not keep the key a record this call added is
+/// taken back.
+pub fn set_api_key_inner(
+    ai: &AiState,
+    state: &AppState,
+    provider: &str,
+    key: &str,
+) -> Result<AiKeyState, String> {
+    if key.is_empty() {
+        return Err(EMPTY_KEY.to_string());
+    }
+    let _turn = ai.key_change();
+    let added = match record_local_key(state, provider, true) {
+        Ok(added) => added,
+        Err(error) => {
+            tracing::warn!(%error, "a local provider's key could not be recorded; holding it in memory for this session");
+            return ai.hold_key(provider, key);
+        }
+    };
+    let set = ai.set_key(provider, key)?;
+    if added && set.memory_only {
+        if let Err(error) = record_local_key(state, provider, false) {
+            tracing::warn!(%error, "a local provider with no saved key is still recorded as having one");
+        }
+    }
     Ok(set)
 }
 
 /// Keeps in config.toml whether the store holds a key for a local provider,
-/// never the key. One that cannot be written costs the key at the next launch,
-/// not now, so it is logged and the key still works for this session.
-pub fn record_local_key(state: &AppState, provider: &str, saved: bool) {
-    let recorded =
-        super::config::mutate_config(state, |config| config.ai.set_local_key(provider, saved));
-    if let Err(error) = recorded {
-        tracing::warn!(%error, "a local provider's key could not be recorded as saved");
-    }
+/// never the key. Answers whether that changed anything, and fails when
+/// config.toml cannot take the change, which then does not apply at all.
+pub fn record_local_key(state: &AppState, provider: &str, saved: bool) -> Result<bool, String> {
+    super::config::mutate_config_on_disk(state, |config| config.ai.set_local_key(provider, saved))
 }
 
-/// Removes a provider key from both the keychain and memory.
+/// Removes a provider key from both the keychain and memory. Fails, with the
+/// key still set, when the keychain does not delete it.
 #[tauri::command]
-pub fn ai_clear_api_key(
-    ai: State<'_, AiState>,
-    state: State<'_, AppState>,
+pub async fn ai_clear_api_key<R: Runtime>(
+    app: AppHandle<R>,
     provider: String,
 ) -> Result<AiKeyState, String> {
-    let cleared = ai.clear_key(&provider);
-    record_local_key(&state, &provider, false);
+    let task_app = app.clone();
+    run_blocking(app, ERR_COMMAND_STOPPED, move |state| {
+        clear_api_key_inner(&task_app.state::<AiState>(), state, &provider)
+    })
+    .await
+}
+
+/// [`ai_clear_api_key`] without the IPC wrapper. A local provider's record
+/// goes only once its key has, so a key the keychain kept is still looked for.
+pub fn clear_api_key_inner(
+    ai: &AiState,
+    state: &AppState,
+    provider: &str,
+) -> Result<AiKeyState, String> {
+    let _turn = ai.key_change();
+    let cleared = ai.clear_key(provider, may_hold_key(state, provider))?;
+    if let Err(error) = record_local_key(state, provider, false) {
+        tracing::warn!(%error, "a local provider with no saved key is still recorded as having one");
+    }
     Ok(cleared)
 }
 
-/// Reports whether a key is set for a provider, without returning it.
+/// Reports whether a key is set for a provider, without returning it. A name
+/// the table does not list has none, and the store is not asked: Dictation
+/// keeps its own keys there under such names.
 #[tauri::command]
-pub fn ai_has_api_key(ai: State<'_, AiState>, provider: String) -> Result<AiKeyState, String> {
-    Ok(ai.key_state(&provider))
+pub async fn ai_has_api_key<R: Runtime>(
+    app: AppHandle<R>,
+    provider: String,
+) -> Result<AiKeyState, String> {
+    if providers::provider(&provider).is_none() {
+        return Ok(NO_KEY);
+    }
+    let task_app = app.clone();
+    run_blocking(app, ERR_COMMAND_STOPPED, move |_| {
+        Ok(key_state_for(&task_app, &provider))
+    })
+    .await
 }
 
 /// Reports where the configured endpoint points and what it still needs, so the
 /// UI can ask for consent or a key before a rewrite is attempted rather than
 /// after it fails.
 #[tauri::command]
-pub fn ai_endpoint_state(app: AppHandle) -> Result<AiEndpointState, String> {
-    let cfg = {
-        let state = app.state::<AppState>();
-        let guard = recover_poison(state.config.lock(), "commands::ai::ai_endpoint_state");
-        guard.ai.clone()
-    };
-    // An endpoint that takes no key has none to ask the keychain about: on macOS
-    // that alone can raise a password prompt.
-    let key_state = if needs_key_lookup(&cfg) {
-        key_state_for(&app, &cfg.provider)
-    } else {
-        AiKeyState {
-            is_set: false,
-            memory_only: false,
-        }
-    };
-    Ok(endpoint_state_from(&cfg, key_state))
+pub async fn ai_endpoint_state<R: Runtime>(app: AppHandle<R>) -> Result<AiEndpointState, String> {
+    let task_app = app.clone();
+    run_blocking(app, ERR_COMMAND_STOPPED, move |state| {
+        let cfg = recover_poison(state.config.lock(), "commands::ai::ai_endpoint_state")
+            .ai
+            .clone();
+        let key_state = connection_key_state(&task_app.state::<AiState>(), state, &cfg);
+        Ok(endpoint_state_from(&cfg, key_state))
+    })
+    .await
 }
 
 /// Records the send notice for the host the connection reaches.
@@ -123,31 +222,39 @@ pub fn ai_endpoint_state(app: AppHandle) -> Result<AiEndpointState, String> {
 /// out of agreement with the guard. Refuses a local or disallowed endpoint:
 /// there is nothing to consent to.
 #[tauri::command]
-pub fn ai_consent_host(app: AppHandle) -> Result<AiEndpointState, String> {
-    let state = app.state::<AppState>();
-    let mut config = {
+pub async fn ai_consent_host<R: Runtime>(app: AppHandle<R>) -> Result<AiEndpointState, String> {
+    // Resolved before the work is handed off, so the host is the one the
+    // connection reached when it was allowed.
+    let (host, allowed) = {
+        let state = app.state::<AppState>();
         let guard = recover_poison(state.config.lock(), "commands::ai::ai_consent_host");
-        guard.clone()
+        let host = host_to_consent(&guard.ai)?;
+        let allowed = is_consented(&guard.ai, &host);
+        (host, allowed)
     };
 
-    let target =
-        polish::resolve_endpoint(&config.ai.effective_base_url()).map_err(|e| e.to_string())?;
+    let task_app = app.clone();
+    run_blocking(app, ERR_COMMAND_STOPPED, move |state| {
+        let config = consent_host_inner(state, &host)?;
+        if !allowed {
+            announce_ai_config(&task_app);
+        }
+        let key_state = connection_key_state(&task_app.state::<AiState>(), state, &config.ai);
+        Ok(endpoint_state_from(&config.ai, key_state))
+    })
+    .await
+}
+
+/// The host consent is recorded for, or why there is nothing to allow.
+fn host_to_consent(cfg: &AiConfig) -> Result<String, String> {
+    let target = polish::resolve_endpoint(&cfg.effective_base_url()).map_err(|e| e.to_string())?;
     if !target.is_allowed {
         return Err(PolishError::EndpointNotAllowed.to_string());
     }
     if !target.is_hosted {
         return Err("This endpoint is on your machine; nothing is sent.".to_string());
     }
-
-    if !is_consented(&config.ai, &target.host) {
-        config = consent_host_inner(&state, &target.host)?;
-        announce_ai_config(&app);
-    }
-
-    // Reached only for a hosted endpoint, which takes a key: a required one, or
-    // an optional one on a private network.
-    let key_state = key_state_for(&app, &config.ai.provider);
-    Ok(endpoint_state_from(&config.ai, key_state))
+    Ok(target.host)
 }
 
 /// Records consent to send to `host` and answers the config it is now part of.
@@ -192,7 +299,7 @@ fn seed_model_for(app: &AppHandle, provider: &str) -> String {
 /// a local runtime's list of one, writes nothing and leaves the choice to the
 /// picker. A list that names another provider is ignored, because the
 /// connection may have moved while it was in flight.
-fn seed_from_catalog(app: &AppHandle, catalog: &ModelCatalog) {
+fn seed_from_catalog<R: Runtime>(app: &AppHandle<R>, catalog: &ModelCatalog) {
     let seed = seed_model(&catalog.provider, Some(catalog));
     if seed.is_empty() {
         return;
@@ -220,10 +327,9 @@ pub fn seed_model_inner(state: &AppState, provider: &str, seed: &str) -> Result<
 /// Tells the frontend the `[ai]` section changed.
 ///
 /// `persist_config` records its own write in the watcher's ignore set, so the
-/// file change never returns as external: without this the copy the frontend
-/// holds keeps the value it read before, and its next settings write sends that
-/// copy whole and undoes what was just written.
-fn announce_ai_config(app: &AppHandle) {
+/// file change never returns as external: without this the window goes on
+/// showing the value it read before.
+fn announce_ai_config<R: Runtime>(app: &AppHandle<R>) {
     if let Err(error) = emit_event(
         app,
         JotraFrontendEvent::ConfigChanged {
@@ -283,19 +389,33 @@ fn rewrite_frame(request_id: &str, event: StreamEvent) -> JotraFrontendEvent {
 }
 
 /// Emits one event of a rewrite's stream, whichever way it was reached.
-fn emit_stream_event(app: &AppHandle, request_id: &str, event: StreamEvent) {
+fn emit_stream_event<R: Runtime>(app: &AppHandle<R>, request_id: &str, event: StreamEvent) {
     if let Err(e) = emit_event(app, rewrite_frame(request_id, event)) {
         tracing::warn!(error = %e, "failed to emit ai-rewrite event");
+    }
+}
+
+/// What a send answers when the work before it died, with nothing sent.
+const SEND_STOPPED: &str = "Nothing was sent. Try again.";
+
+/// Why a send was refused, as the window shows it. Work that died answers with
+/// a code and with what it panicked on, which can quote the text.
+pub(crate) fn send_refusal(error: String) -> String {
+    if error.starts_with(ERR_COMMAND_STOPPED) {
+        SEND_STOPPED.to_string()
+    } else {
+        error
     }
 }
 
 /// Starts a streaming rewrite of `text`. The frontend supplies `request_id` so
 /// it can match `jotra://ai-rewrite` events (and cancel) with no window in which
 /// an early event — e.g. an immediate connection-refused error — could arrive
-/// unmatched. Validation runs synchronously; the network work is spawned.
+/// unmatched. The checks and the key lookup run on the blocking pool, and the
+/// network work is spawned.
 #[tauri::command]
-pub async fn ai_rewrite(
-    app: AppHandle,
+pub async fn ai_rewrite<R: Runtime>(
+    app: AppHandle<R>,
     request_id: String,
     action: String,
     text: String,
@@ -326,21 +446,32 @@ pub async fn ai_rewrite(
         return Ok(request_id);
     }
 
-    let prepared = prepare_request(&cfg, &action, &text, custom_instruction, |preset| {
-        key_for(&app, preset)
-    })
-    .map_err(|e| e.to_string())?;
-
-    tracing::info!(text_len = text.len(), "starting rewrite");
-
-    let client = build_client_for(prepared.is_private_network())?;
-
+    // Registered before the keychain is asked, which can wait for a password,
+    // so a cancel made meanwhile is not missed and the text is not sent.
     let cancel = CancellationToken::new();
-
-    // Register the token before spawning so a cancel that races the task can
-    // never miss it, and so the task's self-removal has an entry to remove.
     app.state::<AiState>()
         .track_rewrite(&request_id, cancel.clone());
+
+    let text_len = text.len();
+    let task_app = app.clone();
+    let ready = run_blocking(app.clone(), ERR_COMMAND_STOPPED, move |_| {
+        prepare_request(&cfg, &action, &text, custom_instruction, |account| {
+            key_for(&task_app, account)
+        })
+        .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(send_refusal)
+    .and_then(|prepared| Ok((build_client_for(prepared.goes_direct())?, prepared)));
+    let (client, prepared) = match ready {
+        Ok(ready) => ready,
+        Err(reason) => {
+            app.state::<AiState>().finish_rewrite(&request_id);
+            return Err(reason);
+        }
+    };
+
+    tracing::info!(text_len, "starting rewrite");
 
     let task_app = app.clone();
     let task_id = request_id.clone();
@@ -395,24 +526,32 @@ async fn offered_table(configured: String) -> Result<Vec<ProviderInfo>, String> 
 ///
 /// The list carries the key, so it is a send: a hosted host that has not been
 /// allowed answers `ConsentRequired` and nothing leaves the machine
-/// ([`connection::read_catalog`]).
+/// ([`connection::prepare_catalog`]). A list that could not be read is an
+/// answer too: the catalog names the reason.
 #[tauri::command]
-pub async fn ai_list_models(app: AppHandle) -> ModelCatalog {
+pub async fn ai_list_models<R: Runtime>(app: AppHandle<R>) -> Result<ModelCatalog, String> {
     let cfg = {
         let state = app.state::<AppState>();
         let guard = recover_poison(state.config.lock(), "commands::ai::ai_list_models");
         guard.ai.clone()
     };
 
-    let catalog = connection::read_catalog(&cfg, |provider| key_for(&app, provider)).await;
+    let task_app = app.clone();
+    let prepared = run_blocking(app.clone(), ERR_COMMAND_STOPPED, move |_| {
+        Ok(connection::prepare_catalog(&cfg, |account| {
+            key_for(&task_app, account)
+        }))
+    })
+    .await?;
+    let catalog = prepared.read().await;
     app.state::<AiState>().remember_catalog(catalog.clone());
     seed_from_catalog(&app, &catalog);
-    catalog
+    Ok(catalog)
 }
 
 /// [`ai_list_models`] for a surface that opened: `None`, and nothing sent,
 /// when the list needs a key the keychain has not answered this session
-/// ([`connection::read_catalog_unprompted`]).
+/// ([`connection::prepare_catalog_unprompted`]).
 #[tauri::command]
 pub async fn ai_list_models_unprompted(app: AppHandle) -> Option<ModelCatalog> {
     let cfg = {
@@ -424,8 +563,9 @@ pub async fn ai_list_models_unprompted(app: AppHandle) -> Option<ModelCatalog> {
         guard.ai.clone()
     };
 
-    let catalog =
-        connection::read_catalog_unprompted(&cfg, |provider| held_key_for(&app, provider)).await?;
+    let prepared =
+        connection::prepare_catalog_unprompted(&cfg, |account| held_key_for(&app, account))?;
+    let catalog = prepared.read().await;
     app.state::<AiState>().remember_catalog(catalog.clone());
     seed_from_catalog(&app, &catalog);
     Some(catalog)
@@ -454,9 +594,11 @@ pub async fn ai_word_diff(
 }
 
 /// Probes the configured endpoint's model list so the UI can show connection
-/// state before a rewrite is attempted ([`connection::check_connection`]).
+/// state before a rewrite is attempted ([`connection::prepare_check`]).
 #[tauri::command]
-pub async fn ai_check_connection(app: AppHandle) -> Result<AiConnectionStatus, String> {
+pub async fn ai_check_connection<R: Runtime>(
+    app: AppHandle<R>,
+) -> Result<AiConnectionStatus, String> {
     let cfg = {
         let state = app.state::<AppState>();
         let guard = recover_poison(state.config.lock(), "commands::ai::ai_check_connection");
@@ -473,12 +615,19 @@ pub async fn ai_check_connection(app: AppHandle) -> Result<AiConnectionStatus, S
         )
         .await;
     }
-    Ok(connection::check_connection(&cfg, |provider| key_for(&app, provider)).await)
+    let task_app = app.clone();
+    let prepared = run_blocking(app, ERR_COMMAND_STOPPED, move |_| {
+        Ok(connection::prepare_check(&cfg, |account| {
+            key_for(&task_app, account)
+        }))
+    })
+    .await?;
+    Ok(prepared.run().await)
 }
 
 /// [`ai_check_connection`] for a surface that opened: `None`, and nothing
 /// sent, when the check needs a key the keychain has not answered this session
-/// ([`connection::check_connection_unprompted`]).
+/// ([`connection::prepare_check_unprompted`]).
 #[tauri::command]
 pub async fn ai_check_connection_unprompted(
     app: AppHandle,
@@ -494,10 +643,12 @@ pub async fn ai_check_connection_unprompted(
     if on_device::is_on_device(&cfg.provider) {
         return ai_check_connection(app).await.map(Some);
     }
-    Ok(
-        connection::check_connection_unprompted(&cfg, |provider| held_key_for(&app, provider))
-            .await,
-    )
+    let prepared =
+        connection::prepare_check_unprompted(&cfg, |account| held_key_for(&app, account));
+    let Some(prepared) = prepared else {
+        return Ok(None);
+    };
+    Ok(Some(prepared.run().await))
 }
 
 #[cfg(test)]
@@ -525,6 +676,35 @@ mod tests {
         ] {
             assert!(LIB_RS.contains(command), "{command} is not registered");
         }
+    }
+
+    #[test]
+    fn only_a_hosted_address_the_guard_passes_can_be_allowed() {
+        let host = |provider: &str, base_url: &str| {
+            host_to_consent(&AiConfig {
+                provider: provider.to_string(),
+                base_url: base_url.to_string(),
+                ..AiConfig::default()
+            })
+        };
+        assert_eq!(host("groq", "").as_deref(), Ok("api.groq.com"));
+        assert_eq!(
+            host("custom", "http://192.168.1.20:11434/v1").as_deref(),
+            Ok("192.168.1.20")
+        );
+        assert!(host("jan", "").is_err(), "nothing leaves this machine");
+        assert_eq!(
+            host("custom", "http://api.example.com/v1"),
+            Err(PolishError::EndpointNotAllowed.to_string())
+        );
+    }
+
+    #[test]
+    fn a_send_whose_work_died_says_so_in_words() {
+        let stopped = format!("{ERR_COMMAND_STOPPED}: the command stopped (one private line)");
+        assert_eq!(send_refusal(stopped), SEND_STOPPED);
+        let refused = PolishError::ModelRequired.to_string();
+        assert_eq!(send_refusal(refused.clone()), refused);
     }
 
     #[test]

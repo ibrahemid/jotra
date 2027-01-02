@@ -120,8 +120,9 @@ describe("PreviewLayout — rename to renderable extension activates preview (re
     // Renaming a note renames its file, so the backend answers with the row it
     // wrote rather than with nothing.
     mocks.renameNote.mockImplementation(async (id: string, title: string) => ({
-      ...bufferRegistry.buffers().find((b) => b.id === id)!,
-      title,
+      path: `/notes/${title}`,
+      doc: { ...bufferRegistry.buffers().find((b) => b.id === id)!, title },
+      undo_token: null,
     }));
     mocks.listActiveBuffers.mockResolvedValue([scratchTxtBuffer()]);
     rendererRegistry.setFromIpc([

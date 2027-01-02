@@ -186,7 +186,9 @@ beforeEach(async () => {
   mockedApi.noteAllTags.mockResolvedValue([]);
   mockedApi.notePathsForTag.mockResolvedValue([]);
   await workspaceStore.closeFolder();
-  // A fresh config: Recent hidden, every app off, no folder opened by hand.
+  // A fresh config: Recent hidden, every app off, no folder opened by hand. A
+  // load keeps the changes that are still to be written, so those go out first.
+  await configStore.flushPending();
   await configStore.load();
 });
 

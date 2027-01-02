@@ -12,6 +12,7 @@ use std::sync::Arc;
 use jotra_core::notes::guard::is_not_downloaded;
 use jotra_core::notes::links::Resolution;
 use jotra_core::preview::AssetScope;
+use jotra_core::text_encoding::decode_file;
 use jotra_render::{EmbedBase, EmbedResolution, EmbedTarget, NoteEmbedResolver, MAX_EMBED_DEPTH};
 use jotra_storage::notes_index::{self, NotesIndexStore};
 
@@ -139,14 +140,24 @@ impl NoteEmbedResolver for IndexEmbeds {
                 return EmbedResolution::Missing;
             }
         }
-        match std::fs::read_to_string(file) {
-            Ok(markdown) => EmbedResolution::Resolved {
-                target: self.target_for(inner, &path),
-                markdown,
-                base: Some(Box::new(self.rebased_on(&path))),
-            },
+        let bytes = match std::fs::read(file) {
+            Ok(bytes) => bytes,
             Err(error) => {
                 tracing::debug!(error = %error, "preview note embed could not be read");
+                return EmbedResolution::Missing;
+            }
+        };
+        // Read as an open reads it, whatever encoding it is in (ADR-049). A
+        // damaged character shows as the one that stands in for it: nothing
+        // writes this text back.
+        match decode_file(&bytes) {
+            Some(decoded) => EmbedResolution::Resolved {
+                target: self.target_for(inner, &path),
+                markdown: decoded.text.into_owned(),
+                base: Some(Box::new(self.rebased_on(&path))),
+            },
+            None => {
+                tracing::debug!("preview note embed is not text");
                 EmbedResolution::Missing
             }
         }
@@ -232,6 +243,47 @@ mod tests {
             }
             _ => panic!("Note names one note"),
         }
+    }
+
+    /// The text `Note.md` embeds as once it holds `bytes`, `None` when it is
+    /// missing.
+    fn embedded(bytes: &[u8]) -> Option<String> {
+        let (dir, resolver) = fixture(local);
+        fs::write(dir.path().join("notes/Note.md"), bytes).expect("write");
+        match resolver.resolve("Note", 0, &[]) {
+            EmbedResolution::Resolved { markdown, .. } => Some(markdown),
+            EmbedResolution::Missing => None,
+            _ => panic!("a note is shown or missing"),
+        }
+    }
+
+    #[test]
+    fn a_note_in_another_encoding_comes_back_with_its_text() {
+        assert_eq!(
+            embedded(b"# D\xe9j\xe0 vu \xe0 No\xebl\n\nCr\xe8me br\xfbl\xe9e.\n").as_deref(),
+            Some("# Déjà vu à Noël\n\nCrème brûlée.\n")
+        );
+        assert_eq!(
+            embedded(b"\xff\xfec\0a\0f\0\xe9\0\n\0").as_deref(),
+            Some("café\n")
+        );
+    }
+
+    #[test]
+    fn the_byte_order_mark_of_a_note_is_no_part_of_its_first_line() {
+        assert_eq!(
+            embedded(b"\xef\xbb\xbf# Note\n").as_deref(),
+            Some("# Note\n")
+        );
+    }
+
+    #[test]
+    fn a_note_with_a_damaged_character_is_shown_and_a_binary_one_is_missing() {
+        assert_eq!(
+            embedded(b"Caf\xc3\xa9 et th\xc3\xa9 \xff\n").as_deref(),
+            Some("Café et thé \u{FFFD}\n")
+        );
+        assert_eq!(embedded(b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR"), None);
     }
 
     /// A folder where the same name answers in two places and the note being

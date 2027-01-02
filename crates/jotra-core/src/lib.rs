@@ -152,7 +152,7 @@ pub mod preview;
 pub mod prompt;
 /// Crash-recovery policy types and resolution logic.
 pub mod recovery;
-/// Asking the person before a connected program's write lands (ADR-053).
+/// A text `jotra rewrite` hands the running app, and the answer.
 pub mod rewrite_order;
 /// Full-text search query policy: prefix-match construction and sanitization.
 pub mod search;
@@ -179,4 +179,5 @@ pub mod watcher;
 pub mod windows_rename;
 /// Workspace-level state (reserved for future expansion).
 pub mod workspace;
+/// Asking the person before a connected program's write lands (ADR-053).
 pub mod write_review;

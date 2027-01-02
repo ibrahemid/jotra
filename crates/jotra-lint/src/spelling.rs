@@ -17,14 +17,22 @@ const MAX_SUGGESTIONS: usize = 3;
 /// is emptied when it fills.
 const CACHE_CAPACITY: usize = 10_000;
 
-type SuggestionCache = HashMap<(Dialect, String), Vec<String>>;
+/// The most characters a word may have to be checked: twice the longest word of
+/// the lists. The longest mistake a suggestion undoes is a missed space, and the
+/// time a search takes grows faster than the word.
+const MAX_WORD_CHARS: usize = 48;
+
+/// The flag the `.aff` files declare as NOSUGGEST.
+pub(crate) const NOSUGGEST_FLAG: char = '!';
+
+type SuggestionCache = HashMap<(Dialect, String), Suggestions>;
 
 static SUGGESTION_CACHE: OnceLock<Mutex<SuggestionCache>> = OnceLock::new();
 
 const KIND: &str = "Spelling";
 
 struct Bundled {
-    cell: &'static OnceLock<Option<Dictionary>>,
+    cell: &'static OnceLock<Option<VariantDictionary>>,
     aff: &'static str,
     dic: &'static str,
     /// The variant's name in the headers of [`HARPER_WORDS`].
@@ -32,12 +40,12 @@ struct Bundled {
 }
 
 /// Words the dictionary of harper-core 2.11.0 accepts that the SCOWL
-/// dictionary of a variant rejects. A bracketed line names the variants the
-/// words after it belong to.
+/// dictionary of a variant rejects, as entries of a `.dic` file. A bracketed
+/// line names the variants the words after it belong to.
 const HARPER_WORDS: &str = include_str!("../dictionaries/harper-words.txt");
 
-/// The words of [`HARPER_WORDS`] listed for `dialect`.
-pub(crate) fn harper_words(dialect: Dialect) -> impl Iterator<Item = &'static str> {
+/// The entries of [`HARPER_WORDS`] listed for `dialect`.
+pub(crate) fn harper_entries(dialect: Dialect) -> impl Iterator<Item = &'static str> {
     let tag = bundled(dialect).tag;
     let mut listed = false;
     HARPER_WORDS.lines().filter(move |line| {
@@ -52,10 +60,10 @@ pub(crate) fn harper_words(dialect: Dialect) -> impl Iterator<Item = &'static st
     })
 }
 
-static AMERICAN: OnceLock<Option<Dictionary>> = OnceLock::new();
-static BRITISH: OnceLock<Option<Dictionary>> = OnceLock::new();
-static CANADIAN: OnceLock<Option<Dictionary>> = OnceLock::new();
-static AUSTRALIAN: OnceLock<Option<Dictionary>> = OnceLock::new();
+static AMERICAN: OnceLock<Option<VariantDictionary>> = OnceLock::new();
+static BRITISH: OnceLock<Option<VariantDictionary>> = OnceLock::new();
+static CANADIAN: OnceLock<Option<VariantDictionary>> = OnceLock::new();
+static AUSTRALIAN: OnceLock<Option<VariantDictionary>> = OnceLock::new();
 
 fn bundled(dialect: Dialect) -> Bundled {
     match dialect {
@@ -86,19 +94,57 @@ fn bundled(dialect: Dialect) -> Bundled {
     }
 }
 
-/// The dictionary for `dialect` with its [`harper_words`] added, parsed on
+/// The words of one variant.
+pub(crate) struct VariantDictionary {
+    /// Every word that is spelled right.
+    words: Dictionary,
+    /// The words among them that are never suggested. spellbook heeds their
+    /// flag in its ngram search alone.
+    withheld: Dictionary,
+}
+
+impl VariantDictionary {
+    /// True when `word` is spelled right.
+    pub(crate) fn check(&self, word: &str) -> bool {
+        self.words.check(word)
+    }
+
+    /// True when `candidate` is a withheld word, or a split word with one in it.
+    fn withholds(&self, candidate: &str) -> bool {
+        candidate
+            .split([' ', '-'])
+            .any(|word| self.withheld.check(word))
+    }
+}
+
+/// True when the `.dic` entry `entry` is flagged NOSUGGEST.
+fn is_withheld(entry: &str) -> bool {
+    entry
+        .split_once('/')
+        .is_some_and(|(_, flags)| flags.contains(NOSUGGEST_FLAG))
+}
+
+/// The dictionary for `dialect` with its [`harper_entries`] added, parsed on
 /// first use and kept for the life of the process. `None` only if the bundled
 /// files fail to parse, which the crate's tests rule out for every dialect.
-pub(crate) fn dictionary(dialect: Dialect) -> Option<&'static Dictionary> {
+pub(crate) fn dictionary(dialect: Dialect) -> Option<&'static VariantDictionary> {
     let bundled = bundled(dialect);
     bundled
         .cell
         .get_or_init(|| {
-            let mut dictionary = Dictionary::new(bundled.aff, bundled.dic).ok()?;
-            for word in harper_words(dialect) {
-                dictionary.add(word).ok()?;
+            let mut words = Dictionary::new(bundled.aff, bundled.dic).ok()?;
+            for entry in harper_entries(dialect) {
+                words.add(entry).ok()?;
             }
-            Some(dictionary)
+            let withheld: Vec<&str> = bundled
+                .dic
+                .lines()
+                .chain(harper_entries(dialect))
+                .filter(|entry| is_withheld(entry))
+                .collect();
+            let withheld = format!("{}\n{}", withheld.len(), withheld.join("\n"));
+            let withheld = Dictionary::new(bundled.aff, &withheld).ok()?;
+            Some(VariantDictionary { words, withheld })
         })
         .as_ref()
 }
@@ -108,19 +154,29 @@ pub(crate) fn dictionary(dialect: Dialect) -> Option<&'static Dictionary> {
 /// and gets its suggestions when a later call reaches it.
 pub(crate) const NGRAM_SEARCHES_PER_CHECK: usize = 32;
 
+/// What the dictionary suggests for one word.
+#[derive(Debug, Clone)]
+pub(crate) struct Suggestions {
+    /// The corrections to offer, most likely first.
+    pub offered: Vec<String>,
+    /// True when a withheld word was a candidate too, so the word may be a slip
+    /// of that one.
+    pub has_withheld: bool,
+}
+
 /// Corrections for `word`, most likely first. Edit-based candidates come
 /// first: for a word written with a capital first letter, those of its
 /// lowercase form, capitalised, ahead of its own, so `Teh` gets `The` as `teh`
-/// gets `the`. The slow ngram search over the whole word list runs only when
-/// they find nothing and `ngram_budget` allows, which it then decrements.
-/// `None` when the search was needed but the budget was spent. Results are
-/// remembered per dialect between calls.
+/// gets `the`. Withheld words are dropped. The slow ngram search over the whole
+/// word list runs only when nothing is left and `ngram_budget` allows, which it
+/// then decrements. `None` when the search was needed but the budget was spent.
+/// Results are remembered per dialect between calls.
 pub(crate) fn suggestions_for(
-    dictionary: &Dictionary,
+    dictionary: &VariantDictionary,
     dialect: Dialect,
     word: &str,
     ngram_budget: &mut usize,
-) -> Option<Vec<String>> {
+) -> Option<Suggestions> {
     let cache = SUGGESTION_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     let key = (dialect, word.to_owned());
     if let Some(hit) = cache
@@ -131,35 +187,47 @@ pub(crate) fn suggestions_for(
         return Some(hit.clone());
     }
 
-    let suggester = dictionary.suggester().with_ngram_suggestions(false);
-    let mut found = Vec::new();
+    #[cfg(test)]
+    crate::tests::searched_on_this_thread(word);
+
+    let suggester = dictionary.words.suggester().with_ngram_suggestions(false);
+    let mut offered = Vec::new();
     if is_capitalised(word) {
         let mut lowered = Vec::new();
         suggester.suggest(&word.to_lowercase(), &mut lowered);
         let mut own = Vec::new();
         suggester.suggest(word, &mut own);
         for candidate in lowered.iter().map(|c| capitalise_first(c)).chain(own) {
-            if !found.contains(&candidate) {
-                found.push(candidate);
+            if !offered.contains(&candidate) {
+                offered.push(candidate);
             }
         }
     } else {
-        suggester.suggest(word, &mut found);
+        suggester.suggest(word, &mut offered);
     }
-    if found.is_empty() {
+    let candidates = offered.len();
+    offered.retain(|candidate| !dictionary.withholds(candidate));
+    let has_withheld = offered.len() < candidates;
+    if offered.is_empty() {
         if *ngram_budget == 0 {
             return None;
         }
         *ngram_budget -= 1;
-        dictionary.suggest(word, &mut found);
+        // The edit step runs again inside this call.
+        dictionary.words.suggest(word, &mut offered);
+        offered.retain(|candidate| !dictionary.withholds(candidate));
     }
+    let suggestions = Suggestions {
+        offered,
+        has_withheld,
+    };
 
     let mut cache = cache.lock().unwrap_or_else(PoisonError::into_inner);
     if cache.len() >= CACHE_CAPACITY {
         cache.clear();
     }
-    cache.insert(key, found.clone());
-    Some(found)
+    cache.insert(key, suggestions.clone());
+    Some(suggestions)
 }
 
 /// True when a token carries an uppercase letter anywhere but the first
@@ -181,12 +249,6 @@ fn capitalise_first(word: &str) -> String {
         Some(first) => first.to_uppercase().chain(chars).collect(),
         None => String::new(),
     }
-}
-
-/// True when `candidate` is a name: capitalised, and its lowercase form is not
-/// a word of `dictionary`.
-fn is_a_name(dictionary: &Dictionary, candidate: &str) -> bool {
-    is_capitalised(candidate) && !dictionary.check(&candidate.to_lowercase())
 }
 
 /// `word` without a possessive ending, `'s` or `’s`.
@@ -273,6 +335,7 @@ pub(crate) fn lint(
         let word = token.text(text);
         if !is_latin_word(word)
             || has_internal_uppercase(word)
+            || word.chars().count() > MAX_WORD_CHARS
             || is_informal_laughter(word)
             || is_ignored(word, &config.ignored_words)
         {
@@ -288,16 +351,23 @@ pub(crate) fn lint(
             continue;
         }
 
-        let Some(all) = suggestions_for(dictionary, config.dialect, word, &mut ngram_budget) else {
+        let Some(Suggestions {
+            offered,
+            has_withheld,
+        }) = suggestions_for(dictionary, config.dialect, word, &mut ngram_budget)
+        else {
             continue;
         };
-        if all.is_empty() {
+        if offered.is_empty() {
             continue;
         }
-        let confident = all.len() == 1
-            && is_one_edit_apart(word, &all[0])
-            && !(is_capitalised(word) && is_a_name(dictionary, &all[0]));
-        let suggestions: Vec<String> = all.iter().take(MAX_SUGGESTIONS).cloned().collect();
+        // A capitalised word the dictionary lacks is as likely a name as a slip,
+        // and Fix all must not change a name.
+        let confident = !is_capitalised(word)
+            && !has_withheld
+            && offered.len() == 1
+            && is_one_edit_apart(word, &offered[0]);
+        let suggestions: Vec<String> = offered.into_iter().take(MAX_SUGGESTIONS).collect();
         let message = if suggestions.len() == 1 {
             format!("Did you mean `{}`?", suggestions[0])
         } else {

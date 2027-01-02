@@ -14,7 +14,7 @@ use jotra_core::notes::links::{self, Resolution};
 use jotra_core::text_encoding::TextEncoding;
 use jotra_storage::buffer_store::{
     read_disk_state, read_doc_text, read_indexable_text, read_note_file, read_note_file_state,
-    BufferStore,
+    BufferStore, MovedFile,
 };
 use jotra_storage::database::connection::open_database;
 use jotra_storage::database::migrations::run_migrations;
@@ -108,19 +108,178 @@ fn a_note_row_is_a_reindex_target_and_its_text_lands_in_the_index() {
         .expect("target")
         .expect("a note in the folder is indexed");
     assert_eq!(target.id, doc.id);
-    let text = read_indexable_text(&target);
+    let file = notes_index::note_to_index(&f.notes, &path).expect("a file in the folder");
+    let text = read_indexable_text(&target, f.store.encoding_evidence(&doc.id));
     assert_eq!(text, "# Plan\n");
-    f.store.reindex_with(&target, &text).expect("reindex");
+    f.store
+        .reindex_with(&target, &file, &text)
+        .expect("reindex");
     assert!(indexed_paths(&f.index).contains(&notes_index::index_key(&path)));
 }
 
 #[test]
-fn a_file_outside_the_notes_folder_is_no_reindex_target() {
+fn a_note_another_program_converted_is_read_for_the_index_as_it_reads_now() {
+    let f = fixture();
+    let path = f.notes.join("Menu.md");
+    let (legacy, converted) = (b"caf\xe9\n", "café\n");
+    std::fs::write(&path, legacy).expect("write");
+    let doc = BufferDocument {
+        encoding: Some(TextEncoding::windows_1252()),
+        ..row(&f.store, &path, legacy.len() as u64, false)
+    };
+    f.store.remember_encoding(
+        &doc.id,
+        jotra_core::hash::sha256_bytes(legacy),
+        TextEncoding::windows_1252(),
+    );
+    let text = || read_indexable_text(&doc, f.store.encoding_evidence(&doc.id));
+    assert_eq!(text(), converted);
+
+    std::fs::write(&path, converted).expect("another program converts it");
+
+    assert_eq!(text(), converted);
+}
+
+#[test]
+fn a_file_outside_the_notes_folder_is_not_one_the_index_takes() {
     let f = fixture();
     let outside = f._dir.path().join("outside.md");
     std::fs::write(&outside, "# Elsewhere\n").expect("write");
     let doc = row(&f.store, &outside, 12, false);
-    assert!(f.store.reindex_target(&doc.id).expect("target").is_none());
+    assert!(
+        f.store.reindex_target(&doc.id).expect("target").is_some(),
+        "the row alone does not say where the folder is"
+    );
+    assert_eq!(notes_index::note_to_index(&f.notes, &outside), None);
+}
+
+#[test]
+fn a_file_looked_up_in_a_folder_the_notes_left_since_is_not_recorded() {
+    let mut f = fixture();
+    let path = f.notes.join("Plan.md");
+    std::fs::write(&path, "# Plan\n").expect("write");
+    let doc = row(&f.store, &path, 7, false);
+    let file = notes_index::note_to_index(&f.notes, &path).expect("a file in the folder");
+
+    f.store.set_notes_root(f._dir.path().join("Elsewhere"));
+    f.store
+        .reindex_with(&doc, &file, "# Plan\n")
+        .expect("reindex");
+
+    assert!(indexed_paths(&f.index).is_empty());
+}
+
+#[test]
+fn a_move_is_recorded_from_what_was_looked_up_before_it() {
+    let f = fixture();
+    let (old, new) = (f.notes.join("Plan.md"), f.notes.join("Launch.md"));
+    std::fs::write(&old, "# Plan\n").expect("write");
+    let doc = row(&f.store, &old, 7, false);
+    f.store.reindex_buffer(&doc.id).expect("reindex");
+    assert_eq!(indexed_paths(&f.index), [notes_index::index_key(&old)]);
+
+    std::fs::rename(&old, &new).expect("moved");
+    let moved = MovedFile::between(&f.notes, Some(&old), &new);
+    f.store
+        .move_to_file(
+            &doc.id,
+            &new.to_string_lossy(),
+            "Launch",
+            &moved,
+            "# Plan\n",
+        )
+        .expect("the row follows");
+
+    assert_eq!(indexed_paths(&f.index), [notes_index::index_key(&new)]);
+    let doc = f.store.get(&doc.id).expect("the row");
+    assert_eq!(doc.source_path.as_deref(), new.to_str());
+    assert_eq!(doc.title, "Launch");
+}
+
+#[test]
+fn a_write_that_makes_its_file_leaves_one_that_is_there_alone() {
+    let f = fixture();
+    let path = f.notes.join("2026-08-28.md");
+    let doc = row(&f.store, &path, 0, false);
+    let planned = f
+        .store
+        .plan_source_write(&doc.id, "ours\n")
+        .expect("planned")
+        .into_new_file();
+    std::fs::write(&path, "theirs\n").expect("another program makes it first");
+
+    let refused = planned.land(None, None).expect_err("the name is taken");
+
+    assert!(
+        matches!(
+            refused,
+            StorageError::SourceChangedOnDisk {
+                conflict_copy: None,
+                ..
+            }
+        ),
+        "{refused}"
+    );
+    assert_eq!(std::fs::read_to_string(&path).expect("read"), "theirs\n");
+    assert_eq!(
+        std::fs::read_dir(&f.notes).expect("list").count(),
+        1,
+        "nothing is set beside it"
+    );
+    std::fs::remove_file(&path).expect("gone again");
+    planned.land(None, None).expect("the name is free");
+    assert_eq!(std::fs::read_to_string(&path).expect("read"), "ours\n");
+}
+
+#[test]
+fn recovered_text_nobody_waits_for_any_more_is_written_nowhere() {
+    let f = fixture();
+    let (moved_on, unmade) = (f.notes.join("Moved on.md"), f.notes.join("Unmade.md"));
+    std::fs::write(&moved_on, "a newer version\n").expect("write");
+    let planned = [&moved_on, &unmade].map(|path| {
+        let doc = row(&f.store, path, 0, false);
+        let planned = f.store.plan_recovered_write(&doc.id, "typed\n");
+        planned.expect("planned")
+    });
+
+    for write in &planned {
+        assert!(write.land_while(&|| false, None, None).is_err());
+    }
+    assert_eq!(std::fs::read_dir(&f.notes).expect("list").count(), 1);
+    assert_eq!(
+        std::fs::read_to_string(&moved_on).expect("read"),
+        "a newer version\n"
+    );
+
+    for write in &planned {
+        write.land_while(&|| true, None, None).expect("it lands");
+    }
+    assert_eq!(std::fs::read_to_string(&unmade).expect("read"), "typed\n");
+    assert_eq!(
+        std::fs::read_dir(&f.notes).expect("list").count(),
+        3,
+        "one file is made and one text goes beside the newer version"
+    );
+}
+
+#[test]
+fn the_names_the_rows_put_in_a_folder_are_found_with_no_file_at_them() {
+    let f = fixture();
+    row(&f.store, &f.notes.join("Plan.md"), 0, false);
+    let closed = row(&f.store, &f.notes.join("Caf\u{e9}.md"), 0, false);
+    f.store.close(&closed.id).expect("close");
+    row(&f.store, &f.notes.join("Sub").join("Deeper.md"), 0, false);
+    row(&f.store, &f._dir.path().join("Elsewhere.md"), 0, false);
+
+    let mut names: Vec<String> = f
+        .store
+        .file_names_in(&f.notes)
+        .expect("names")
+        .into_iter()
+        .collect();
+    names.sort();
+
+    assert_eq!(names, ["Caf\u{e9}.md", "Plan.md"]);
 }
 
 #[test]
@@ -282,7 +441,7 @@ fn one_read_of_a_note_file_answers_its_state_and_its_bytes() {
     let path = f.notes.join("Note.md");
     std::fs::write(&path, "a\r\nb\r\n").expect("write");
     let encoding = TextEncoding::utf8();
-    let (state, bytes) = read_note_file(&path, encoding)
+    let (state, bytes) = read_note_file(&path, |_| encoding)
         .expect("read")
         .expect("file");
     assert_eq!(bytes, b"a\r\nb\r\n");
@@ -295,7 +454,7 @@ fn one_read_of_a_note_file_answers_its_state_and_its_bytes() {
         Some(state.disk.hash),
         read_disk_state(&path).expect("disk").map(|disk| disk.hash)
     );
-    assert!(read_note_file(&f.notes.join("missing.md"), encoding)
+    assert!(read_note_file(&f.notes.join("missing.md"), |_| encoding)
         .expect("read")
         .is_none());
     assert!(read_disk_state(&f.notes.join("missing.md"))

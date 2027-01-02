@@ -5,11 +5,14 @@
 //! written, and that every write that does happen is stamped first.
 
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 use jotra_core::hash::sha256_bytes;
 use jotra_core::notes::guard::{DiskState, SF_DATALESS};
+use jotra_core::text_encoding::TextEncoding;
+use jotra_storage::buffer_store::OpenFileEncodings;
 use jotra_storage::errors::StorageError;
-use jotra_storage::note_ops::{self, LinkRewrite, RewriteTarget};
+use jotra_storage::note_ops::{self, HoldingTab, LinkRewrite, RewriteTarget};
 use jotra_storage::notes_index::index_key;
 use tempfile::TempDir;
 
@@ -21,6 +24,42 @@ fn recorded(path: &Path) -> DiskState {
         hash: sha256_bytes(&bytes),
         size: metadata.len(),
         mtime: metadata.modified().ok(),
+    }
+}
+
+/// A tab holding the linking note, and what it was told was written there.
+struct Tab {
+    last_known: DiskState,
+    reads_in: Option<TextEncoding>,
+    told: Mutex<Vec<(Vec<u8>, TextEncoding)>>,
+}
+
+impl Tab {
+    /// A tab that last saw the file as `last_known` and names no encoding.
+    fn that_saw(last_known: DiskState) -> Self {
+        Self {
+            last_known,
+            reads_in: None,
+            told: Mutex::default(),
+        }
+    }
+
+    fn holding(&self) -> Option<HoldingTab<'_>> {
+        Some(HoldingTab {
+            last_known: Some(self.last_known),
+            encodings: self,
+        })
+    }
+}
+
+impl OpenFileEncodings for Tab {
+    fn encoding_of(&self, _file: &Path, _bytes: &[u8]) -> Option<TextEncoding> {
+        self.reads_in
+    }
+
+    fn wrote(&self, _file: &Path, bytes: &[u8], encoding: TextEncoding) {
+        let told = (bytes.to_vec(), encoding);
+        self.told.lock().expect("told").push(told);
     }
 }
 
@@ -107,7 +146,7 @@ fn a_rewrite_keeps_the_files_own_encoding() {
     let written = note_ops::rewrite_links_in_file(
         &path,
         &renaming(&target, "New note", &all),
-        Some(last_known),
+        Tab::that_saw(last_known).holding(),
         None,
         None,
         None,
@@ -119,6 +158,47 @@ fn a_rewrite_keeps_the_files_own_encoding() {
     assert_eq!(
         std::fs::read(&path).expect("read"),
         b"caf\xe9, see [[New note]]\n"
+    );
+}
+
+#[test]
+fn a_file_a_tab_holds_is_rewritten_in_the_encoding_the_tab_reads_it_in() {
+    let named = |label: &str| TextEncoding::from_label(label).expect("an encoding");
+    let before = named("windows-1251")
+        .encode("Привет! Встретимся завтра утром у метро. [[Old note]]\n")
+        .expect("Windows-1251 text")
+        .into_owned();
+    let (_root, path) = seeded("");
+    std::fs::write(&path, &before).expect("seed");
+    let (target, all) = folder(&path, "Old note");
+    let chosen = named("KOI8-R");
+    let tab = Tab {
+        reads_in: Some(chosen),
+        ..Tab::that_saw(recorded(&path))
+    };
+
+    let written = note_ops::rewrite_links_in_file(
+        &path,
+        &renaming(&target, "Заметка", &all),
+        tab.holding(),
+        None,
+        None,
+        None,
+        None,
+    )
+    .expect("the rewrite should land");
+
+    assert_eq!(written, LinkRewrite::Written);
+    let after = std::fs::read(&path).expect("read");
+    let shown = |bytes: &[u8]| chosen.decode(bytes).expect("KOI8-R text").into_owned();
+    assert_eq!(
+        shown(&after),
+        shown(&before).replace("[[Old note]]", "[[Заметка]]")
+    );
+    assert_eq!(
+        *tab.told.lock().expect("told"),
+        [(after, chosen)],
+        "the tab is told which encoding its file was written in"
     );
 }
 
@@ -223,7 +303,7 @@ fn a_file_changed_underneath_is_refused() {
     let error = note_ops::rewrite_links_in_file(
         &path,
         &renaming(&target, "New note", &all),
-        Some(last_known),
+        Tab::that_saw(last_known).holding(),
         None,
         None,
         None,
@@ -265,7 +345,7 @@ fn a_refused_rewrite_leaves_its_side_of_the_race_on_disk() {
     let error = note_ops::rewrite_links_in_file(
         &path,
         &renaming(&target, "New note", &all),
-        Some(last_known),
+        Tab::that_saw(last_known).holding(),
         None,
         None,
         None,
@@ -302,7 +382,7 @@ fn a_file_unchanged_since_jotra_read_it_is_rewritten() {
     let written = note_ops::rewrite_links_in_file(
         &path,
         &renaming(&target, "New note", &all),
-        Some(last_known),
+        Tab::that_saw(last_known).holding(),
         None,
         None,
         None,

@@ -1,5 +1,25 @@
 use super::*;
 
+use std::cell::RefCell;
+use std::sync::OnceLock;
+
+thread_local! {
+    /// The words this thread looked up corrections for.
+    static SEARCHED: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Called by each search for corrections, so a test can count them.
+pub(super) fn searched_on_this_thread(word: &str) {
+    SEARCHED.with_borrow_mut(|words| words.push(word.to_owned()));
+}
+
+/// What `check` finds in `text`, and the words it looked up corrections for.
+fn check_and_count(text: &str, config: &LintConfig) -> (Vec<LintResult>, Vec<String>) {
+    SEARCHED.take();
+    let results = check(text, config);
+    (results, SEARCHED.take())
+}
+
 /// Independently computes the UTF-16 range of `needle` in `text` (first
 /// occurrence). Uses `encode_utf16` so it can't share a bug with the code
 /// under test, which walks `char::len_utf16`.
@@ -237,31 +257,6 @@ fn results_are_sorted_by_start_offset() {
 }
 
 #[test]
-#[ignore = "timing probe; run with --release --ignored --nocapture"]
-fn timing_100kb_relint() {
-    // A ~100KB prose body with periodic misspellings.
-    let unit = "The quick brown fox jumps over the lazy dog. I recieve mail daily. ";
-    let mut text = String::with_capacity(110_000);
-    while text.len() < 100_000 {
-        text.push_str(unit);
-    }
-    let config = LintConfig::default();
-    // Warm the curated dictionary and any lazy statics.
-    let _ = check(&text, &config);
-    let start = std::time::Instant::now();
-    let runs = 5;
-    for _ in 0..runs {
-        let _ = check(&text, &config);
-    }
-    let per = start.elapsed() / runs;
-    println!(
-        "jotra-lint: warmed re-lint of {} bytes = {:?}/run",
-        text.len(),
-        per
-    );
-}
-
-#[test]
 fn dialect_from_str_maps_accepted_values_and_falls_back() {
     assert!(matches!(dialect_from_str("american"), Dialect::American));
     assert!(matches!(dialect_from_str("British"), Dialect::British));
@@ -372,14 +367,202 @@ fn harper_words_join_only_the_variants_they_are_listed_for() {
     );
 }
 
+/// The word of a `.dic` entry, without its flags.
+fn word_of(entry: &'static str) -> &'static str {
+    entry.split('/').next().unwrap_or(entry)
+}
+
+/// The words of Harper's list for `dialect`.
+fn harper_words(dialect: Dialect) -> impl Iterator<Item = &'static str> {
+    spelling::harper_entries(dialect).map(word_of)
+}
+
 #[test]
 fn every_harper_word_is_in_the_dictionary_of_its_variants() {
     for dialect in DIALECTS {
         let dictionary = spelling::dictionary(dialect).expect("bundled dictionary parses");
-        let words: Vec<&str> = spelling::harper_words(dialect).collect();
+        let words: Vec<&str> = harper_words(dialect).collect();
         assert!(words.len() > 20_000, "{dialect:?}: {}", words.len());
         let missing: Vec<&&str> = words.iter().filter(|w| !dictionary.check(w)).collect();
         assert!(missing.is_empty(), "{dialect:?}: {missing:?}");
+    }
+}
+
+/// The `.dic` file of each variant.
+const WORD_LISTS: [(Dialect, &str); 4] = [
+    (Dialect::American, include_str!("../dictionaries/en_US.dic")),
+    (
+        Dialect::British,
+        include_str!("../dictionaries/en_GB-ise.dic"),
+    ),
+    (Dialect::Canadian, include_str!("../dictionaries/en_CA.dic")),
+    (
+        Dialect::Australian,
+        include_str!("../dictionaries/en_AU.dic"),
+    ),
+];
+
+/// The entries of a `.dic` file flagged NOSUGGEST.
+fn marked_entries(list: &'static str) -> impl Iterator<Item = &'static str> {
+    list.lines()
+        .filter(|entry| matches!(entry.split_once('/'), Some((_, flags)) if flags.contains('!')))
+}
+
+/// The words any variant marks never to suggest, read from the files here so
+/// that the code under test has no part in it.
+struct Marked {
+    words: Vec<&'static str>,
+    /// The same entries with their endings.
+    dictionary: spellbook::Dictionary,
+}
+
+fn marked() -> &'static Marked {
+    static MARKED: OnceLock<Marked> = OnceLock::new();
+    MARKED.get_or_init(|| {
+        let mut entries: Vec<&str> = WORD_LISTS
+            .into_iter()
+            .flat_map(|(_, list)| marked_entries(list))
+            .collect();
+        entries.sort_unstable();
+        entries.dedup();
+        Marked {
+            words: entries.iter().map(|entry| word_of(entry)).collect(),
+            dictionary: spellbook::Dictionary::new(
+                include_str!("../dictionaries/en_US.aff"),
+                &format!("{}\n{}", entries.len(), entries.join("\n")),
+            )
+            .expect("the marked entries parse"),
+        }
+    })
+}
+
+/// True when `offered` is a marked word, or a split word with one in it.
+fn holds_a_marked_word(offered: &str) -> bool {
+    offered
+        .split([' ', '-'])
+        .any(|word| marked().dictionary.check(word))
+}
+
+/// What the edit step alone offers for `word`.
+fn offered_by_edits(dialect: Dialect, word: &str) -> Vec<String> {
+    let dictionary = spelling::dictionary(dialect).expect("bundled dictionary parses");
+    spelling::suggestions_for(dictionary, dialect, word, &mut 0)
+        .map(|suggestions| suggestions.offered)
+        .unwrap_or_default()
+}
+
+/// `word` with its first letter typed twice.
+fn with_first_letter_doubled(word: &str) -> String {
+    word.chars().take(1).chain(word.chars()).collect()
+}
+
+#[test]
+fn the_affix_files_declare_the_flag_the_marked_words_carry() {
+    let declared = format!("NOSUGGEST {}", spelling::NOSUGGEST_FLAG);
+    for aff in [
+        include_str!("../dictionaries/en_US.aff"),
+        include_str!("../dictionaries/en_GB-ise.aff"),
+        include_str!("../dictionaries/en_CA.aff"),
+        include_str!("../dictionaries/en_AU.aff"),
+    ] {
+        assert!(aff.lines().any(|line| line == declared));
+    }
+}
+
+#[test]
+fn a_surname_is_not_offered_a_marked_word() {
+    // The edit step has one candidate for Shetty, a marked word, and splits
+    // Coonan into a marked word and "an".
+    for surname in ["Shetty", "Coonan"] {
+        let text = format!("Ask {surname} first.");
+        for dialect in DIALECTS {
+            let results = check(&text, &config_for(dialect));
+            let lint = spelling_at(&results, &text, surname).expect("flagged");
+            let marked: Vec<&String> = lint
+                .suggestions
+                .iter()
+                .filter(|s| holds_a_marked_word(s))
+                .collect();
+            assert!(
+                marked.is_empty(),
+                "{dialect:?} offers {marked:?} for {surname}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_marked_word_is_never_offered_alone_or_in_a_split_word() {
+    for dialect in DIALECTS {
+        for word in &marked().words {
+            for unknown in [with_first_letter_doubled(word), format!("{word}lamp")] {
+                let offered = offered_by_edits(dialect, &unknown);
+                let marked: Vec<&String> =
+                    offered.iter().filter(|s| holds_a_marked_word(s)).collect();
+                assert!(
+                    marked.is_empty(),
+                    "{dialect:?} offers {marked:?} for {unknown}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn marked_words_are_spelled_right() {
+    for (dialect, list) in WORD_LISTS {
+        let dictionary = spelling::dictionary(dialect).expect("bundled dictionary parses");
+        let words: Vec<&str> = marked_entries(list).map(word_of).collect();
+        assert!(words.len() > 20, "{dialect:?}: {}", words.len());
+        for word in words {
+            assert!(dictionary.check(word), "{dialect:?} rejects {word}");
+            let results = check(&format!("They wrote {word} on it."), &config_for(dialect));
+            assert!(
+                results.iter().all(|r| r.kind != "Spelling"),
+                "{dialect:?} flags {word}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_word_as_near_a_marked_word_as_its_correction_is_not_confident() {
+    let text = "They cuoon it.";
+    let results = check(text, &LintConfig::default());
+    let lint = spelling_at(&results, text, "cuoon").expect("flagged");
+    assert_eq!(lint.suggestions, vec!["croon".to_string()]);
+    assert!(!lint.confident, "Fix all picks croon over a marked word");
+}
+
+/// Words of Harper's list whose letters hold a marked word by accident.
+const UNRELATED: [&str; 4] = [
+    "coonskin's",
+    "niggardliness's",
+    "sauerkraut's",
+    "twopence's",
+];
+
+#[test]
+fn harper_words_built_on_a_marked_word_are_spelled_right_and_never_offered() {
+    for dialect in DIALECTS {
+        let dictionary = spelling::dictionary(dialect).expect("bundled dictionary parses");
+        let built: Vec<&str> = harper_words(dialect)
+            .filter(|word| marked().words.iter().any(|m| word.contains(m)))
+            .filter(|word| !UNRELATED.contains(word))
+            .collect();
+        assert!(built.len() > 40, "{dialect:?}: {}", built.len());
+        for word in &built {
+            assert!(dictionary.check(word), "{dialect:?} rejects {word}");
+        }
+        let offered: Vec<&&str> = built
+            .iter()
+            .filter(|word| {
+                offered_by_edits(dialect, &with_first_letter_doubled(word))
+                    .iter()
+                    .any(|s| s == **word)
+            })
+            .collect();
+        assert!(offered.is_empty(), "{dialect:?} offers {offered:?}");
     }
 }
 
@@ -560,12 +743,22 @@ fn a_capitalised_word_whose_one_correction_is_a_name_is_not_confident() {
 }
 
 #[test]
-fn a_capitalised_word_whose_one_correction_is_a_word_stays_confident() {
+fn a_name_whose_one_correction_is_a_word_is_not_confident() {
+    let text = "Ask Hirsh today.";
+    let results = check(text, &LintConfig::default());
+    let lint = spelling_at(&results, text, "Hirsh").expect("flagged");
+    assert_eq!(lint.suggestions, vec!["Harsh".to_string()]);
+    assert!(!lint.confident, "Fix all turns Hirsh into Harsh");
+}
+
+#[test]
+fn a_capitalised_slip_is_not_confident() {
+    // Nothing tells a slip that starts a sentence from a name.
     let text = "Acheive it.";
     let results = check(text, &LintConfig::default());
     let lint = spelling_at(&results, text, "Acheive").expect("flagged");
     assert_eq!(lint.suggestions, vec!["Achieve".to_string()]);
-    assert!(lint.confident);
+    assert!(!lint.confident);
 }
 
 #[test]
@@ -645,6 +838,28 @@ fn repeated_word_lints_never_overlap() {
         .filter(|r| r.kind == "Repetition")
         .collect();
     assert_eq!(results.len(), 1, "{results:?}");
+}
+
+#[test]
+fn a_doubled_name_is_flagged_and_not_confident() {
+    let text = "Duran Duran played in Bora Bora.";
+    let results = check(text, &LintConfig::default());
+    for (name, once) in [("Duran Duran", "Duran"), ("Bora Bora", "Bora")] {
+        let (from, to) = utf16_range_of(text, name);
+        let lint = find_at(&results, from, to).expect("flagged");
+        assert_eq!(lint.kind, "Repetition");
+        assert_eq!(lint.suggestions, vec![once.to_string()]);
+        assert!(!lint.confident, "Fix all turns {name} into {once}");
+    }
+}
+
+#[test]
+fn a_word_repeated_in_lower_case_is_confident() {
+    for text in ["The the end.", "And and so on.", "So it it works."] {
+        let results = check(text, &LintConfig::default());
+        let lint = results.iter().find(|r| r.kind == "Repetition");
+        assert!(lint.expect("flagged").confident, "{text}");
+    }
 }
 
 #[test]
@@ -807,7 +1022,7 @@ fn a_an_is_flagged_through_check_and_is_confident() {
 }
 
 #[test]
-fn mechanical_rules_are_always_confident() {
+fn mechanical_rules_are_confident() {
     let text = "This is is a  test with a error and don;t stop .";
     let results = check(text, &LintConfig::default());
     let kinds: Vec<&str> = results.iter().map(|r| r.kind.as_str()).collect();
@@ -835,7 +1050,7 @@ fn ngram_search_runs_only_within_its_budget() {
     let mut spent = 0usize;
     let found = spelling::suggestions_for(dictionary, Dialect::American, "acheive", &mut spent)
         .expect("edit candidates");
-    assert_eq!(found, vec!["achieve".to_string()]);
+    assert_eq!(found.offered, vec!["achieve".to_string()]);
 
     // A word only the ngram search can correct waits for budget, uncached.
     let mut none_left = 0usize;
@@ -850,6 +1065,42 @@ fn ngram_search_runs_only_within_its_budget() {
     let found =
         spelling::suggestions_for(dictionary, Dialect::American, "embarasment", &mut one_left)
             .expect("ngram candidates");
-    assert_eq!(found[0], "embarrassment");
+    assert_eq!(found.offered[0], "embarrassment");
     assert_eq!(one_left, 0);
+}
+
+/// The longest word of the lists, and a variant that has it.
+fn longest_listed_word() -> (Dialect, &'static str) {
+    WORD_LISTS
+        .into_iter()
+        .flat_map(|(dialect, list)| {
+            list.lines()
+                .map(word_of)
+                .chain(harper_words(dialect))
+                .map(move |word| (dialect, word))
+        })
+        .max_by_key(|(_, word)| word.chars().count())
+        .expect("the lists hold words")
+}
+
+#[test]
+fn a_word_longer_than_two_listed_words_is_not_looked_up() {
+    // The longest mistake a correction undoes is a missed space, so the longest
+    // word worth looking up is the longest listed one written twice. The time a
+    // look-up takes grows faster than the word.
+    let (dialect, longest) = longest_listed_word();
+    let config = config_for(dialect);
+
+    let two = format!("{longest}{longest}");
+    let (results, searched) = check_and_count(&two, &config);
+    assert_eq!(searched, vec![two.clone()]);
+    let lint = spelling_at(&results, &two, &two).expect("flagged");
+    assert_eq!(lint.suggestions[0], format!("{longest} {longest}"));
+
+    for longer in [format!("{two}s"), "qzx".repeat(40)] {
+        let (results, searched) = check_and_count(&longer, &config);
+        let letters = longer.chars().count();
+        assert_eq!(searched.len(), 0, "{letters} letters are looked up");
+        assert!(results.is_empty(), "{letters} letters: {results:?}");
+    }
 }

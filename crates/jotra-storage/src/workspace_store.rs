@@ -19,10 +19,11 @@ use crate::paths::strip_verbatim_prefix;
 /// read is left out and counted in [`DirListing::unreadable`], so one bad
 /// entry never hides the rest of the folder.
 ///
-/// An entry's path is the canonical one without the Windows verbatim prefix
-/// ([`strip_verbatim_prefix`]), the spelling
-/// [`crate::notes_index::index_key`] keys the index by: the tree and the index
-/// name the same note.
+/// An entry's path, and the folder's own in [`DirListing::dir`], is the
+/// canonical one without the Windows verbatim prefix ([`strip_verbatim_prefix`]),
+/// the spelling [`crate::notes_index::index_key`] keys the index by: the tree and
+/// the index name the same note. An entry that is a link is listed under its own
+/// path and says it is one ([`WorkspaceEntry::is_link`]).
 pub fn list_dir(workspace_root: &Path, dir: &Path) -> StorageResult<DirListing> {
     list_entries(workspace_root, dir, is_ignored_name)
 }
@@ -103,14 +104,20 @@ fn list_entries(
             }),
         })
     });
-    Ok(collect_listing(&canonical_root, children, hides))
+    Ok(collect_listing(
+        &canonical_root,
+        &canonical_dir,
+        children,
+        hides,
+    ))
 }
 
-/// Describes each child the read handed over, leaving out the hidden ones and
-/// links that lead out of `canonical_root`, and counting the ones it could not
-/// read.
+/// Describes each child the read of `canonical_dir` handed over, leaving out
+/// the hidden ones and links that lead out of `canonical_root`, and counting
+/// the ones it could not read.
 fn collect_listing(
     canonical_root: &Path,
+    canonical_dir: &Path,
     children: impl Iterator<Item = io::Result<Child>>,
     hides: impl Fn(&str) -> bool,
 ) -> DirListing {
@@ -126,6 +133,7 @@ fn collect_listing(
         if hides(&child.name) {
             continue;
         }
+        let is_link = matches!(child.kind, Ok(ChildKind::Symlink));
         let is_dir = match child.kind {
             Ok(ChildKind::Dir) => true,
             Ok(ChildKind::File) => false,
@@ -145,16 +153,24 @@ fn collect_listing(
                 continue;
             }
         };
-        entries.push(WorkspaceEntry::new(
-            child.name,
-            strip_verbatim_prefix(child.path)
-                .to_string_lossy()
-                .into_owned(),
-            is_dir,
-        ));
+        let entry = WorkspaceEntry::new(child.name, listed_path(child.path), is_dir);
+        entries.push(match is_link {
+            true => entry.as_link(),
+            false => entry,
+        });
     }
 
-    DirListing::new(entries, unreadable).with_unreadable_names(unreadable_names)
+    DirListing::new(
+        listed_path(canonical_dir.to_path_buf()),
+        entries,
+        unreadable,
+    )
+    .with_unreadable_names(unreadable_names)
+}
+
+/// A path as a listing spells it.
+fn listed_path(path: PathBuf) -> String {
+    strip_verbatim_prefix(path).to_string_lossy().into_owned()
 }
 
 #[cfg(test)]
@@ -334,6 +350,80 @@ mod tests {
         assert!(result.is_err(), "symlink escape must be rejected");
     }
 
+    /// Whether the entry called `name` is listed as a link.
+    #[cfg(unix)]
+    fn is_link(listing: &DirListing, name: &str) -> bool {
+        listing
+            .entries
+            .iter()
+            .find(|entry| entry.name == name)
+            .unwrap_or_else(|| panic!("{name} is not listed"))
+            .is_link
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_is_listed_as_one_in_both_listings() {
+        use std::os::unix::fs::symlink;
+
+        let root = setup();
+        fs::write(root.path().join("real.md"), "text").unwrap();
+        fs::create_dir(root.path().join("docs")).unwrap();
+        symlink(root.path().join("real.md"), root.path().join("link.md")).unwrap();
+        symlink(root.path().join("docs"), root.path().join("linked docs")).unwrap();
+        symlink(root.path().join("gone.md"), root.path().join("broken.md")).unwrap();
+
+        for listing in [
+            list_dir(root.path(), root.path()).unwrap(),
+            list_notes_dir(root.path(), root.path()).unwrap(),
+        ] {
+            assert!(is_link(&listing, "link.md"));
+            assert!(is_link(&listing, "linked docs"));
+            assert!(is_link(&listing, "broken.md"));
+            assert!(!is_link(&listing, "real.md"));
+            assert!(!is_link(&listing, "docs"));
+        }
+    }
+
+    #[test]
+    fn a_listing_names_its_folder_as_its_entries_do() {
+        let root = setup();
+        let sub = root.path().join("sub");
+        fs::create_dir(&sub).unwrap();
+        fs::write(sub.join("a.md"), "").unwrap();
+
+        for listing in [
+            list_dir(root.path(), &sub).unwrap(),
+            list_notes_dir(root.path(), &sub).unwrap(),
+        ] {
+            let entry = Path::new(&listing.entries[0].path);
+            assert_eq!(Some(Path::new(&listing.dir)), entry.parent());
+            assert!(!listing.dir.starts_with(r"\\?\"), "{}", listing.dir);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_listed_through_a_link_names_the_folder_the_link_points_at() {
+        let root = setup();
+        let real = root.path().join("real");
+        fs::create_dir(&real).unwrap();
+        fs::write(real.join("a.md"), "").unwrap();
+        std::os::unix::fs::symlink(&real, root.path().join("link")).unwrap();
+
+        let listing = list_dir(root.path(), &root.path().join("link")).unwrap();
+
+        assert_eq!(
+            listing.dir,
+            real.canonicalize().unwrap().to_string_lossy(),
+            "the folder is spelled under the link"
+        );
+        assert_eq!(
+            Some(Path::new(&listing.dir)),
+            Path::new(&listing.entries[0].path).parent()
+        );
+    }
+
     fn child(name: &str, kind: io::Result<ChildKind>) -> io::Result<Child> {
         Ok(Child {
             name: name.to_string(),
@@ -355,7 +445,12 @@ mod tests {
             child("b.md", Ok(ChildKind::File)),
         ];
 
-        let listing = collect_listing(Path::new("/root"), children.into_iter(), |_| false);
+        let listing = collect_listing(
+            Path::new("/root"),
+            Path::new("/root"),
+            children.into_iter(),
+            |_| false,
+        );
 
         let names: Vec<&str> = listing.entries.iter().map(|e| e.name.as_str()).collect();
         assert_eq!(names, ["docs", "a.md", "b.md"]);
@@ -370,7 +465,12 @@ mod tests {
             child("note.md", Ok(ChildKind::File)),
         ];
 
-        let listing = collect_listing(Path::new("/root"), children.into_iter(), is_ignored_name);
+        let listing = collect_listing(
+            Path::new("/root"),
+            Path::new("/root"),
+            children.into_iter(),
+            is_ignored_name,
+        );
 
         let names: Vec<&str> = listing.entries.iter().map(|e| e.name.as_str()).collect();
         assert_eq!(names, ["note.md"]);

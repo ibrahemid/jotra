@@ -1,17 +1,30 @@
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
+use jotra_core::notes::containment::{self, lookup};
+use jotra_storage::atomic::CarriedMetadata;
+use jotra_storage::note_ops::TrashedFile;
 use jotra_storage::paths::strip_verbatim_prefix;
 
 use crate::poison::recover_poison;
+
+/// How long taking a blessing away waits for a file to say where its path
+/// leads. A closing tab waits for it.
+const RESOLVED_BLESSING_LIMIT: Duration = Duration::from_millis(250);
+
+/// How many trashed files an Undo is held for: as many as there are toasts on
+/// screen at once to ask for one.
+const TRASH_UNDOS_HELD: usize = 4;
 
 #[derive(Default, Debug)]
 struct Inner {
     pending_open: HashSet<String>,
     blessed_sources: HashSet<String>,
     rename_undo: Option<(String, RenameUndo)>,
-    trash_undo: Option<(String, TrashUndo)>,
+    /// Oldest first, at most [`TRASH_UNDOS_HELD`].
+    trash_undos: VecDeque<(String, TrashUndo)>,
 }
 
 /// What `Undo rename` may touch: the note's file as the rename left it, the
@@ -29,23 +42,26 @@ pub struct RenameUndo {
     pub updated: Vec<String>,
 }
 
-/// What the Undo after Move to Trash puts back: the note's path and the bytes
-/// its file held when it went.
+/// What the Undo after Move to Trash puts back: the file the system put in its
+/// trash, and what Jotra kept of it for when the trash will not give it back.
 ///
 /// Held here and handed to the webview only as a token, like [`RenameUndo`],
 /// so the undo writes the file Rust trashed and no path the webview names.
 #[derive(Clone, PartialEq, Eq)]
 pub struct TrashUndo {
-    /// Where the note was.
-    pub path: PathBuf,
-    /// What its file held.
-    pub bytes: Vec<u8>,
+    /// Where the file was, and what finds it in the trash.
+    pub trashed: TrashedFile,
+    /// What the file held, or `None` when it was not kept: only the file in
+    /// the trash brings it back then.
+    pub bytes: Option<Vec<u8>>,
+    /// What the file carried beside its bytes.
+    pub metadata: CarriedMetadata,
 }
 
 impl std::fmt::Debug for TrashUndo {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("TrashUndo")
-            .field("bytes", &self.bytes.len())
+            .field("bytes", &self.bytes.as_ref().map(Vec::len))
             .finish_non_exhaustive()
     }
 }
@@ -141,17 +157,39 @@ impl AuthorizedPaths {
         self.record_blessed_source(stored.to_string());
     }
 
-    /// Takes a source's blessing away, in both forms it may have been recorded
-    /// under: the stored path and its resolved one.
+    /// [`Self::revoke_blessed_sources`] of one path.
     pub fn revoke_blessed_source(&self, stored: &str) {
-        let resolved = canonicalize_for_authorization(Path::new(stored)).ok();
+        self.revoke_blessed_sources(&[stored.to_string()]);
+    }
+
+    /// Takes the blessing of every path in `stored` away, in both forms it may
+    /// have been recorded under: the stored path, and the one it leads to.
+    ///
+    /// The stored form, which is the one a save presents, goes at once. The
+    /// other goes for a file that says where its path leads before
+    /// [`RESOLVED_BLESSING_LIMIT`]: a share that stopped answering keeps no
+    /// closing tab waiting. Answers every path a blessing was taken from, for
+    /// the caller to give back what an open tab shows.
+    pub fn revoke_blessed_sources(&self, stored: &[String]) -> Vec<String> {
+        self.forget_blessed(stored.iter());
+        let led_to = lookup::ask_each(
+            stored.to_vec(),
+            Instant::now() + RESOLVED_BLESSING_LIMIT,
+            |path: String| canonicalize_for_authorization(Path::new(&path)).ok(),
+        );
+        self.forget_blessed(led_to.iter().flatten().flatten());
+        let mut taken = stored.to_vec();
+        taken.extend(led_to.into_iter().flatten().flatten());
+        taken
+    }
+
+    fn forget_blessed<'a>(&self, paths: impl Iterator<Item = &'a String>) {
         let mut guard = recover_poison(
             self.inner.lock(),
-            "security::authorized_paths::revoke_blessed_source",
+            "security::authorized_paths::forget_blessed",
         );
-        guard.blessed_sources.remove(stored);
-        if let Some(resolved) = resolved {
-            guard.blessed_sources.remove(&resolved);
+        for path in paths {
+            guard.blessed_sources.remove(path);
         }
     }
 
@@ -199,28 +237,35 @@ impl AuthorizedPaths {
         guard.rename_undo = None;
     }
 
-    /// Holds the one Move to Trash the Undo can put back, replacing any
-    /// earlier one, and answers the token the webview presents to undo it.
+    /// Holds a trashed file for its Undo and answers the token the webview
+    /// presents to undo it, letting go of the oldest one past
+    /// [`TRASH_UNDOS_HELD`]. `None` when the system has no randomness to mint
+    /// one with.
     pub fn hold_trash_undo(&self, undo: TrashUndo) -> Option<String> {
-        let token = mint_token();
+        let token = mint_token()?;
         let mut guard = recover_poison(
             self.inner.lock(),
             "security::authorized_paths::hold_trash_undo",
         );
-        guard.trash_undo = token.clone().map(|token| (token, undo));
-        token
+        guard.trash_undos.push_back((token.clone(), undo));
+        if guard.trash_undos.len() > TRASH_UNDOS_HELD {
+            guard.trash_undos.pop_front();
+        }
+        Some(token)
     }
 
-    /// Spends `token`: the trashed note it stands for, once.
+    /// Spends `token`: the trashed file it stands for, once. The others stay
+    /// held.
     pub fn take_trash_undo(&self, token: &str) -> Option<TrashUndo> {
         let mut guard = recover_poison(
             self.inner.lock(),
             "security::authorized_paths::take_trash_undo",
         );
-        match guard.trash_undo.as_ref() {
-            Some((held, _)) if held == token => guard.trash_undo.take().map(|(_, undo)| undo),
-            _ => None,
-        }
+        let at = guard
+            .trash_undos
+            .iter()
+            .position(|(held, _)| held == token)?;
+        guard.trash_undos.remove(at).map(|(_, undo)| undo)
     }
 
     pub fn pending_open_len(&self) -> usize {
@@ -261,7 +306,7 @@ pub fn paths_equal_for_authorization(a: &str, b: &str) -> bool {
 }
 
 pub fn canonicalize_for_authorization(path: &Path) -> std::io::Result<String> {
-    let canonical: PathBuf = std::fs::canonicalize(path)?;
+    let canonical: PathBuf = lookup::canonicalize(path)?;
     let stripped = strip_verbatim_prefix(canonical);
     stripped
         .into_os_string()
@@ -278,7 +323,7 @@ pub fn canonicalize_for_authorization(path: &Path) -> std::io::Result<String> {
 /// ([`strip_verbatim_prefix`]), so an authorized path and an indexed one are
 /// one spelling.
 pub fn canonicalize_root(path: &Path) -> std::io::Result<PathBuf> {
-    Ok(strip_verbatim_prefix(std::fs::canonicalize(path)?))
+    Ok(strip_verbatim_prefix(lookup::canonicalize(path)?))
 }
 
 /// [`jotra_core::notes::containment::resolve_for_containment`] in the spelling
@@ -290,7 +335,7 @@ pub fn canonicalize_root(path: &Path) -> std::io::Result<PathBuf> {
 /// the authorized-path stores are keyed by, so an authorized path and an
 /// indexed one stay one spelling.
 pub fn resolve_for_containment(path: &Path) -> Option<String> {
-    let resolved = jotra_core::notes::containment::resolve_for_containment(path)?;
+    let resolved = containment::resolve_for_containment(path)?;
     strip_verbatim_prefix(resolved)
         .into_os_string()
         .into_string()
@@ -385,6 +430,26 @@ mod tests {
         assert!(!auth.is_blessed_source(&canonical));
     }
 
+    #[cfg(debug_assertions)]
+    #[test]
+    fn a_source_that_does_not_answer_is_taken_away_with_the_others() {
+        let dir = TempDir::new().expect("tempdir");
+        let (silent, leads_to) = (make_file(&dir, "silent.txt"), make_file(&dir, "other.txt"));
+        let stored = dir.path().join("other.txt").to_string_lossy().into_owned();
+        let auth = AuthorizedPaths::new();
+        for path in [&silent, &stored, &leads_to] {
+            auth.record_blessed_source(path.clone());
+        }
+        let stopped = lookup::stop_answering(Path::new(&silent));
+
+        auth.revoke_blessed_sources(&[silent.clone(), stored.clone()]);
+
+        assert_eq!(stopped.waiting(), 1, "the file was asked about");
+        for path in [&silent, &stored, &leads_to] {
+            assert!(!auth.is_blessed_source(path), "{path}");
+        }
+    }
+
     fn undo(name: &str) -> RenameUndo {
         RenameUndo {
             renamed: PathBuf::from(format!("/notes/{name}.md")),
@@ -412,6 +477,59 @@ mod tests {
         assert_ne!(first, second);
         assert_eq!(auth.take_rename_undo(&first), None);
         assert_eq!(auth.take_rename_undo(&second), Some(undo("Second")));
+    }
+
+    fn trashed(name: &str) -> TrashUndo {
+        TrashUndo {
+            trashed: TrashedFile {
+                path: PathBuf::from(format!("/notes/{name}.md")),
+                place: None,
+                identity: None,
+            },
+            bytes: Some(b"what it held".to_vec()),
+            metadata: CarriedMetadata::default(),
+        }
+    }
+
+    #[test]
+    fn a_trash_undo_is_spent_once_and_only_with_its_token() {
+        let auth = AuthorizedPaths::new();
+        let first = auth.hold_trash_undo(trashed("First")).expect("a token");
+        let second = auth.hold_trash_undo(trashed("Second")).expect("a token");
+
+        assert_ne!(first, second);
+        assert_eq!(auth.take_trash_undo("not-the-token"), None);
+        assert_eq!(auth.take_trash_undo(&first), Some(trashed("First")));
+        assert_eq!(auth.take_trash_undo(&first), None);
+        assert_eq!(auth.take_trash_undo(&second), Some(trashed("Second")));
+    }
+
+    #[test]
+    fn the_oldest_trash_undo_is_let_go_past_the_last_four() {
+        let auth = AuthorizedPaths::new();
+        let tokens: Vec<String> = (1..=TRASH_UNDOS_HELD + 1)
+            .map(|n| {
+                auth.hold_trash_undo(trashed(&n.to_string()))
+                    .expect("a token")
+            })
+            .collect();
+
+        assert_eq!(auth.take_trash_undo(&tokens[0]), None);
+        for (n, token) in (2..).zip(&tokens[1..]) {
+            assert_eq!(
+                auth.take_trash_undo(token),
+                Some(trashed(&n.to_string())),
+                "the undo of file {n}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_held_trash_undo_prints_no_text_of_the_file() {
+        let printed = format!("{:?}", trashed("Secret"));
+
+        assert!(!printed.contains("Secret"), "{printed}");
+        assert!(printed.contains("12"), "{printed}");
     }
 
     #[test]

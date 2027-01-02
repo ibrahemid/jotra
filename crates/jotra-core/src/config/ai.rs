@@ -119,6 +119,13 @@ impl Default for AiConfig {
 }
 
 impl AiConfig {
+    /// Whether the key store may hold a key for `provider`. A local one has a
+    /// key there only once [`AiConfig::local_keys`] lists it; any other
+    /// account may.
+    pub fn may_hold_key(&self, provider: &str) -> bool {
+        !providers::is_local(provider) || self.local_keys.iter().any(|id| id == provider)
+    }
+
     /// Records whether a key is saved for `provider`, and answers whether that
     /// changed anything. Only a local provider is recorded.
     pub fn set_local_key(&mut self, provider: &str, saved: bool) -> bool {
@@ -139,14 +146,14 @@ impl AiConfig {
     }
 
     /// Where requests go: the provider table's base URL, or the typed one for
-    /// `custom` and for any id the table does not know. Nothing for the
-    /// on-device row, which has no address: a typed URL left in the file is
-    /// never reached through it.
+    /// `custom` only. Empty for the on-device row, which has no address, and
+    /// for an id the table does not list, which can be the name of another
+    /// key: a typed URL left in the file is never reached through either.
     pub fn effective_base_url(&self) -> String {
         match providers::provider(&self.provider) {
-            Some(row) if row.group == providers::ProviderGroup::OnDevice => String::new(),
-            Some(row) if !row.base_url.is_empty() => row.base_url.to_string(),
-            _ => self.base_url.clone(),
+            Some(row) if row.group == providers::ProviderGroup::Custom => self.base_url.clone(),
+            Some(row) => row.base_url.to_string(),
+            None => String::new(),
         }
     }
 
@@ -367,7 +374,7 @@ mod tests {
         assert!(!c.rewrite.enabled);
         assert!(!c.chat.enabled);
         assert!(c.chat.model.is_empty());
-        assert_eq!(c.effective_base_url(), "http://localhost:11434/v1");
+        assert_eq!(c.effective_base_url(), "http://127.0.0.1:11434/v1");
         assert_eq!(c.wire(), Wire::OpenAi);
     }
 
@@ -636,5 +643,19 @@ mod tests {
 
         assert!(c.set_local_key("jan", false));
         assert!(c.local_keys.is_empty());
+    }
+
+    #[test]
+    fn a_local_provider_may_hold_a_key_only_while_it_is_listed() {
+        let mut c = AiConfig::default();
+        for local in ["ollama", "lmstudio", "llamacpp", "jan"] {
+            assert!(!c.may_hold_key(local), "{local}");
+        }
+        c.local_keys = vec!["jan".to_string()];
+        assert!(c.may_hold_key("jan"));
+        assert!(!c.may_hold_key("ollama"));
+        for other in ["groq", "custom", "dictation.openai"] {
+            assert!(c.may_hold_key(other), "{other}");
+        }
     }
 }

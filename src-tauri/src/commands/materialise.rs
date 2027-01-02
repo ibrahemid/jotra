@@ -19,8 +19,9 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use jotra_core::notes::materialise::{DownloadOutcome, DOWNLOAD_TIMEOUT};
-use tauri::{AppHandle, Manager, State};
+use tauri::{AppHandle, Manager, Runtime};
 
+use crate::commands::offload::{run_blocking, ERR_COMMAND_STOPPED};
 use crate::events::{emit_event, JotraFrontendEvent, NoteDownloadState};
 use crate::poison::recover_poison;
 use crate::security::AuthorizedPaths;
@@ -224,14 +225,14 @@ fn emit_download(app: &AppHandle, path: &str, state: NoteDownloadState, message:
 /// `jotra://note-download` event. A second call for a path already downloading
 /// joins that download rather than starting another.
 #[tauri::command]
-pub fn materialise_note(
-    app: AppHandle,
-    state: State<'_, AppState>,
-    downloads: State<'_, MaterialiseState>,
-    path: String,
-) -> Result<(), String> {
-    let canonical = crate::commands::file::authorize_download(&state, &path)?;
-    materialise_note_inner(app, &downloads, canonical)
+pub async fn materialise_note(app: AppHandle, path: String) -> Result<(), String> {
+    let asked_by = app.clone();
+    run_blocking(app, ERR_COMMAND_STOPPED, move |state| {
+        let canonical = crate::commands::file::authorize_download(state, &path)?;
+        let downloads = asked_by.state::<MaterialiseState>();
+        materialise_note_inner(asked_by.clone(), &downloads, canonical)
+    })
+    .await
 }
 
 /// Claims `canonical` for a new download and hands its cancel flag to `spawn`,
@@ -337,12 +338,15 @@ fn spawn_download(app: AppHandle, canonical: String, cancel: Arc<AtomicBool>) {
 /// is also how the frontend gives the token up when the person dismisses a
 /// download that ended without the note: closing the pane or its tab.
 #[tauri::command]
-pub fn cancel_materialise_note(
-    state: State<'_, AppState>,
-    downloads: State<'_, MaterialiseState>,
+pub async fn cancel_materialise_note<R: Runtime>(
+    app: AppHandle<R>,
     path: String,
 ) -> Result<(), String> {
-    cancel_download(&state, &downloads, &path)
+    let asked_by = app.clone();
+    run_blocking(app, ERR_COMMAND_STOPPED, move |state| {
+        cancel_download(state, &asked_by.state::<MaterialiseState>(), &path)
+    })
+    .await
 }
 
 /// Stops the wait for `path` and gives its open authorization back.

@@ -21,6 +21,9 @@ vi.mock("../../services/tauri", () => ({
   dictationClearKey: h.dictationClearKey,
 }));
 vi.mock("../../lib/log", () => ({ logFailure: h.logFailure }));
+vi.mock("../../stores/global/config", () => ({
+  configStore: { config: () => ({ dictation: { provider: "groq", base_url: "https://api.groq.com/openai/v1" } }) },
+}));
 
 import {
   DICTATION_PROVIDERS,
@@ -283,7 +286,7 @@ describe("dictationSettingsStore", () => {
     const store = await freshStore();
     await store.refreshEndpoint();
     expect(await store.setKey("gsk_123")).toEqual({ is_set: true, memory_only: true });
-    expect(h.dictationSetKey).toHaveBeenCalledWith("gsk_123");
+    expect(h.dictationSetKey).toHaveBeenCalledWith("groq", "https://api.groq.com/openai/v1", "gsk_123");
     expect(store.endpoint()?.key).toEqual({ is_set: true, memory_only: true });
     await store.clearKey();
     expect(store.endpoint()?.key.is_set).toBe(false);

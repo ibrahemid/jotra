@@ -23,10 +23,12 @@
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, NaiveDateTime, Utc};
 use jotra_core::hash::Sha256Digest;
 use jotra_core::note_history::is_versionable;
-use jotra_core::notes::guard::{decide_save, is_not_downloaded, DiskState, SaveDecision};
+use jotra_core::notes::guard::{
+    decide_save, is_not_downloaded, metadata_matches_record, DiskState, SaveDecision,
+};
 use jotra_core::notes::line_ending::LineEnding;
 use jotra_core::notes::WriteOrigin;
 use tracing::warn;
@@ -185,14 +187,37 @@ pub struct HistoryKept {
     pub replaced: bool,
 }
 
-/// Binds [`history_hook`] to a store, for a caller that keeps versions.
+/// Binds [`history_hook`] to a store, for a caller about to write `target` that
+/// keeps versions, once the store knows the file by that path
+/// ([`follow_to_target`]).
 ///
-/// The two lines a caller writes are `let keep = versions.map(keep_versions);`
-/// and `keep.as_ref().map(|hook| hook as &dyn Fn(WriteCapture<'_>))`: the
-/// closure has to be owned by the caller for the write to borrow it.
-pub fn keep_versions(store: &NoteHistoryStore) -> impl Fn(WriteCapture<'_>) + '_ {
+/// The two lines a caller writes are
+/// `let keep = versions.map(|store| keep_versions(store, target));` and
+/// `keep.as_ref().map(|hook| hook as &dyn Fn(WriteCapture<'_>))`: the closure
+/// has to be owned by the caller for the write to borrow it.
+pub fn keep_versions<'a>(
+    store: &'a NoteHistoryStore,
+    target: &Path,
+) -> impl Fn(WriteCapture<'_>) + 'a {
+    follow_to_target(store, target);
     move |capture| {
         history_hook(store, capture);
+    }
+}
+
+/// Moves what the store holds of the file at `target` under a name it had before
+/// to that path, for a write about to replace the file.
+///
+/// The write puts a new file at the path, so the capture after it finds the note
+/// by the path alone; until then the file still has the identity the store
+/// knows.
+pub(crate) fn follow_to_target(store: &NoteHistoryStore, target: &Path) {
+    if let Err(error) = store.follow_rename(target) {
+        warn!(
+            note = %file_name_only(&target.to_string_lossy()),
+            %error,
+            "the versions this note kept under another name could not be moved to it"
+        );
     }
 }
 
@@ -313,7 +338,10 @@ pub fn write_note_guarded(
 
     let incoming = jotra_core::hash::sha256_bytes(req.bytes);
     let on_disk = match req.on_disk {
-        DiskRead::Fresh => read_disk_state(target)?,
+        DiskRead::Fresh => match record_that_stands(target, req.last_known, incoming) {
+            Some(record) => Some(record),
+            None => read_current(target)?.map(|(_, state)| state),
+        },
         DiskRead::Read(state) => state,
     };
     let decision = decide_save(req.last_known.as_ref(), on_disk.as_ref(), incoming);
@@ -339,6 +367,24 @@ pub fn write_note_guarded(
         )),
         _ => land(req, on_disk, incoming, before_write),
     }
+}
+
+/// What Jotra last saw `target` hold, while a stat of the file agrees that it
+/// still does ([`metadata_matches_record`]).
+///
+/// The decision is then made on the record and the file is read once, under
+/// the lock, where its bytes decide ([`land`]). `None` for a write of the
+/// recorded text itself, which the first read answers without preparing one.
+fn record_that_stands(
+    target: &Path,
+    last_known: Option<DiskState>,
+    incoming: Sha256Digest,
+) -> Option<DiskState> {
+    let record = last_known.filter(|record| record.hash != incoming)?;
+    let metadata = std::fs::metadata(target)
+        .ok()
+        .filter(|metadata| metadata.is_file())?;
+    metadata_matches_record(&record, metadata.len(), metadata.modified().ok()).then_some(record)
 }
 
 /// Lands a write the guard let through, unless the file moved on after the
@@ -515,6 +561,8 @@ fn same_text(first: Option<DiskState>, second: Option<DiskState>) -> bool {
 
 /// The bytes `path` holds now and their state, or `None` for no file.
 fn read_current(path: &Path) -> StorageResult<Option<(Vec<u8>, DiskState)>> {
+    #[cfg(test)]
+    tests::TARGET_READS.with(|reads| reads.set(reads.get() + 1));
     let bytes = match std::fs::read(path) {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -777,19 +825,88 @@ pub fn write_conflict_copy(
     now: DateTime<Utc>,
     before_write: BeforeWrite<'_>,
 ) -> StorageResult<PathBuf> {
+    write_conflict_copy_bytes(note_path, content.as_bytes(), now, before_write)
+}
+
+/// [`write_conflict_copy`] of a file's bytes as they are, in whatever encoding
+/// the program that wrote them used, and whether or not they are text.
+///
+/// # Errors
+///
+/// [`write_conflict_copy`]'s.
+pub fn write_conflict_copy_bytes(
+    note_path: &Path,
+    bytes: &[u8],
+    now: DateTime<Utc>,
+    before_write: BeforeWrite<'_>,
+) -> StorageResult<PathBuf> {
     write_beside(
         note_path,
-        content.as_bytes(),
+        bytes,
         before_write,
         |stem, now| jotra_core::notes::conflict_file_name(stem, "", now),
         now,
     )
 }
 
-/// Writes `content` beside `note_path` as a dated copy of text the
-/// unsaved-text journal was holding, and returns the path written.
+/// The dated conflict copy beside `note_path` holding exactly one of `texts`,
+/// when one is there.
 ///
-/// The relaunch counterpart of [`write_conflict_copy`]: same folder, same
+/// A save the guard stopped and an answer to a changed file both set a text
+/// aside this way, so the copy the second would write can be the one the first
+/// wrote. Only a copy of this note is looked at, and only one as long as one
+/// of `texts` is read. A copy whose bytes are not on this machine is passed
+/// over unread (ADR-028 §5).
+pub fn find_conflict_copy(note_path: &Path, texts: &[&[u8]]) -> Option<PathBuf> {
+    let note_name = note_path.file_name()?.to_string_lossy();
+    let (stem, extension) = jotra_core::notes::copy_name_parts(&note_name);
+    let mut copies: Vec<PathBuf> = std::fs::read_dir(note_path.parent()?)
+        .ok()?
+        .filter_map(Result::ok)
+        .filter(|entry| is_conflict_copy_of(&entry.file_name().to_string_lossy(), stem, extension))
+        .map(|entry| entry.path())
+        .collect();
+    copies.sort();
+    copies.into_iter().rev().find(|copy| {
+        std::fs::symlink_metadata(copy).is_ok_and(|metadata| {
+            metadata.is_file() && texts.iter().any(|text| text.len() as u64 == metadata.len())
+        }) && !is_not_downloaded(dataless_flags(copy))
+            && std::fs::read(copy).is_ok_and(|bytes| texts.contains(&bytes.as_slice()))
+    })
+}
+
+/// Whether `name` is one [`write_conflict_copy`] gives a copy of the note
+/// named `stem` and `extension`: the dated name, with the counter that keeps
+/// two copies of one second apart.
+fn is_conflict_copy_of(name: &str, stem: &str, extension: &str) -> bool {
+    let Some((stamp, after)) = name
+        .strip_prefix(stem)
+        .and_then(|rest| rest.strip_prefix(" (conflict "))
+        .and_then(|rest| rest.split_once(')'))
+    else {
+        return false;
+    };
+    let counter = if extension.is_empty() {
+        Some(after)
+    } else {
+        after
+            .strip_suffix(extension)
+            .and_then(|after| after.strip_suffix('.'))
+    };
+    NaiveDateTime::parse_from_str(stamp, "%Y-%m-%d %H.%M.%S").is_ok()
+        && counter.is_some_and(|counter| {
+            counter.is_empty()
+                || counter
+                    .strip_prefix('-')
+                    .is_some_and(|number| number.parse::<u64>().is_ok())
+        })
+}
+
+/// Writes `bytes` beside `note_path` as a dated copy of a text the note once
+/// held, and returns the path written: one the unsaved-text journal was
+/// holding, or a version, whose bytes stay in the encoding they were kept in.
+///
+/// The relaunch counterpart of [`write_conflict_copy_bytes`]: same folder, same
 /// dedupe, a name that says where the text came from
 /// ([`jotra_core::notes::recovered_file_name`]).
 ///
@@ -799,13 +916,13 @@ pub fn write_conflict_copy(
 /// beside, and [`StorageError::Io`] when the copy cannot be written.
 pub fn write_recovered_copy(
     note_path: &Path,
-    content: &str,
+    bytes: &[u8],
     now: DateTime<Utc>,
     before_write: BeforeWrite<'_>,
 ) -> StorageResult<PathBuf> {
     write_beside(
         note_path,
-        content.as_bytes(),
+        bytes,
         before_write,
         |stem, now| jotra_core::notes::recovered_file_name(stem, "", now),
         now,
@@ -826,21 +943,18 @@ fn write_beside(
         .ok_or_else(|| StorageError::Consistency {
             message: format!("{} has no folder to be written beside", note_path.display()),
         })?;
-    let stem = note_path
-        .file_stem()
-        .map(|stem| stem.to_string_lossy().into_owned())
+    let note_name = note_path
+        .file_name()
+        .map(|name| name.to_string_lossy())
         .unwrap_or_default();
-    let extension = note_path
-        .extension()
-        .map(|ext| ext.to_string_lossy().into_owned())
-        .unwrap_or_default();
+    let (stem, extension) = jotra_core::notes::copy_name_parts(&note_name);
 
-    let name_stem = name_stem(&stem, now);
+    let name_stem = name_stem(stem, now);
     let mut taken = taken_names(dir);
     // A name taken between the listing and the write is listed and the next
     // one tried; the bound is for a folder something keeps filling.
     for _ in 0..BESIDE_ATTEMPTS {
-        let name = jotra_core::notes::dedupe_file_name(&name_stem, &extension, &taken);
+        let name = jotra_core::notes::dedupe_file_name(&name_stem, extension, &taken);
         let target = dir.join(&name);
         match write_guarded_by_stamp(&target, bytes, before_write) {
             Ok(()) => return Ok(target),
@@ -924,7 +1038,13 @@ fn refusal_as_storage_error(target: &Path, error: AtomicWriteError) -> StorageEr
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::Cell;
     use std::time::Duration;
+
+    thread_local! {
+        /// How often this thread read the file a write is about.
+        pub(super) static TARGET_READS: Cell<usize> = const { Cell::new(0) };
+    }
 
     fn write_to<'a>(target: &'a Path, bytes: &'a [u8], lock: &'a WriteLock) -> GuardedWrite<'a> {
         let state = read_disk_state(target).expect("read");
@@ -1000,5 +1120,78 @@ mod tests {
             "{error}"
         );
         assert_eq!(std::fs::read(&target).expect("read"), b"another program\n");
+    }
+
+    /// Writes `bytes` to `target`, last changed at a time of one fine-grained
+    /// stamp, and answers what a look at the file records.
+    fn seed(target: &Path, bytes: &[u8]) -> DiskState {
+        std::fs::write(target, bytes).expect("seed");
+        std::fs::File::options()
+            .write(true)
+            .open(target)
+            .expect("open")
+            .set_modified(SystemTime::UNIX_EPOCH + Duration::new(1_700_000_000, 123_456_700))
+            .expect("set the time");
+        read_disk_state(target).expect("read").expect("a file")
+    }
+
+    /// A save of `bytes` over `target`, last seen as `last_known`, and how often
+    /// it read the file.
+    fn save_over(
+        target: &Path,
+        bytes: &[u8],
+        last_known: DiskState,
+    ) -> (StorageResult<WriteOutcome>, usize) {
+        TARGET_READS.set(0);
+        let outcome = write_note_guarded(
+            GuardedWrite {
+                target,
+                bytes,
+                last_known: Some(last_known),
+                on_disk: DiskRead::Fresh,
+                dataless: None,
+                origin: WriteOrigin::Editor,
+                on_conflict: ConflictPolicy::RefuseOnly,
+                history: None,
+                lock: None,
+            },
+            None,
+        );
+        (outcome, TARGET_READS.get())
+    }
+
+    #[test]
+    fn a_save_over_an_unchanged_file_reads_it_once() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let target = dir.path().join("Plan.md");
+        let last_known = seed(&target, b"before\n");
+
+        let (outcome, reads) = save_over(&target, b"after\n", last_known);
+
+        let found = outcome.expect("lands").found.expect("a file");
+        assert_eq!(found.hash, last_known.hash);
+        assert_eq!(reads, 1);
+        assert_eq!(std::fs::read(&target).expect("read"), b"after\n");
+    }
+
+    #[test]
+    fn a_change_a_stat_cannot_see_still_stops_the_save() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let target = dir.path().join("Plan.md");
+        let last_known = seed(&target, b"before\n");
+        let theirs = seed(&target, b"theirs\n");
+        assert_eq!(
+            (theirs.size, theirs.mtime),
+            (last_known.size, last_known.mtime)
+        );
+
+        let (outcome, _) = save_over(&target, b"after\n", last_known);
+
+        let error = outcome.expect_err("refused");
+        assert!(
+            matches!(error, StorageError::SourceChangedOnDisk { .. }),
+            "{error}"
+        );
+        assert_eq!(std::fs::read(&target).expect("read"), b"theirs\n");
     }
 }

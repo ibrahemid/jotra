@@ -3,14 +3,15 @@
 //! refused rather than written over.
 
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use jotra_core::config::FileExtension;
 use jotra_core::hash::digest_hex;
 use jotra_core::notes::host::{Capability, HostError, LastKnown, NoteHost};
 use jotra_core::notes::WriteOrigin;
 use jotra_core::write_review::{
-    ProposedChange, ReviewAnswer, ReviewUnavailable, WriteProposal, WriteReview,
+    Cancelled, ProposedChange, ReviewAnswer, ReviewUnavailable, WriteProposal, WriteReview,
 };
 use jotra_storage::note_host::NoteHostImpl;
 use tempfile::TempDir;
@@ -50,8 +51,8 @@ fn program() -> WriteOrigin {
     }
 }
 
-/// Answers every held write the same way, after running `meanwhile`, and
-/// keeps what it was shown.
+/// Answers every held write the same way, after running `meanwhile`, unless
+/// its program has given up by then, and keeps what it was shown.
 struct Person {
     answer: Result<ReviewAnswer, ReviewUnavailable>,
     meanwhile: Box<dyn Fn() + Send + Sync>,
@@ -73,9 +74,16 @@ impl Person {
 }
 
 impl WriteReview for Person {
-    fn review(&self, proposal: &WriteProposal) -> Result<ReviewAnswer, ReviewUnavailable> {
+    fn review(
+        &self,
+        proposal: &WriteProposal,
+        cancelled: Cancelled<'_>,
+    ) -> Result<ReviewAnswer, ReviewUnavailable> {
         self.shown.lock().expect("shown").push(proposal.clone());
         (self.meanwhile)();
+        if cancelled() {
+            return Err(ReviewUnavailable::Cancelled);
+        }
         self.answer
     }
 }
@@ -107,7 +115,7 @@ fn an_append_waits_for_apply_and_shows_what_it_would_change() {
     let person = Person::answering(Ok(ReviewAnswer::Apply));
 
     host(&fixture)
-        .with_review(Some(&person), "claude-code")
+        .with_review(Some(&person), "claude-code", &|| false)
         .append_note("Plan.md", "two", program())
         .expect("applied");
 
@@ -133,7 +141,7 @@ fn a_discarded_or_unanswered_write_leaves_the_file_as_it_was() {
 
     let discards = Person::answering(Ok(ReviewAnswer::Discard));
     let refused = host(&fixture)
-        .with_review(Some(&discards), "claude-code")
+        .with_review(Some(&discards), "claude-code", &|| false)
         .replace_in_note("Plan.md", "one", "uno", program());
     assert_eq!(
         refused.map(|_| ()),
@@ -155,7 +163,7 @@ fn a_discarded_or_unanswered_write_leaves_the_file_as_it_was() {
     ] {
         let person = Person::answering(answer);
         let refused = host(&fixture)
-            .with_review(Some(&person), "claude-code")
+            .with_review(Some(&person), "claude-code", &|| false)
             .write_note("Plan.md", "replaced\n", LastKnown::Overwrite, program());
         assert_eq!(
             refused.map(|_| ()),
@@ -166,6 +174,36 @@ fn a_discarded_or_unanswered_write_leaves_the_file_as_it_was() {
         );
     }
     assert_eq!(read(&file), "one\n");
+}
+
+#[test]
+fn a_program_that_gives_up_while_the_person_looks_gets_nothing_written() {
+    let fixture = fixture();
+    let file = fixture.notes.join("Plan.md");
+    std::fs::write(&file, "one\n").expect("seed");
+    let given_up = Arc::new(AtomicBool::new(false));
+    let gives_up = Arc::clone(&given_up);
+    let person = Person {
+        meanwhile: Box::new(move || gives_up.store(true, Ordering::SeqCst)),
+        ..Person::answering(Ok(ReviewAnswer::Apply))
+    };
+
+    let refused = host(&fixture)
+        .with_review(Some(&person), "claude-code", &|| {
+            given_up.load(Ordering::SeqCst)
+        })
+        .append_note("Plan.md", "two", program());
+
+    assert_eq!(
+        refused.map(|_| ()),
+        Err(HostError::ReviewUnavailable {
+            path: "Plan.md".to_string(),
+            reason: ReviewUnavailable::Cancelled,
+        })
+    );
+    assert_eq!(person.shown().len(), 1, "it is not shown again");
+    assert_eq!(read(&file), "one\n");
+    assert_eq!(files_in(&fixture.notes), ["Plan.md"]);
 }
 
 #[test]
@@ -182,7 +220,7 @@ fn a_file_that_changed_while_the_person_looked_is_refused_and_not_asked_again() 
     };
 
     let refused = host(&fixture)
-        .with_review(Some(&person), "claude-code")
+        .with_review(Some(&person), "claude-code", &|| false)
         .append_note("Plan.md", "two", program());
 
     assert!(
@@ -207,14 +245,14 @@ fn a_write_that_would_change_nothing_or_that_the_guard_refuses_asks_nobody() {
     let read_back = host.read_note("Plan.md").expect("read");
 
     host.with_permissions(host.permissions().clone())
-        .with_review(Some(&person), "claude-code")
+        .with_review(Some(&person), "claude-code", &|| false)
         .write_note("Plan.md", "one\n", LastKnown::LastSeen, program())
         .expect("nothing to change");
 
     let stale = jotra_core::hash::sha256_bytes(b"something else");
     let refused = host
         .with_permissions(host.permissions().clone())
-        .with_review(Some(&person), "claude-code")
+        .with_review(Some(&person), "claude-code", &|| false)
         .write_note("Plan.md", "two\n", LastKnown::Hash(stale), program());
     assert_eq!(
         refused.map(|_| ()),
@@ -244,7 +282,7 @@ fn a_write_over_a_file_changed_since_the_read_sets_nothing_beside_it() {
     let person = Person::answering(Err(ReviewUnavailable::NotRunning));
     let reviewed = host
         .with_permissions(host.permissions().clone())
-        .with_review(Some(&person), "claude-code");
+        .with_review(Some(&person), "claude-code", &|| false);
     let conflict = Err(HostError::Conflict {
         path: "Plan.md".to_string(),
         conflict_copy: None,
@@ -295,7 +333,7 @@ fn an_applied_write_over_a_file_that_changed_meanwhile_sets_nothing_beside_it() 
             }),
             ..Person::answering(Ok(ReviewAnswer::Apply))
         };
-        let reviewed = host(&fixture).with_review(Some(&person), "claude-code");
+        let reviewed = host(&fixture).with_review(Some(&person), "claude-code", &|| false);
 
         let refused = if replace {
             reviewed.replace_note(
@@ -335,7 +373,7 @@ fn an_applied_write_to_a_file_removed_meanwhile_does_not_bring_it_back() {
             meanwhile: Box::new(move || std::fs::remove_file(&removed).expect("remove")),
             ..Person::answering(Ok(ReviewAnswer::Apply))
         };
-        let reviewed = host(&fixture).with_review(Some(&person), "claude-code");
+        let reviewed = host(&fixture).with_review(Some(&person), "claude-code", &|| false);
 
         let refused = match verb {
             "write" => reviewed
@@ -373,7 +411,7 @@ fn a_new_file_and_a_rename_are_held_too() {
     let person = Person::answering(Ok(ReviewAnswer::Discard));
 
     let created = host(&fixture)
-        .with_review(Some(&person), "claude-code")
+        .with_review(Some(&person), "claude-code", &|| false)
         .create_note("Launch", "hello\n", program());
     assert!(
         matches!(created, Err(HostError::Discarded { .. })),
@@ -382,7 +420,7 @@ fn a_new_file_and_a_rename_are_held_too() {
     assert!(!fixture.notes.join("Launch.md").exists());
 
     let renamed = host(&fixture)
-        .with_review(Some(&person), "claude-code")
+        .with_review(Some(&person), "claude-code", &|| false)
         .rename_note("Plan.md", "Roadmap", program());
     assert!(
         matches!(renamed, Err(HostError::Discarded { .. })),
@@ -412,7 +450,7 @@ fn a_handle_with_no_reviewer_writes_without_asking() {
     let file = fixture.notes.join("Plan.md");
     std::fs::write(&file, "one\n").expect("seed");
     host(&fixture)
-        .with_review(None, "claude-code")
+        .with_review(None, "claude-code", &|| false)
         .append_note("Plan.md", "two", program())
         .expect("written");
     assert_eq!(read(&file), "one\ntwo\n");

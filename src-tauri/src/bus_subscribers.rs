@@ -6,7 +6,9 @@
 //! subscriber that took the store would wait on its own thread for good, with
 //! every later save behind it. So no subscriber takes the store or reaches
 //! anything that does; what an event needs done to the store is done by the
-//! code that emits it, under the lock it holds (ADR-043 §1).
+//! code that emits it, under the lock it holds (ADR-043 §1). The same goes for
+//! the open folder and its watch, whose locks are held while its change is
+//! announced.
 //!
 //! The application subscribes here and nowhere else, so a test can hang the
 //! same subscribers on a state it built, hold the store and emit every event
@@ -15,17 +17,20 @@
 use std::path::Path;
 
 use jotra_core::events::bus::{EventBus, JotraEvent};
+use jotra_storage::notes_index::NotesIndexStore;
+use jotra_storage::paths::file_name_only;
 use tauri::{AppHandle, Manager};
-use tracing::info;
+use tracing::{info, warn};
 
 use crate::events::{bus_bridge, emit_event, JotraFrontendEvent};
 use crate::state::AppState;
+use crate::watcher::folders::entries_of;
 
 /// What the subscribers reach the running application through.
 ///
 /// The application is the [`AppHandle`]; a test supplies a state of its own.
-/// No method may take the buffer store's lock, for the reason the module
-/// gives.
+/// No method may take the buffer store's lock, the open folder's or its
+/// watch's, for the reason the module gives.
 pub trait BusHost: Clone + Send + Sync + 'static {
     /// The state every subscriber acts on.
     fn app_state(&self) -> &AppState;
@@ -130,9 +135,9 @@ pub fn attach_bus_subscribers<H: BusHost>(host: &H) {
         });
     }
 
-    // Keep the notes index honest when the watcher saw more change than it
-    // listed (ADR-028 section 7). A file another program wrote is patched in
-    // ahead of the bridge instead (`bus_bridge::attach_bridge_behind_notes_index`).
+    // Keep the notes index honest when more changed than the watcher listed
+    // (ADR-028 section 7). A file another program wrote is patched in ahead of
+    // the bridge instead (`bus_bridge::attach_bridge_behind_notes_index`).
     {
         let state = host.app_state();
         let index = state.notes_index.clone();
@@ -140,20 +145,27 @@ pub fn attach_bus_subscribers<H: BusHost>(host: &H) {
         let reconcile_gate = state.notes_reconcile.clone();
         let host = host.clone();
         bus.subscribe(move |event| {
-            // More changed in one window than was worth listing, so the index
-            // walks the folder instead of patching a path. The root is read
-            // live rather than captured: moving the notes folder restarts the
-            // watcher, and the walk has to follow.
-            if let JotraEvent::NotesSwept { .. } = event {
-                let root_host = host.clone();
-                crate::spawn_notes_reconcile(
-                    index.clone(),
-                    cancel.clone(),
-                    reconcile_gate.clone(),
-                    move || root_host.app_state().notes_root(),
-                    host.app_state().event_bus.clone(),
-                );
+            // More changed in one window than was worth listing, or a folder
+            // came or went and nothing named the files in it, so the index
+            // walks the notes folder instead of patching a path.
+            let is_walk_due = match event {
+                JotraEvent::NotesSwept { .. } => true,
+                JotraEvent::NotesChanged { path, .. } => stands_for_files(&index, Path::new(path)),
+                _ => false,
+            };
+            if !is_walk_due {
+                return;
             }
+            // The root is read live rather than captured: moving the notes
+            // folder restarts the watcher, and the walk has to follow.
+            let root_host = host.clone();
+            crate::spawn_notes_reconcile(
+                index.clone(),
+                cancel.clone(),
+                reconcile_gate.clone(),
+                move || root_host.app_state().notes_root(),
+                host.app_state().event_bus.clone(),
+            );
         });
     }
 
@@ -169,4 +181,30 @@ pub fn attach_bus_subscribers<H: BusHost>(host: &H) {
             }
         });
     }
+}
+
+/// Whether a change at `path` is one to the files below it: there are entries
+/// there now, or the index holds files that were.
+///
+/// A folder that came or went is named by its own path alone. Both halves are
+/// asked because one swapped for another has files on either side. A folder
+/// closed to Jotra is not known to have lost any, and is named again when it
+/// opens.
+fn stands_for_files(index: &NotesIndexStore, path: &Path) -> bool {
+    let is_folder = std::fs::symlink_metadata(path).is_ok_and(|found| found.is_dir());
+    let holds_entries = match is_folder.then(|| entries_of(path)) {
+        Some(Ok(mut entries)) => entries.next().is_some(),
+        Some(Err(_)) => return false,
+        None => false,
+    };
+    holds_entries
+        || index.holds_files_in(path).unwrap_or_else(|error| {
+            warn!(
+                path = %file_name_only(&path.to_string_lossy()),
+                %error,
+                "the files below a changed path could not be looked up"
+            );
+            // The walk puts right whatever they were.
+            true
+        })
 }

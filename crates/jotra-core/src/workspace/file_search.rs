@@ -8,18 +8,23 @@
 //! temp directory. A caller holding absolute keys ranks the relative path and
 //! carries the key with it through [`rank_keyed_file_hits`].
 //!
-//! Scoring is a greedy, deterministic subsequence match. A query matches a path
-//! when its characters appear in order somewhere in the path, both sides
-//! compared in NFC and lowercased with the full Unicode mapping. A match inside
-//! the file name is scored on the file name alone and earns a large bonus, so
-//! `app/cfg.rs` beats `cfg/deep/other.rs` for `cfg`; only when the file name
-//! does not contain the query is the whole path scored.
+//! Scoring is a deterministic subsequence match. A query matches a path when its
+//! characters appear in order somewhere in the path, both sides folded as the
+//! text search folds them: in NFC and lowercase, Latin without its accents and
+//! Arabic without its harakat and letter variants. A match inside the file name
+//! is scored on the file name alone and earns a large bonus, so `app/cfg.rs`
+//! beats `cfg/deep/other.rs` for `cfg`; only when the file name does not contain
+//! the query is the whole path scored.
 //! Within whichever text is scored, matches score higher when they are
 //! consecutive or land on a word boundary (after `/`, `_`, `-`, `.`, or space)
-//! and when they start the text. Ties break toward the shorter path, then
+//! and when they start the text. The letters of a query often stand in a name
+//! in several ways, and the way that scores best counts, so `plan` is the word
+//! in `Project plan.md`. Ties break toward the shorter path, then
 //! lexicographically, so ranking is stable across runs and platforms.
 
 use serde::{Deserialize, Serialize};
+
+use crate::search::name_letters;
 
 /// A ranked workspace file-name match.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -45,70 +50,126 @@ const BASENAME_BONUS: i32 = 40;
 const GAP_PENALTY: i32 = 1;
 /// Penalty cap so a very long directory prefix cannot dominate the score.
 const MAX_GAP_PENALTY: i32 = 20;
+/// Penalty for a letter the name spells another way, such as `é` for `e` or `أ`
+/// for `ا`, so a name spelled as it was typed comes first.
+const SPELLING_PENALTY: i32 = 1;
+/// The score of a match that does not exist, far below any that does.
+const NO_MATCH: i32 = i32::MIN / 2;
 
 fn is_separator(c: char) -> bool {
     matches!(c, '/' | '\\' | '_' | '-' | '.' | ' ')
 }
 
-/// The characters `text` is compared as: NFC, then lowercased with the full
-/// Unicode mapping, so `Émile`, `émile` and a name macOS stored decomposed all
-/// compare equal. Folded as a whole string rather than char by char, because a
-/// lowercase mapping can turn one character into several. Plain ASCII, which
-/// most names are, skips the normalisation.
-fn fold_chars(text: &str) -> Vec<char> {
+/// A letter of a query or a name: as it is compared ([`name_letters`]), and as
+/// it was spelled.
+type Letter = (char, char);
+
+/// Reads the letters of `text` into `letters`. Plain ASCII, which most names
+/// are, has one spelling of each.
+fn read_letters(text: &str, letters: &mut Vec<Letter>) {
+    letters.clear();
     if text.is_ascii() {
-        return text.chars().map(|c| c.to_ascii_lowercase()).collect();
+        letters.extend(text.bytes().map(|byte| {
+            let letter = char::from(byte.to_ascii_lowercase());
+            (letter, letter)
+        }));
+    } else {
+        letters.extend(name_letters(text));
     }
-    crate::notes::links::name_key(text).chars().collect()
 }
 
-/// Greedy subsequence score of `query` (already folded by [`fold_chars`]) over
-/// `text`. Returns `None` when `query` is not a subsequence of `text`.
-/// Consecutive matches and matches on a word boundary score higher; gaps are
-/// penalized.
-fn greedy_score(query: &[char], text: &str) -> Option<i32> {
-    if query.is_empty() {
-        return None;
+/// Scores paths against one query, reusing its buffers from path to path.
+struct Scorer {
+    query: Vec<Letter>,
+    /// The letters of the text being scored.
+    text: Vec<Letter>,
+    /// The best score of the query's letters so far when the last of them
+    /// stands on each letter of the text.
+    ending_at: Vec<i32>,
+    /// `ending_at` for one letter more, while it is filled.
+    next: Vec<i32>,
+}
+
+impl Scorer {
+    /// A scorer for `query`, or `None` for a query with no letter in it.
+    fn new(query: &str) -> Option<Self> {
+        let mut letters = Vec::new();
+        read_letters(query, &mut letters);
+        letters.retain(|(letter, _)| !letter.is_whitespace());
+        (!letters.is_empty()).then(|| Self {
+            query: letters,
+            text: Vec::new(),
+            ending_at: Vec::new(),
+            next: Vec::new(),
+        })
     }
 
-    let chars = fold_chars(text);
-    let mut score = 0i32;
-    let mut qi = 0usize;
-    let mut prev_match: Option<usize> = None;
-
-    for (ci, &folded) in chars.iter().enumerate() {
-        if qi >= query.len() {
-            break;
+    /// Scores `path`, or returns `None` when it does not hold the query.
+    ///
+    /// A file-name match is preferred: it is scored on the file name alone with
+    /// a large bonus, so a name hit always outranks a directory-only hit.
+    fn score(&mut self, path: &str) -> Option<i32> {
+        if let Some(score) = self.best_match(basename(path)) {
+            return Some(score + BASENAME_BONUS);
         }
-        if folded != query[qi] {
-            continue;
+        self.best_match(path)
+    }
+
+    /// The score of the best way the query's letters stand in `text` in order,
+    /// or `None` when they do not.
+    fn best_match(&mut self, text: &str) -> Option<i32> {
+        read_letters(text, &mut self.text);
+        let mut wanted = self.query.iter().map(|&(letter, _)| letter).peekable();
+        for (letter, _) in &self.text {
+            wanted.next_if_eq(letter);
+        }
+        if wanted.peek().is_some() {
+            return None;
         }
 
-        score += 1;
-
-        if ci == 0 {
-            score += FIRST_CHAR_BONUS + BOUNDARY_BONUS;
-        } else if is_separator(chars[ci - 1]) {
-            score += BOUNDARY_BONUS;
-        }
-
-        if let Some(p) = prev_match {
-            if ci == p + 1 {
-                score += CONSECUTIVE_BONUS;
-            } else {
-                let gap = (ci - p - 1) as i32;
-                score -= (gap * GAP_PENALTY).min(MAX_GAP_PENALTY);
+        self.ending_at.clear();
+        for (index, &(letter, typed)) in self.query.iter().enumerate() {
+            // The best of the matches that leave a gap before this letter: with
+            // what the gap costs so far taken off, and before any cost.
+            let mut near = NO_MATCH;
+            let mut far = NO_MATCH;
+            self.next.clear();
+            for (at, &(found, spelled)) in self.text.iter().enumerate() {
+                if let Some(ended) = at.checked_sub(2).and_then(|end| self.ending_at.get(end)) {
+                    near = near.max(*ended) - GAP_PENALTY;
+                    far = far.max(*ended);
+                }
+                if found != letter {
+                    self.next.push(NO_MATCH);
+                    continue;
+                }
+                let before = match at.checked_sub(1).and_then(|end| self.ending_at.get(end)) {
+                    _ if index == 0 => 0,
+                    Some(ended) => (ended + CONSECUTIVE_BONUS)
+                        .max(near)
+                        .max(far - MAX_GAP_PENALTY),
+                    None => NO_MATCH,
+                };
+                let spelling = if spelled == typed {
+                    0
+                } else {
+                    SPELLING_PENALTY
+                };
+                self.next
+                    .push(before + 1 + place_bonus(&self.text, at) - spelling);
             }
+            std::mem::swap(&mut self.ending_at, &mut self.next);
         }
-
-        prev_match = Some(ci);
-        qi += 1;
+        self.ending_at.iter().copied().max()
     }
+}
 
-    if qi == query.len() {
-        Some(score)
-    } else {
-        None
+/// What a match on the letter at `at` of `text` earns for where it stands.
+fn place_bonus(text: &[Letter], at: usize) -> i32 {
+    match at.checked_sub(1) {
+        None => FIRST_CHAR_BONUS + BOUNDARY_BONUS,
+        Some(before) if is_separator(text[before].0) => BOUNDARY_BONUS,
+        Some(_) => 0,
     }
 }
 
@@ -124,28 +185,14 @@ fn basename(path: &str) -> &str {
 /// empty/blank or does not match. A path whose file-name segment also contains
 /// the query as a subsequence earns an additional [`BASENAME_BONUS`].
 pub fn subsequence_score(query: &str, path: &str) -> Option<i32> {
-    let q: Vec<char> = fold_chars(query.trim())
-        .into_iter()
-        .filter(|c| !c.is_whitespace())
-        .collect();
-    if q.is_empty() {
-        return None;
-    }
-
-    // Prefer a file-name match: score it on the file name alone with a large
-    // bonus so a name hit always outranks a directory-only hit. Fall back to the
-    // whole path only when the file name does not contain the query.
-    if let Some(name_score) = greedy_score(&q, basename(path)) {
-        return Some(name_score + BASENAME_BONUS);
-    }
-    greedy_score(&q, path)
+    Scorer::new(query)?.score(path)
 }
 
 /// Ranks `candidates` (`(path, name)` pairs) against `query`, returning the top
 /// `limit` matches sorted by score descending, then shorter path, then path
 /// lexicographically. An empty or blank query returns no matches. Candidates are
-/// borrowed and only matches allocate, so scanning a large index does not clone
-/// every non-matching path.
+/// borrowed and only the matches returned allocate, so scanning a large index
+/// does not clone its paths.
 pub fn rank_file_hits<'a, I>(query: &str, candidates: I, limit: usize) -> Vec<FileHit>
 where
     I: IntoIterator<Item = (&'a str, &'a str)>,
@@ -169,30 +216,55 @@ pub fn rank_keyed_file_hits<'a, I>(query: &str, candidates: I, limit: usize) -> 
 where
     I: IntoIterator<Item = (&'a str, &'a str, &'a str)>,
 {
-    let mut hits: Vec<(FileHit, &'a str)> = candidates
+    let Some(mut scorer) = Scorer::new(query) else {
+        return Vec::new();
+    };
+    let mut matches: Vec<Match<'a>> = candidates
         .into_iter()
         .filter_map(|(key, path, name)| {
-            subsequence_score(query, path).map(|score| {
-                (
-                    FileHit {
-                        path: key.to_string(),
-                        name: name.to_string(),
-                        score,
-                    },
-                    path,
-                )
+            let score = scorer.score(path)?;
+            Some(Match {
+                score,
+                path,
+                key,
+                name,
             })
         })
         .collect();
 
-    hits.sort_by(|(a, a_path), (b, b_path)| {
+    // A short query matches most of a large index, and only the hits returned
+    // need an order.
+    if matches.len() > limit {
+        matches.select_nth_unstable_by(limit, Match::in_order);
+        matches.truncate(limit);
+    }
+    matches.sort_unstable_by(Match::in_order);
+    matches
+        .into_iter()
+        .map(|found| FileHit {
+            path: found.key.to_string(),
+            name: found.name.to_string(),
+            score: found.score,
+        })
+        .collect()
+}
+
+/// A candidate the query matches.
+struct Match<'a> {
+    score: i32,
+    path: &'a str,
+    key: &'a str,
+    name: &'a str,
+}
+
+impl Match<'_> {
+    /// Best score first, then the shorter path, then path order.
+    fn in_order(a: &Self, b: &Self) -> std::cmp::Ordering {
         b.score
             .cmp(&a.score)
-            .then_with(|| a_path.len().cmp(&b_path.len()))
-            .then_with(|| a_path.cmp(b_path))
-    });
-    hits.truncate(limit);
-    hits.into_iter().map(|(hit, _)| hit).collect()
+            .then_with(|| a.path.len().cmp(&b.path.len()))
+            .then_with(|| (a.path, a.key).cmp(&(b.path, b.key)))
+    }
 }
 
 #[cfg(test)]
@@ -343,6 +415,60 @@ mod tests {
     #[test]
     fn ranking_empty_query_returns_nothing() {
         assert!(rank("", &[("main.rs", "main.rs")], 10).is_empty());
+    }
+
+    #[test]
+    fn a_name_is_found_without_its_accents_or_hamza() {
+        for (query, path) in [
+            ("resume", "Résumé.md"),
+            ("RÉSUMÉ", "resume.md"),
+            ("resume", "Re\u{301}sume\u{301}.md"),
+            ("resume", "cafés/Résumé.md"),
+            ("cafes", "cafés/other.md"),
+            ("احمد", "أحمد.md"),
+            ("أحمد", "احمد.md"),
+            ("ملاحظه", "مُلاحَظة.md"),
+            ("موسي", "موسى.md"),
+        ] {
+            assert!(
+                subsequence_score(query, path).is_some(),
+                "{query} in {path}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_name_spelled_as_it_was_typed_comes_first() {
+        let latin = [("Resume.md", "Resume.md"), ("Résumé.md", "Résumé.md")];
+        assert_eq!(rank("résumé", &latin, 10)[0].path, "Résumé.md");
+        assert_eq!(rank("resume", &latin, 10)[0].path, "Resume.md");
+
+        let arabic = [("احمد.md", "احمد.md"), ("أحمد.md", "أحمد.md")];
+        assert_eq!(rank("أحمد", &arabic, 10)[0].path, "أحمد.md");
+        assert_eq!(rank("احمد", &arabic, 10)[0].path, "احمد.md");
+    }
+
+    #[test]
+    fn a_word_of_a_name_comes_before_the_middle_of_one() {
+        let names = [
+            ("Airplane.md", "Airplane.md"),
+            ("Project plan.md", "Project plan.md"),
+            ("Plan.md", "Plan.md"),
+        ];
+        let ranked: Vec<String> = rank("plan", &names, 10)
+            .into_iter()
+            .map(|hit| hit.path)
+            .collect();
+        assert_eq!(ranked, vec!["Plan.md", "Project plan.md", "Airplane.md"]);
+    }
+
+    /// The first letter fits once and a later one twice: the second place is
+    /// the word, the first is not.
+    #[test]
+    fn every_letter_is_taken_where_the_match_scores_best() {
+        let twice = subsequence_score("xbar", "x abr bar.md").unwrap();
+        let once = subsequence_score("xbar", "x ooo bar.md").unwrap();
+        assert_eq!(twice, once);
     }
 
     #[test]

@@ -7,6 +7,9 @@
 
 use std::path::{Path, PathBuf};
 
+use jotra_core::config::FileExtension;
+use jotra_core::notes::host::{Capability, NoteHost};
+use jotra_storage::note_host::NoteHostImpl;
 use jotra_storage::notes_index::{self, NotesIndexStore};
 use jotra_storage::workspace_store;
 use tempfile::TempDir;
@@ -82,6 +85,45 @@ fn the_tree_shows_every_file_the_index_holds_and_none_it_skips() {
         held,
         "the tree hides what the index skips by name, and nothing else"
     );
+}
+
+/// On a disk with no room for a file's attributes a Mac writes them to
+/// `._Plan.md` beside `Plan.md`. The tree, the index and a connected program
+/// all leave that file out, and none of them leaves out a name that only starts
+/// with a dot or an underscore.
+#[test]
+fn the_file_a_mac_writes_beside_a_note_on_exfat_is_listed_nowhere() {
+    let (_dir, root, index) = walked(&[
+        ".hidden.md",
+        "._Plan.md",
+        "Plan.md",
+        "Projects/._Launch.md",
+        "Projects/Launch.md",
+        "_draft.md",
+    ]);
+    let mut kept: Vec<String> = [".hidden.md", "Plan.md", "Projects/Launch.md", "_draft.md"]
+        .iter()
+        .map(|file| notes_index::index_key(&root.join(file)))
+        .collect();
+    kept.sort();
+
+    assert_eq!(every_listed_file(&root), kept, "the tree");
+    assert_eq!(index.note_paths().expect("index rows"), kept, "the index");
+
+    let program = NoteHostImpl::open(
+        &root,
+        None,
+        [Capability::ListNotes].into_iter().collect(),
+        FileExtension::Md,
+    )
+    .expect("open the folder for a program");
+    let named: Vec<String> = program
+        .list_notes(None, None, 10)
+        .expect("list")
+        .into_iter()
+        .map(|note| note.name)
+        .collect();
+    assert_eq!(named, [".hidden", "Plan", "Launch", "_draft"]);
 }
 
 #[test]

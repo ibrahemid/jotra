@@ -10,7 +10,10 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 pub mod callout;
+mod direction;
+mod prices;
 
+use direction::{CalloutEdge, Direction};
 use pulldown_cmark::{
     html, CodeBlockKind, CowStr, Event, HeadingLevel, Options, Parser, Tag, TagEnd,
 };
@@ -155,7 +158,8 @@ enum Source {
     Untrusted,
 }
 
-/// Jotra's GFM option set, plus math for text the user authored.
+/// Jotra's GFM option set, plus math for text the user authored. What a `$`
+/// in front of a digit is, `prices` decides.
 fn options(source: Source) -> Options {
     let base = Options::ENABLE_TABLES
         | Options::ENABLE_STRIKETHROUGH
@@ -302,11 +306,14 @@ pub fn render_markdown_fragment(text: &str) -> MarkdownFragment {
 /// outside code become a section holding that note, or that one heading of it,
 /// rendered by this same function. `![[img.png]]` stays an image either way.
 ///
-/// Callouts need no resolver and render the same for every caller.
+/// Callouts need no resolver and render the same for every caller. So does the
+/// `dir` on a block whose words run right to left, and on a left-to-right one
+/// inside of it, and so do prices: a `$` with a digit behind it ends no formula.
 ///
 /// Without any of the three the output is byte-identical to what the crate has
-/// always produced for a document that carries no callout, which is what keeps
-/// the site demo and the app in step.
+/// always produced for a document that carries no callout, no word that runs
+/// right to left and no such `$`, which is what keeps the site demo and the app
+/// in step.
 pub fn render_markdown_fragment_with(
     text: &str,
     asset_url: Option<AssetResolver<'_>>,
@@ -368,7 +375,8 @@ fn render_fragment(
         } if block_is_blank(raw) => body,
         _ => text,
     };
-    let parser = Parser::new_ext(body, options(source));
+    let body = prices::escape(body, options(source));
+    let parser = Parser::new_ext(&body, options(source));
     let mut events: Vec<Event> = Vec::new();
     let mut has_mermaid = false;
     let mut has_math = false;
@@ -499,9 +507,10 @@ fn render_fragment(
     }
     flush_inline(&mut pending, &mut events, &mut sections, &scan);
     let events = lift_sections(events, &sections);
-    let events = wrap_callouts(events);
+    let (events, callouts) = wrap_callouts(events);
+    let directions = direction::of_blocks(&events, &callouts);
     let mut html_out = String::with_capacity(body.len() * 3 / 2);
-    html::push_html(&mut html_out, events.into_iter());
+    direction::push_html(&mut html_out, events, &directions);
     MarkdownFragment {
         html: html_out,
         has_mermaid,
@@ -934,12 +943,15 @@ fn lift_sections<'a>(events: Vec<Event<'a>>, sections: &[usize]) -> Vec<Event<'a
 /// a table, a math span or a mermaid fence inside a callout renders through
 /// the same events it would anywhere else, and a callout nested in a list or
 /// in another blockquote is found by the same rule as one at the top level.
-fn wrap_callouts(events: Vec<Event<'_>>) -> Vec<Event<'_>> {
+///
+/// The second list has the ends of each callout, by their place in the first.
+fn wrap_callouts(events: Vec<Event<'_>>) -> (Vec<Event<'_>>, Vec<(usize, CalloutEdge)>) {
+    let mut edges = Vec::new();
     if !events
         .iter()
         .any(|event| matches!(event, Event::Start(Tag::BlockQuote(_))))
     {
-        return events;
+        return (events, edges);
     }
     let mut out: Vec<Event> = Vec::with_capacity(events.len());
     // One entry per open blockquote: true when it is a callout, so the right
@@ -949,19 +961,21 @@ fn wrap_callouts(events: Vec<Event<'_>>) -> Vec<Event<'_>> {
     while index < events.len() {
         match &events[index] {
             Event::Start(Tag::BlockQuote(_)) => {
-                let Some((callout, consumed, title)) = header_at(&events, index) else {
+                let Some(header) = header_at(&events, index) else {
                     open.push(false);
                     out.push(events[index].clone());
                     index += 1;
                     continue;
                 };
                 open.push(true);
+                edges.push((out.len(), CalloutEdge::Opens(header.direction)));
                 out.push(Event::Html(CowStr::from(callout::open_html_with_title(
-                    &callout, &title,
+                    &header.callout,
+                    &header.title,
                 ))));
                 // Past the blockquote start, the paragraph the header opened
                 // and the events its line was reported as.
-                index += 2 + consumed;
+                index += 2 + header.consumed;
                 match events.get(index) {
                     // The header's line ran on into the body, which keeps the
                     // paragraph it was written in.
@@ -977,7 +991,10 @@ fn wrap_callouts(events: Vec<Event<'_>>) -> Vec<Event<'_>> {
             }
             Event::End(TagEnd::BlockQuote(_)) => {
                 match open.pop() {
-                    Some(true) => out.push(Event::Html(CowStr::from(callout::close_html()))),
+                    Some(true) => {
+                        edges.push((out.len(), CalloutEdge::Closes));
+                        out.push(Event::Html(CowStr::from(callout::close_html())));
+                    }
                     _ => out.push(events[index].clone()),
                 }
                 index += 1;
@@ -988,11 +1005,22 @@ fn wrap_callouts(events: Vec<Event<'_>>) -> Vec<Event<'_>> {
             }
         }
     }
-    out
+    (out, edges)
 }
 
-/// The callout the blockquote starting at `index` opens, how many events its
-/// header line was reported as, and the markup of its title.
+/// The line a callout opens with.
+struct CalloutHeader {
+    callout: callout::Callout,
+    /// How many events the line was reported as.
+    consumed: usize,
+    /// The markup of the title.
+    title: String,
+    /// The side of the first word of a title the user wrote. `None` for one
+    /// without words, and for a callout that shows its type's own name.
+    direction: Option<Direction>,
+}
+
+/// The header of the callout the blockquote starting at `index` opens.
 ///
 /// The line arrives as several text events, because `[` opens a link
 /// reference the parser reports separately, so the run of them is joined
@@ -1001,7 +1029,7 @@ fn wrap_callouts(events: Vec<Event<'_>>) -> Vec<Event<'_>> {
 /// resolved — and it is serialised as it stands rather than dropped into the
 /// body. Only the text of a first paragraph counts: a blockquote whose first
 /// block is a list or a fence carries no header, whatever it says.
-fn header_at(events: &[Event<'_>], index: usize) -> Option<(callout::Callout, usize, String)> {
+fn header_at(events: &[Event<'_>], index: usize) -> Option<CalloutHeader> {
     match events.get(index + 1) {
         Some(Event::Start(Tag::Paragraph)) => {}
         _ => return None,
@@ -1022,20 +1050,22 @@ fn header_at(events: &[Event<'_>], index: usize) -> Option<(callout::Callout, us
     ) {
         consumed += 1;
     }
+    let markup = &events[index + 2 + texts..index + 2 + consumed];
+    let direction = direction::of_text(&callout.trailing).or_else(|| direction::of_inline(markup));
     let mut title = escape_text(&callout.trailing);
-    html::push_html(
-        &mut title,
-        events[index + 2 + texts..index + 2 + consumed]
-            .iter()
-            .cloned(),
-    );
+    html::push_html(&mut title, markup.iter().cloned());
     let title = title.trim_end().to_string();
     let title = if title.is_empty() {
         escape_text(&callout.title)
     } else {
         title
     };
-    Some((callout, consumed, title))
+    Some(CalloutHeader {
+        callout,
+        consumed,
+        title,
+        direction,
+    })
 }
 
 /// Escape a value going into a double-quoted HTML attribute.

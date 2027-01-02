@@ -1,24 +1,37 @@
 use std::borrow::Cow;
-use std::path::Path;
-use std::time::{Instant, UNIX_EPOCH};
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use crate::commands::note_index::{announce_indexed, holds_own_write, index_copy};
+use crate::commands::first_run::name_files_left;
+use crate::commands::note_index::{announce_indexed, announce_saved, index_copy};
+use crate::commands::notes::{free_minted_stem, note_name};
 use crate::commands::offload::{note_ticket, run_blocking, run_in_turn, ERR_COMMAND_STOPPED};
+use crate::commands::pending_reindex::reindex_waited_for;
 use crate::fts_scheduler::{PollOutcome, FTS_REINDEX_DEBOUNCE};
 use crate::poison::recover_poison;
 use crate::state::AppState;
+use crate::watcher::open_files::OpenNotes;
 use jotra_core::buffer::document::{BufferDocument, BufferStatus, ViewFeature};
 use jotra_core::buffer::manager::BufferManager;
-use jotra_core::notes::guard::is_not_downloaded;
+use jotra_core::events::bus::EventBus;
+use jotra_core::notes::containment::lookup;
+use jotra_core::notes::guard::{is_not_downloaded, DiskState};
 use jotra_core::notes::line_ending::LineEnding;
+use jotra_core::notes::links::name_key;
 use jotra_core::notes::reload::{apply_choice, Action, ChangeChoice, Side};
+use jotra_core::notes::{is_minted_stem, WriteOrigin};
 use jotra_core::recovery::{journal_step, JournalStep, SaveLanding};
-use jotra_core::serial::Turn;
-use jotra_core::text_encoding::TextEncoding;
+use jotra_core::serial::{Ticket, Turn};
+use jotra_core::text_encoding::{decode_file_in, KnownEncoding, NotInEncoding, TextEncoding};
 use jotra_core::watcher::pending::HoldAnswer;
 use jotra_storage::buffer_store::{dataless_flags, BufferStore, NoteFileState, SourceWrite};
 use jotra_storage::errors::StorageError;
-use jotra_storage::guarded::write_conflict_copy;
+use jotra_storage::guarded::{
+    find_conflict_copy, keep_versions, write_conflict_copy, write_conflict_copy_bytes,
+    write_note_guarded, ConflictPolicy, DiskRead, GuardedWrite, WriteCapture,
+};
+use jotra_storage::write_lock::WriteLock;
 use serde::Serialize;
 use tauri::{AppHandle, Manager, Runtime, State};
 
@@ -68,6 +81,10 @@ pub(crate) fn keep_what_was_seen(state: &AppState, path: &Path, bytes: &[u8]) {
 /// code stays free to say whatever a log needs
 /// (`ERR_UNAUTHORIZED_PATH` in [`crate::commands::file`] is the same shape).
 pub const ERR_FILE_CHANGED_ON_DISK: &str = "ERR_FILE_CHANGED_ON_DISK";
+
+/// The code in its place when the text the save carried could not be set aside
+/// beside the file either, so there is no copy to tell the person of.
+pub const ERR_FILE_CHANGED_NO_COPY: &str = "ERR_FILE_CHANGED_NO_COPY";
 
 /// Code a save carries when the file's bytes are not on this machine yet.
 pub const ERR_FILE_NOT_DOWNLOADED: &str = "ERR_FILE_NOT_DOWNLOADED";
@@ -271,6 +288,10 @@ pub enum CreateDecision {
 /// title always mints. Callers must flush any pending autosave first: that
 /// save is what attaches the file, so an unflushed keystroke leaves the row
 /// looking reusable.
+///
+/// An untitled note is called what its file will be, a minted name no file of
+/// the notes folder has on its row and no other tab shows
+/// ([`free_minted_stem`]). The dated name is Today's File's alone (ADR-041 §2).
 pub fn decide_create_buffer(
     store: &BufferStore,
     mgr: &mut BufferManager,
@@ -284,7 +305,17 @@ pub fn decide_create_buffer(
             return Ok(CreateDecision::Reuse(existing));
         }
     }
-    let doc = mgr.create_buffer(title).map_err(|e| e.to_string())?;
+    let title = match title {
+        Some(title) => title,
+        None => {
+            let in_use = match store.notes_root() {
+                Some(folder) => store.file_names_in(folder).map_err(|e| e.to_string())?,
+                None => HashSet::new(),
+            };
+            free_minted_stem(store, in_use)?
+        }
+    };
+    let doc = mgr.create_buffer(Some(title)).map_err(|e| e.to_string())?;
     Ok(CreateDecision::Create(doc))
 }
 
@@ -352,8 +383,13 @@ pub fn save_buffer_content_inner(
     id: &str,
     content: &str,
 ) -> Result<Option<String>, String> {
+    let handovers = state.lock_store().handovers(id);
     let turn = state.buffer_writes.turn(id);
-    save_in_turn(state, &turn, content)
+    let asked = TabWrite {
+        turn: &turn,
+        handovers: Some(handovers),
+    };
+    write_note_source(state, asked, content, RemovedFile::Refuse)
 }
 
 /// [`save_buffer_content_inner`] for a caller already holding the note's turn.
@@ -362,7 +398,69 @@ pub fn save_in_turn(
     turn: &Turn,
     content: &str,
 ) -> Result<Option<String>, String> {
-    write_note_source(state, turn, content, RemovedFile::Refuse)
+    let asked = TabWrite::asked_now(state, turn);
+    write_note_source(state, asked, content, RemovedFile::Refuse)
+}
+
+/// [`save_in_turn`] for text that did not come from the tab, which a card of the
+/// chat puts in its file: text the tab holds unsaved stays in the journal.
+pub(crate) fn write_through_tab(
+    state: &AppState,
+    turn: &Turn,
+    content: &str,
+) -> Result<Option<String>, String> {
+    let asked = TabWrite {
+        turn,
+        handovers: None,
+    };
+    write_note_source(state, asked, content, RemovedFile::Refuse)
+}
+
+/// One write through a note's tab, made in the note's turn.
+#[derive(Clone, Copy)]
+struct TabWrite<'a> {
+    turn: &'a Turn,
+    /// How often the editor had handed over or dropped the tab's text when the
+    /// write was asked for ([`BufferStore::handovers`]). Read before the turn
+    /// is waited for: text handed over while the write waits, or while its
+    /// file takes its time, is newer than the text it carries. `None` for a
+    /// write of text that is not the tab's ([`write_through_tab`]).
+    handovers: Option<u64>,
+}
+
+impl<'a> TabWrite<'a> {
+    /// A write asked for by whoever holds `turn`.
+    fn asked_now(state: &AppState, turn: &'a Turn) -> Self {
+        Self {
+            turn,
+            handovers: Some(state.lock_store().handovers(turn.key())),
+        }
+    }
+
+    /// The note it writes.
+    fn id(&self) -> &'a str {
+        self.turn.key()
+    }
+}
+
+/// [`run_in_turn`] for a write of a tab's text, counted as asked for when its
+/// work reaches the pool and not when its turn comes ([`TabWrite`]).
+async fn run_write_in_turn<R, T, F>(app: AppHandle<R>, ticket: Ticket, work: F) -> Result<T, String>
+where
+    R: Runtime,
+    T: Send + 'static,
+    F: FnOnce(&AppState, TabWrite<'_>) -> Result<T, String> + Send + 'static,
+{
+    run_blocking(app, ERR_WRITE_FAILED, move |state| {
+        let handovers = state.lock_store().handovers(ticket.key());
+        let turn = ticket.wait();
+        let asked = TabWrite {
+            turn: &turn,
+            handovers: Some(handovers),
+        };
+        work(state, asked)
+    })
+    .await
 }
 
 /// Writes `content` for note `id` in UTF-8, whatever encoding its file is in,
@@ -379,18 +477,23 @@ pub fn save_buffer_as_utf8_inner(
     id: &str,
     content: &str,
 ) -> Result<Option<String>, String> {
+    let handovers = state.lock_store().handovers(id);
     let turn = state.buffer_writes.turn(id);
-    save_as_utf8_in_turn(state, &turn, content)
+    let asked = TabWrite {
+        turn: &turn,
+        handovers: Some(handovers),
+    };
+    save_as_utf8_in_turn(state, asked, content)
 }
 
 fn save_as_utf8_in_turn(
     state: &AppState,
-    turn: &Turn,
+    asked: TabWrite<'_>,
     content: &str,
 ) -> Result<Option<String>, String> {
     write_note_source_in(
         state,
-        turn,
+        asked,
         content,
         RemovedFile::Refuse,
         Some(TextEncoding::utf8()),
@@ -419,7 +522,7 @@ struct SaveRefused {
     /// The coded message the frontend reads.
     message: String,
     /// The path the write minted for the note's first file, which the journal
-    /// step takes back when nothing was made at it ([`take_back_minted_file`]).
+    /// step takes back when nothing was made at it ([`keep_unsaved_text`]).
     minted: Option<String>,
 }
 
@@ -436,9 +539,19 @@ impl SaveRefused {
     /// A refusal from the store, which knows whether the text went beside the
     /// note ([`StorageError::save_landing`]).
     fn storage(error: &StorageError) -> Self {
+        let has_no_copy = matches!(
+            error,
+            StorageError::SourceChangedOnDisk {
+                conflict_copy: None,
+                ..
+            }
+        );
         Self {
             landing: error.save_landing(),
-            message: save_failure_message(error),
+            message: match has_no_copy {
+                true => format!("{ERR_FILE_CHANGED_NO_COPY}: {error}"),
+                false => save_failure_message(error),
+            },
             minted: None,
         }
     }
@@ -457,25 +570,25 @@ impl SaveRefused {
 /// the caller.
 fn write_note_source(
     state: &AppState,
-    turn: &Turn,
+    asked: TabWrite<'_>,
     content: &str,
     removed: RemovedFile,
 ) -> Result<Option<String>, String> {
-    write_note_source_in(state, turn, content, removed, None)
+    write_note_source_in(state, asked, content, removed, None)
 }
 
 /// [`write_note_source`] in `encoding` rather than the row's, which the row
 /// takes once the write lands. `None` is the row's own.
 fn write_note_source_in(
     state: &AppState,
-    turn: &Turn,
+    asked: TabWrite<'_>,
     content: &str,
     removed: RemovedFile,
     encoding: Option<TextEncoding>,
 ) -> Result<Option<String>, String> {
     let mut set_aside = Vec::new();
     let written =
-        write_note_source_unannounced(state, turn, content, removed, encoding, &mut set_aside);
+        write_note_source_unannounced(state, asked, content, removed, encoding, &mut set_aside);
     announce_indexed(&state.event_bus, set_aside);
     written.map_err(|refused| refused.message)
 }
@@ -495,19 +608,18 @@ fn write_note_source_in(
 /// records what this write did with it.
 fn write_note_source_unannounced(
     state: &AppState,
-    turn: &Turn,
+    asked: TabWrite<'_>,
     content: &str,
     removed: RemovedFile,
     encoding: Option<TextEncoding>,
     set_aside: &mut Vec<String>,
 ) -> Result<Option<String>, SaveRefused> {
-    let id = turn.key();
-    let written = land_note_source(state, id, content, removed, encoding, set_aside);
+    let written = land_note_source(state, asked.id(), content, removed, encoding, set_aside);
     let (landing, minted) = match &written {
         Ok(_) => (SaveLanding::Landed, None),
         Err(refused) => (refused.landing, refused.minted.as_deref()),
     };
-    keep_unsaved_text(state, id, content, landing, minted);
+    keep_unsaved_text(state, asked, content, landing, minted);
     written
 }
 
@@ -518,25 +630,36 @@ fn write_note_source_unannounced(
 /// Runs after the write has let go of the store, and a journal that cannot be
 /// written is a line in the log rather than a second error for the frontend:
 /// the write's own answer is the one the tab acts on, and the editor still
-/// holds the text and hands it over again on the way out.
-///
-/// `minted` is the path a refused write minted for the note's first file. It
-/// comes off the row once the journal holds the text, under the same hold of
-/// the store ([`take_back_minted_file`]).
+/// holds the text and hands it over itself until the journal takes it.
 ///
 /// Only the tab's own entry is touched. Text an earlier tab of the note handed
 /// over, or a launch could not write, was released when the note's tab
 /// stopped being that tab, and no save of this one carries it (ADR-044 §3).
-/// Within the tab, the frontend writes one note at a time and hands text over
-/// only after its flush, so no write of this note is still running when a
-/// later one lands or a handover arrives.
+/// Within the tab a write can outlast the editor's patience: a close, a quit
+/// or a bar hands newer text over while an older write is still on its way to
+/// the file, or the person drops the text. `asked` says what the editor had
+/// done when the write was asked for ([`BufferStore::handovers`]). When it has
+/// done more since, the entry is not this write's to replace, and it is this
+/// write's to clear only when it holds the very text that landed.
+///
+/// `minted` is the path a refused write minted for the note's first file. It
+/// comes off the row in the hold that leaves the text with the journal. A path
+/// on a row says the note has a file, and a relaunch reads a path with nothing
+/// at it as a file somebody deleted: the text would come back to its tab as
+/// deleted and no file would be made (ADR-044 §4). Without the path the note is
+/// one that never had a file, which the relaunch gives one, and the next save
+/// mints again. The journal entry is what keeps such a note from being reused
+/// for a new tab or reclaimed at the launch, so a text that could not be
+/// recorded leaves the path where it is. So does something at the path, which
+/// is looked for before the store is taken. The tab stops following a path
+/// that is taken back.
 ///
 /// Text written beside the note is remembered, so a handover of the same text
 /// later in the session does not journal a second copy of it
 /// ([`record_unsaved_notes_inner`]).
-pub(crate) fn keep_unsaved_text(
+fn keep_unsaved_text(
     state: &AppState,
-    id: &str,
+    asked: TabWrite<'_>,
     content: &str,
     landing: SaveLanding,
     minted: Option<&str>,
@@ -545,19 +668,38 @@ pub(crate) fn keep_unsaved_text(
     if step == JournalStep::Leave {
         return;
     }
-    let mut store = state.lock_store();
-    if landing == SaveLanding::WrittenBeside {
-        store.remember_text_written_beside(id, content);
-    }
-    let held = match step {
-        JournalStep::Record => store.record_unsaved_text(id, content, chrono::Utc::now()),
-        JournalStep::Clear => store.clear_unsaved_text(id).map(|_| false),
-        JournalStep::Leave => Ok(false),
+    let id = asked.id();
+    let unmade = minted.filter(|path| lookup::symlink_metadata(Path::new(path)).is_err());
+    let settled = {
+        let mut store = state.lock_store();
+        if landing == SaveLanding::WrittenBeside {
+            store.remember_text_written_beside(id, content);
+        }
+        let is_newest = asked.handovers == Some(store.handovers(id));
+        let left_with_the_journal = match step {
+            JournalStep::Record if is_newest => {
+                store.record_unsaved_text(id, content, chrono::Utc::now())
+            }
+            JournalStep::Record => Ok(true),
+            JournalStep::Clear => store
+                .clear_unsaved_text_holding(id, content)
+                .and_then(|_| match is_newest {
+                    true => store.clear_unsaved_text(id),
+                    false => Ok(false),
+                })
+                .map(|_| false),
+            JournalStep::Leave => Ok(false),
+        };
+        left_with_the_journal.and_then(|is_left| match unmade {
+            Some(path) if is_left => store.detach_source_path(id, path),
+            _ => Ok(false),
+        })
     };
-    match held {
+    match settled {
         Ok(true) => {
-            if let Some(path) = minted {
-                take_back_minted_file(state, &store, id, path);
+            forget_source(state, id);
+            if let Some(path) = unmade {
+                revoke_minted(state, path);
             }
         }
         Ok(false) => {}
@@ -567,31 +709,38 @@ pub(crate) fn keep_unsaved_text(
     }
 }
 
-/// Takes the path a refused write minted for note `id`'s first file back off
-/// its row, now that the journal holds the text.
-///
-/// A path on a row says the note has a file, and a relaunch reads a path with
-/// nothing at it as a file somebody deleted: the text would come back to its
-/// tab as deleted and no file would be made (ADR-044 §4). Without the path the
-/// note is one that never had a file, which the relaunch gives one, and the
-/// next save mints again. The journal entry is what keeps such a note from
-/// being reused for a new tab or reclaimed at the launch, so a text that could
-/// not be recorded leaves the path where it is.
-///
-/// The tab stops following the path with it. A path something is at stays
-/// ([`BufferStore::detach_source_path_with_no_file`]).
-fn take_back_minted_file(state: &AppState, store: &BufferStore, id: &str, path: &str) {
-    match store.detach_source_path_with_no_file(id, path) {
-        Ok(true) => {
-            state.stop_following_note(id);
-            state.forget_source_record(id);
-        }
+/// Takes `path`, which a write named for note `id` and did not get, back off
+/// its row, whatever is at it.
+fn give_back_path(state: &AppState, id: &str, path: &str) {
+    let given_back = state.lock_store().detach_source_path(id, path);
+    match given_back {
+        Ok(true) => forget_source(state, id),
         Ok(false) => {}
         Err(e) => {
-            tracing::warn!(buffer_id = %id, error = %e, "a minted path could not be taken back");
+            tracing::warn!(buffer_id = %id, error = %e, "a path could not be taken back off its row");
         }
     }
 }
+
+/// Ends what is known of a file note `id` no longer has.
+fn forget_source(state: &AppState, id: &str) {
+    state.stop_following_note(id);
+    state.forget_source_record(id);
+}
+
+/// Takes back the permission to write `path` that came with it
+/// ([`attach_new_note_file`]), once the note it was minted for has given it
+/// back.
+fn revoke_minted(state: &AppState, path: &str) {
+    let taken = state
+        .authorized_paths
+        .revoke_blessed_sources(&[path.to_string()]);
+    bless_what_is_open(state, taken);
+}
+
+/// How many names a new file tries when other programs keep taking the one it
+/// chose.
+pub(crate) const FIRST_FILE_ATTEMPTS: usize = 16;
 
 /// [`write_note_source_unannounced`]'s write, answering with what became of the
 /// text when it did not land.
@@ -604,18 +753,52 @@ fn land_note_source(
     set_aside: &mut Vec<String>,
 ) -> Result<Option<String>, SaveRefused> {
     wait_out_a_held_removal(state, id, removed).map_err(SaveRefused::not_landed)?;
+    follow_renamed_folder(state, id);
     // Read before the store lock, and unconditionally: the config lock is
     // never taken under a held store lock, and finding out whether this write
     // needs the format at all takes the store lock first.
     let default_extension = state.default_extension();
-    let Some(PlannedNoteWrite {
+    let stamp = ignore_stamper(state);
+    // The names another program's file took between the listing of the folder
+    // and the write, which a folder that cannot be listed does not show either.
+    let mut lost = HashSet::new();
+    let (planned, read, landed) = loop {
+        let Some(planned) = plan_note_write(
+            state,
+            id,
+            content,
+            removed,
+            encoding,
+            default_extension,
+            &lost,
+        )?
+        else {
+            return Ok(None);
+        };
+        // The file is written without the store (ADR-047). The note's turn is
+        // what keeps every other write and recorded read of it out until the
+        // record below describes what landed.
+        let read = state.disk_state(id);
+        let landed = planned.write.land(read, Some(&stamp));
+        if planned.minted && landed.as_ref().is_err_and(is_name_taken) {
+            give_back_path(state, id, &planned.source_path);
+            revoke_minted(state, &planned.source_path);
+            if lost.len() == FIRST_FILE_ATTEMPTS {
+                return Err(SaveRefused::not_landed(format!(
+                    "{ERR_WRITE_FAILED}: every name tried for the file was taken"
+                )));
+            }
+            let name = Path::new(&planned.source_path).file_name();
+            lost.extend(name.map(|name| name.to_string_lossy().into_owned()));
+            continue;
+        }
+        break (planned, read, landed);
+    };
+    let PlannedNoteWrite {
         write,
         source_path,
         minted,
-    }) = plan_note_write(state, id, content, removed, encoding, default_extension)?
-    else {
-        return Ok(None);
-    };
+    } = planned;
     let carry_minted = |refused: SaveRefused| {
         if minted {
             refused.with_minted(source_path.clone())
@@ -623,24 +806,26 @@ fn land_note_source(
             refused
         }
     };
-
-    // The file is written without the store (ADR-047). The note's turn is
-    // what keeps every other write and recorded read of it out until the
-    // record below describes what landed.
-    let stamp = ignore_stamper(state);
-    let outcome = match write.land(state.disk_state(id), Some(&stamp)) {
+    let outcome = match landed {
         Ok(outcome) => outcome,
         Err(error) => {
-            if let StorageError::SourceChangedOnDisk {
-                conflict_copy: Some(copy),
-                ..
-            } = &error
-            {
-                set_aside.extend(index_copy(state, Path::new(copy)));
+            if let StorageError::SourceChangedOnDisk { conflict_copy, .. } = &error {
+                // The refusal tells the tab its file changed, so it has to
+                // hear as well when that change is taken back.
+                if let Some(read) = read {
+                    state.file_tracking().told.record(id, read.hash, None);
+                }
+                if let Some(copy) = conflict_copy {
+                    set_aside.extend(index_copy(state, Path::new(copy)));
+                }
             }
             return Err(carry_minted(SaveRefused::storage(&error)));
         }
     };
+    let known = KnownEncoding::of(write.bytes(), outcome.disk_state.hash, write.encoding());
+    // The tab is called what its file is, and the dedupe may have added to the
+    // title the file was minted from.
+    let first_name = minted.then(|| note_name(Path::new(&source_path)));
     // The record and the opt-in move under one hold of the store, which a
     // render's scripts check takes too: it never sees the new bytes recorded
     // beside an opt-in that has not followed them yet.
@@ -651,7 +836,12 @@ fn land_note_source(
             .and_then(|()| match encoding {
                 Some(encoding) => store.set_encoding(id, Some(encoding)),
                 None => Ok(()),
+            })
+            .and_then(|()| match &first_name {
+                Some(name) => store.rename(id, name),
+                None => Ok(()),
             });
+        store.remember_known_encoding(id, known);
         state.set_disk_state(id, outcome.disk_state);
         settled
     };
@@ -660,7 +850,12 @@ fn land_note_source(
     // names one nothing carries any more, and the first delete after it would
     // read a move as a delete.
     state.refresh_source_identity(id, Path::new(&source_path));
+    state.file_tracking().told.forget(id);
     settled.map_err(|error| carry_minted(SaveRefused::storage(&error)))?;
+    // A name nobody typed is one the file's own first line may replace, once.
+    if minted && is_minted_stem(&write.doc().title) {
+        state.retitle_watch.watch(Path::new(&source_path));
+    }
     // The digest the editor compares its document against, not the guard's
     // raw one: the bytes just written are the document, so this is the answer
     // that makes the tab read clean.
@@ -669,8 +864,16 @@ fn land_note_source(
     )))
 }
 
-/// A write of a note's text, planned under the store: what to write, where,
-/// and whether that file was minted for it.
+/// Whether a first save failed because something is at the path it named.
+fn is_name_taken(error: &StorageError) -> bool {
+    matches!(
+        error,
+        StorageError::SourceChangedOnDisk { .. } | StorageError::SourceNotDownloaded { .. }
+    )
+}
+
+/// A write of a note's text, planned from its row: what to write, where, and
+/// whether that file was minted for it.
 struct PlannedNoteWrite<'a> {
     write: SourceWrite<'a>,
     source_path: String,
@@ -678,10 +881,17 @@ struct PlannedNoteWrite<'a> {
 }
 
 /// Everything [`land_note_source`] needs the store for before the file is
-/// written, under one hold of it: the row's checks, the first file a note with
-/// none is given, the write gate, and the bytes the file will hold.
+/// written: the row's checks, the first file a note with none is given, and
+/// the bytes the file will hold.
 ///
-/// `None` for a note with no file and no text, which has nothing to write.
+/// The write gate asks the disk where the path leads, so it is asked with the
+/// store let go (ADR-047): the row in one hold, its path outside, and the plan
+/// in a second hold that still finds the row on that path. A note whose file
+/// moved in between starts over on the path it has now.
+///
+/// `lost` holds the names a first file may not take beside those its folder
+/// lists. `None` for a note with no file and no text, which has nothing to
+/// write.
 fn plan_note_write<'a>(
     state: &AppState,
     id: &str,
@@ -689,57 +899,68 @@ fn plan_note_write<'a>(
     removed: RemovedFile,
     encoding: Option<TextEncoding>,
     default_extension: jotra_core::config::FileExtension,
+    lost: &HashSet<String>,
 ) -> Result<Option<PlannedNoteWrite<'a>>, SaveRefused> {
-    let store = state.lock_store();
-    let doc = store
-        .get(id)
-        .map_err(|e| SaveRefused::not_landed(e.to_string()))?;
-    if doc.read_only {
-        return Err(SaveRefused {
-            landing: SaveLanding::ReadOnlyNote,
-            message: format!("{ERR_NOTE_READ_ONLY}: file {id} is read-only"),
-            minted: None,
-        });
-    }
-    // A file the user deleted is not recreated by the next keystroke. The
-    // write gate cannot answer this on its own: a path that is not there
-    // resolves and passes, which is what lets a new note be minted and is
-    // right everywhere except here (spec W4).
-    if removed == RemovedFile::Refuse && state.is_removed_on_disk(id) {
-        return Err(SaveRefused::not_landed(format!(
-            "{ERR_FILE_REMOVED_ON_DISK}: file {id} is on disk nowhere any more"
-        )));
-    }
-
-    let (source_path, minted) = match doc.source_path.as_deref() {
-        Some(path) => (path.to_string(), false),
-        None if content.is_empty() => return Ok(None),
-        None => (
-            attach_new_note_file(state, &store, &doc, default_extension)
-                .map_err(SaveRefused::not_landed)?,
-            true,
-        ),
-    };
-
-    let carry_minted = |refused: SaveRefused| {
-        if minted {
-            refused.with_minted(source_path.clone())
-        } else {
-            refused
+    let mut first_file = None;
+    loop {
+        let row = state.lock_store().get(id);
+        let doc = row.map_err(|e| SaveRefused::not_landed(e.to_string()))?;
+        if doc.read_only {
+            return Err(SaveRefused {
+                landing: SaveLanding::ReadOnlyNote,
+                message: format!("{ERR_NOTE_READ_ONLY}: file {id} is read-only"),
+                minted: None,
+            });
         }
-    };
-    crate::commands::file::authorize_source_write(state, &source_path)
-        .map_err(|message| carry_minted(SaveRefused::not_landed(message)))?;
-    let write = match encoding {
-        Some(encoding) => store.plan_source_write_in(id, content, encoding),
-        None => store.plan_source_write(id, content),
+        let source_path = match doc.source_path.clone() {
+            Some(path) => path,
+            None if content.is_empty() => return Ok(None),
+            None => {
+                let path = attach_new_note_file(state, &doc, default_extension, lost)
+                    .map_err(SaveRefused::not_landed)?;
+                first_file = Some(path.clone());
+                path
+            }
+        };
+        let minted = first_file.as_deref() == Some(source_path.as_str());
+        let carry_minted = |refused: SaveRefused| {
+            if minted {
+                refused.with_minted(source_path.clone())
+            } else {
+                refused
+            }
+        };
+        crate::commands::file::authorize_source_write(state, &source_path)
+            .map_err(|message| carry_minted(SaveRefused::not_landed(message)))?;
+        // A file the user deleted is not recreated by the next keystroke. The
+        // write gate cannot answer this on its own: a path that is not there
+        // resolves and passes, which is what lets a new note be minted and is
+        // right everywhere except here (spec W4).
+        if removed == RemovedFile::Refuse && state.is_removed_on_disk(id) {
+            return Err(carry_minted(SaveRefused::not_landed(format!(
+                "{ERR_FILE_REMOVED_ON_DISK}: file {id} is on disk nowhere any more"
+            ))));
+        }
+
+        let store = state.lock_store();
+        let write = match encoding {
+            Some(encoding) => store.plan_source_write_in(id, content, encoding),
+            None => store.plan_source_write(id, content),
+        }
+        .map_err(|error| carry_minted(SaveRefused::storage(&error)))?;
+        if write.doc().source_path.as_deref() != Some(source_path.as_str()) {
+            continue;
+        }
+        let write = match minted {
+            true => write.into_new_file(),
+            false => write,
+        };
+        return Ok(Some(PlannedNoteWrite {
+            write,
+            source_path,
+            minted,
+        }));
     }
-    .map_err(|error| carry_minted(SaveRefused::storage(&error)))?;
-    Ok(Some(PlannedNoteWrite {
-        write,
-        source_path,
-        minted,
-    }))
 }
 
 /// Waits out a removal a watcher is still holding for this note.
@@ -773,6 +994,28 @@ fn wait_out_a_held_removal(state: &AppState, id: &str, removed: RemovedFile) -> 
             "{ERR_FILE_REMOVED_ON_DISK}: file {id} is on disk nowhere any more"
         )),
         _ => Ok(()),
+    }
+}
+
+/// Finds note `id`'s file again when the folder it was in was renamed and no
+/// watcher said so, and tells its tab where it is now
+/// ([`crate::watcher::open_files::follow_renamed_folder`]).
+///
+/// Asked before the row is read for the path of anything done to the file, and
+/// with the store let go, which moving the row needs. It costs the row and a
+/// stat of the folder while the folder is there.
+fn follow_renamed_folder(state: &AppState, id: &str) {
+    let row = state.lock_store().get(id);
+    let Some(path) = row.ok().and_then(|doc| doc.source_path) else {
+        return;
+    };
+    let moved = crate::watcher::open_files::follow_renamed_folder(
+        &state.file_tracking(),
+        id,
+        Path::new(&path),
+    );
+    if let Some(event) = moved {
+        state.event_bus.emit(event);
     }
 }
 
@@ -822,9 +1065,13 @@ pub(crate) fn ignore_unstamper(state: &AppState) -> impl Fn(&Path) + '_ {
     }
 }
 
-/// Gives a note with no file the file the invariant requires: a dated file in
-/// the configured format, in the notes folder, deduped by counter, writable
-/// by containment.
+/// Gives a note with no file the file the invariant requires: one named for
+/// its title ([`jotra_core::notes::note_file_stem`]) in the configured format,
+/// in the notes folder, deduped by counter.
+///
+/// The tab may write it from here on, as it may a file it opened. The folder
+/// can stop being the notes folder before the file is made, and the gate lets
+/// every file of that folder through only while it is.
 ///
 /// The write then falls through to the ordinary path, so exactly one code
 /// path writes a note's text.
@@ -833,23 +1080,29 @@ pub(crate) fn ignore_unstamper(state: &AppState) -> impl Fn(&Path) + '_ {
 /// the moment the note gets one, and a note that reached its file this way and
 /// was never followed heard nothing about it for the rest of the session.
 ///
-/// The format is handed in rather than read here: the caller holds the store
-/// lock, and taking the config lock under it is the nesting order to keep out
-/// of the file.
+/// The folder is listed before the store is taken and the file is followed
+/// after it is let go: both ask the disk. Within the hold the name is held
+/// against every row's too, so two notes first saved at once take two names
+/// ([`crate::notes::attach_note_file`]).
 fn attach_new_note_file(
     state: &AppState,
-    store: &BufferStore,
     doc: &BufferDocument,
     default_extension: jotra_core::config::FileExtension,
+    lost: &HashSet<String>,
 ) -> Result<String, String> {
+    let notes_root = state.notes_root();
+    let mut taken = crate::notes::taken_names(&notes_root);
+    taken.extend(lost.iter().cloned());
     let path = crate::notes::attach_note_file(
-        store,
-        &state.notes_root(),
+        &state.lock_store(),
+        &notes_root,
+        taken,
         &doc.id,
         &doc.title,
         chrono::Utc::now(),
         default_extension,
     )?;
+    state.authorized_paths.record_blessed_source(path.clone());
     state.follow_note_path(&doc.id, Path::new(&path));
     Ok(path)
 }
@@ -917,10 +1170,10 @@ pub async fn save_buffer_content<R: Runtime>(
     let ticket = note_ticket(&app, &id);
     let bytes = body_bytes(request.body()).map_err(|e| e.to_string())?;
     let reindex = app.clone();
-    run_in_turn(app, ticket, ERR_WRITE_FAILED, move |state, turn| {
+    run_write_in_turn(app, ticket, move |state, asked| {
         let content = String::from_utf8(bytes).map_err(|_| SaveBodyError::NotUtf8.to_string())?;
-        let disk_hash = save_in_turn(state, turn, &content)?;
-        schedule_reindex(&reindex, state, turn.key());
+        let disk_hash = write_note_source(state, asked, &content, RemovedFile::Refuse)?;
+        schedule_reindex(&reindex, state, asked.id());
         Ok(disk_hash)
     })
     .await
@@ -937,10 +1190,10 @@ pub async fn save_buffer_as_utf8<R: Runtime>(
     let ticket = note_ticket(&app, &id);
     let bytes = body_bytes(request.body()).map_err(|e| e.to_string())?;
     let reindex = app.clone();
-    run_in_turn(app, ticket, ERR_WRITE_FAILED, move |state, turn| {
+    run_write_in_turn(app, ticket, move |state, asked| {
         let content = String::from_utf8(bytes).map_err(|_| SaveBodyError::NotUtf8.to_string())?;
-        let disk_hash = save_as_utf8_in_turn(state, turn, &content)?;
-        schedule_reindex(&reindex, state, turn.key());
+        let disk_hash = save_as_utf8_in_turn(state, asked, &content)?;
+        schedule_reindex(&reindex, state, asked.id());
         Ok(disk_hash)
     })
     .await
@@ -977,9 +1230,9 @@ pub enum ChangesRefused {
 ///
 /// The editor's large tiers save this way (ADR-022): `base` is the digest
 /// their last landed write answered with, or the one [`note_disk_state`]
-/// answered their open with. The result goes through [`save_in_turn`], so it
-/// is encoded, given the file's line ending, guarded and journaled exactly as
-/// a whole-text save is.
+/// answered their open with. The result goes where [`save_in_turn`] sends a
+/// whole text, so it is encoded, given the file's line ending, guarded and
+/// journaled exactly as one is.
 ///
 /// Waits its turn in the note's queue, like every write of the note.
 pub fn save_buffer_changes_inner(
@@ -989,18 +1242,23 @@ pub fn save_buffer_changes_inner(
     changes: &jotra_core::buffer::change_set::ChangeSet,
     length: usize,
 ) -> Result<Option<String>, String> {
+    let handovers = state.lock_store().handovers(id);
     let turn = state.buffer_writes.turn(id);
-    save_changes_in_turn(state, &turn, base, changes, length)
+    let asked = TabWrite {
+        turn: &turn,
+        handovers: Some(handovers),
+    };
+    save_changes_in_turn(state, asked, base, changes, length)
 }
 
 fn save_changes_in_turn(
     state: &AppState,
-    turn: &Turn,
+    asked: TabWrite<'_>,
     base: &str,
     changes: &jotra_core::buffer::change_set::ChangeSet,
     length: usize,
 ) -> Result<Option<String>, String> {
-    let text = base_text_of_file(state, turn.key(), base).map_err(|e| e.to_string())?;
+    let text = base_text_of_file(state, asked.id(), base).map_err(|e| e.to_string())?;
     if changes.result_length() != length {
         return Err(ChangesRefused::Invalid(format!(
             "the changes produce {} code units and the editor holds {length}",
@@ -1012,7 +1270,7 @@ fn save_changes_in_turn(
         .apply(&text)
         .map_err(|e| ChangesRefused::Invalid(e.to_string()).to_string())?;
     drop(text);
-    save_in_turn(state, turn, &content)
+    write_note_source(state, asked, &content, RemovedFile::Refuse)
 }
 
 /// The text the editor would hold for note `id`'s file as it stands, decoded
@@ -1073,20 +1331,23 @@ pub async fn save_buffer_changes<R: Runtime>(
 ) -> Result<Option<String>, String> {
     let ticket = note_ticket(&app, &id);
     let reindex = app.clone();
-    run_in_turn(app, ticket, ERR_WRITE_FAILED, move |state, turn| {
-        let disk_hash = save_changes_in_turn(state, turn, &base, &changes, length)?;
-        schedule_reindex(&reindex, state, turn.key());
+    run_write_in_turn(app, ticket, move |state, asked| {
+        let disk_hash = save_changes_in_turn(state, asked, &base, &changes, length)?;
+        schedule_reindex(&reindex, state, asked.id());
         Ok(disk_hash)
     })
     .await
 }
 
 /// Schedules the deferred reindex of note `id` after a write, unless the
-/// index takes nothing from its file: a file over the normal tier, or a
-/// read-only one, is never read for it (EP-15).
+/// index takes nothing from its file: a file over the normal tier, a read-only
+/// one, or one outside the notes folder is never read for it (EP-15).
 fn schedule_reindex<R: Runtime>(app: &AppHandle<R>, state: &AppState, id: &str) {
-    let indexed = matches!(state.lock_store().reindex_target(id), Ok(Some(_)));
-    if !indexed {
+    let target = state.lock_store().reindex_target(id);
+    let Some(path) = target.ok().flatten().and_then(|doc| doc.source_path) else {
+        return;
+    };
+    if state.note_to_index(Path::new(&path)).is_none() {
         return;
     }
     if let Some(generation) = state.fts_scheduler.on_edit(id) {
@@ -1112,14 +1373,23 @@ pub fn restore_note_file_inner(
     id: &str,
     content: &str,
 ) -> Result<Option<String>, String> {
+    let handovers = state.lock_store().handovers(id);
     let turn = state.buffer_writes.turn(id);
-    restore_in_turn(state, &turn, content)
+    let asked = TabWrite {
+        turn: &turn,
+        handovers: Some(handovers),
+    };
+    restore_in_turn(state, asked, content)
 }
 
 /// [`restore_note_file_inner`] for a caller already holding the note's turn.
-fn restore_in_turn(state: &AppState, turn: &Turn, content: &str) -> Result<Option<String>, String> {
-    let id = turn.key();
-    let disk_hash = write_note_source(state, turn, content, RemovedFile::WriteBack)?;
+fn restore_in_turn(
+    state: &AppState,
+    asked: TabWrite<'_>,
+    content: &str,
+) -> Result<Option<String>, String> {
+    let id = asked.id();
+    let disk_hash = write_note_source(state, asked, content, RemovedFile::WriteBack)?;
     let source_path = {
         let store = state.lock_store();
         store.get(id).map_err(|e| e.to_string())?.source_path
@@ -1139,9 +1409,9 @@ pub async fn restore_note_file<R: Runtime>(
 ) -> Result<Option<String>, String> {
     let ticket = note_ticket(&app, &id);
     let reindex = app.clone();
-    run_in_turn(app, ticket, ERR_WRITE_FAILED, move |state, turn| {
-        let disk_hash = restore_in_turn(state, turn, &content)?;
-        schedule_reindex(&reindex, state, turn.key());
+    run_write_in_turn(app, ticket, move |state, asked| {
+        let disk_hash = restore_in_turn(state, asked, &content)?;
+        schedule_reindex(&reindex, state, asked.id());
         Ok(disk_hash)
     })
     .await
@@ -1177,18 +1447,23 @@ pub fn save_note_to_inner(
     content: &str,
     path: &str,
 ) -> Result<Option<String>, String> {
+    let handovers = state.lock_store().handovers(id);
     let turn = state.buffer_writes.turn(id);
-    save_note_to_in_turn(state, &turn, content, path)
+    let asked = TabWrite {
+        turn: &turn,
+        handovers: Some(handovers),
+    };
+    save_note_to_in_turn(state, asked, content, path)
 }
 
 /// [`save_note_to_inner`] for a caller already holding the note's turn.
 fn save_note_to_in_turn(
     state: &AppState,
-    turn: &Turn,
+    asked: TabWrite<'_>,
     content: &str,
     path: &str,
 ) -> Result<Option<String>, String> {
-    let id = turn.key();
+    let id = asked.id();
     let resolved = crate::security::resolve_for_containment(Path::new(path))
         .ok_or_else(|| format!("{ERR_WRITE_FAILED}: {path} cannot be written to"))?;
     let path = resolved.as_str();
@@ -1206,21 +1481,14 @@ fn save_note_to_in_turn(
             .attach_source_path(id, path)
             .map_err(|e| format!("{ERR_WRITE_FAILED}: {e}"))?;
     }
-    let target = Path::new(path);
-    state.follow_note_path(id, target);
-    restore_in_turn(state, turn, content).inspect_err(|_| {
-        let store = state.lock_store();
-        match store.detach_source_path(id, path) {
-            Ok(true) => {
-                state.stop_following_note(id);
-                state.forget_source_record(id);
-            }
-            Ok(false) => {}
-            Err(e) => {
-                tracing::warn!(buffer_id = %id, error = %e, "a chosen path could not be taken back");
-            }
-        }
-    })
+    state.follow_note_path(id, Path::new(path));
+    let disk_hash =
+        restore_in_turn(state, asked, content).inspect_err(|_| give_back_path(state, id, path))?;
+    let named = state.lock_store().rename(id, &note_name(Path::new(path)));
+    if let Err(error) = named {
+        tracing::warn!(buffer_id = %id, %error, "a tab could not take the name of its first file");
+    }
+    Ok(disk_hash)
 }
 
 /// IPC: [`save_note_to_inner`].
@@ -1233,10 +1501,127 @@ pub async fn save_note_to<R: Runtime>(
 ) -> Result<Option<String>, String> {
     let ticket = note_ticket(&app, &id);
     let reindex = app.clone();
-    run_in_turn(app, ticket, ERR_WRITE_FAILED, move |state, turn| {
-        let disk_hash = save_note_to_in_turn(state, turn, &content, &path)?;
-        schedule_reindex(&reindex, state, turn.key());
+    run_write_in_turn(app, ticket, move |state, asked| {
+        let disk_hash = save_note_to_in_turn(state, asked, &content, &path)?;
+        schedule_reindex(&reindex, state, asked.id());
         Ok(disk_hash)
+    })
+    .await
+}
+
+/// Writes `content`, the text of note `id`, as a file of its own at `picked`,
+/// a place the person chose in the save panel, and answers the path written,
+/// which may be opened. The note keeps its file, and its text stays where it
+/// was kept.
+///
+/// This is the way out for a note whose file and notes folder both refuse a
+/// write. The panel asked before replacing a file, so the guard lets the write
+/// through against no record and keeps what it replaces as a version, as for
+/// [`save_note_to_inner`]. A file a tab shows is refused, the note's own
+/// included: the text would go under that tab unseen.
+///
+/// The copy takes the line endings and the encoding of the note's file, or
+/// UTF-8 for text that encoding cannot hold, which may be what stopped the
+/// save (ADR-049).
+pub fn save_note_copy_to_inner(
+    state: &AppState,
+    id: &str,
+    content: &str,
+    picked: &Path,
+) -> Result<String, String> {
+    let path = crate::security::resolve_for_containment(picked)
+        .ok_or_else(|| format!("{ERR_WRITE_FAILED}: the place picked cannot be written to"))?;
+    let target = Path::new(&path);
+    let (line_ending, encoding) = {
+        let store = state.lock_store();
+        let shown = store
+            .find_active_by_source_path(&path)
+            .map_err(|e| format!("{ERR_WRITE_FAILED}: {e}"))?;
+        if shown.is_some() {
+            let name = jotra_storage::paths::file_name_only(&path);
+            return Err(format!("Pick another name: \"{name}\" is open in a tab."));
+        }
+        let doc = store
+            .get(id)
+            .map_err(|e| format!("{ERR_WRITE_FAILED}: {e}"))?;
+        (doc.line_ending, doc.encoding)
+    };
+    let text = line_ending.apply(content);
+    let bytes = encoding
+        .and_then(|encoding| encoding.encode(&text).ok())
+        .unwrap_or_else(|| Cow::Borrowed(text.as_bytes()));
+
+    let keep = keep_versions(&state.note_history, target);
+    let lock = WriteLock::in_data_folder(&state.jotra_dir);
+    let stamp = ignore_stamper(state);
+    write_note_guarded(
+        GuardedWrite {
+            target,
+            bytes: &bytes,
+            last_known: None,
+            on_disk: DiskRead::Fresh,
+            dataless: None,
+            origin: WriteOrigin::Editor,
+            on_conflict: ConflictPolicy::RefuseOnly,
+            history: Some(&keep as &dyn Fn(WriteCapture<'_>)),
+            lock: Some(&lock),
+        },
+        Some(&stamp),
+    )
+    .map_err(|e| save_failure_message(&e))?;
+    announce_indexed(&state.event_bus, index_copy(state, target));
+    state.authorized_paths.record_for_open(path.clone());
+    remember_copied_text(state, id, content);
+    Ok(path)
+}
+
+/// Has no launch open the closed tab of note `id` again for `content`, which a copy
+/// the person asked for holds ([`BufferStore::remember_copied_text`]). The copy
+/// stands when that cannot be recorded.
+pub(crate) fn remember_copied_text(state: &AppState, id: &str, content: &str) {
+    if let Err(e) = state.lock_store().remember_copied_text(id, content) {
+        tracing::warn!(buffer_id = %id, error = %e, "a copy of a tab's text could not be noted in the journal");
+    }
+}
+
+/// The name the save panel offers for a copy of note `id`: its file's own, or
+/// the one its first save would give it.
+pub fn suggest_copy_name(state: &AppState, id: &str) -> Result<String, String> {
+    let doc = state.lock_store().get(id).map_err(|e| e.to_string())?;
+    match doc.source_path.as_deref() {
+        Some(path) => Ok(jotra_storage::paths::file_name_only(path)),
+        None => crate::commands::file::suggest_note_save_path(state, id).map(|(_, name)| name),
+    }
+}
+
+/// IPC: asks the person where a copy of a note goes ("Save As…" on the bar of
+/// a save that failed) and writes it there ([`save_note_copy_to_inner`]).
+/// Answers the path written, or `None` when they cancelled.
+///
+/// The panel opens where the system last had it: the note's own folder and the
+/// notes folder are the places that may have refused the save. The path
+/// written is the one the panel answered, so nothing the webview sends decides
+/// where a file is made.
+#[tauri::command]
+pub async fn save_note_copy_as(
+    app: AppHandle,
+    id: String,
+    content: String,
+) -> Result<Option<String>, String> {
+    let name = suggest_copy_name(&app.state::<AppState>(), &id)?;
+    let (tx, rx) = tokio::sync::oneshot::channel::<Option<tauri_plugin_dialog::FilePath>>();
+    crate::commands::storage::file_panel(&app)
+        .set_title("Save As")
+        .set_file_name(name)
+        .save_file(move |path| {
+            let _ = tx.send(path);
+        });
+    let Some(picked) = rx.await.map_err(|e| e.to_string())? else {
+        return Ok(None);
+    };
+    let picked = picked.into_path().map_err(|e| e.to_string())?;
+    run_blocking(app, ERR_WRITE_FAILED, move |state| {
+        save_note_copy_to_inner(state, &id, &content, &picked).map(Some)
     })
     .await
 }
@@ -1254,7 +1639,8 @@ fn spawn_deferred_reindex<R: Runtime>(app: AppHandle<R>, id: String, first_gener
         loop {
             std::thread::sleep(FTS_REINDEX_DEBOUNCE);
             let state = app.state::<AppState>();
-            match close_debounce_window(&state, &id, seen) {
+            let next = reindex_waited_for(&app, || close_debounce_window(&state, &id, seen));
+            match next {
                 Some(generation) => seen = generation,
                 None => break,
             }
@@ -1265,83 +1651,85 @@ fn spawn_deferred_reindex<R: Runtime>(app: AppHandle<R>, id: String, first_gener
 /// What the deferred worker does once a debounce window has passed: while
 /// newer edits keep arriving it waits again, on the generation returned; once
 /// they stop it reindexes the buffer ([`reindex_settled_buffer`]) and returns
-/// `None`.
+/// `None`. The note's turn is taken before the scheduler is asked, so the text
+/// it reads never lands over a newer save's.
 pub fn close_debounce_window(state: &AppState, id: &str, seen: u64) -> Option<u64> {
+    let turn = state.buffer_writes.turn(id);
     match state.fts_scheduler.poll(id, seen) {
         PollOutcome::Wait(generation) => Some(generation),
         PollOutcome::Reindex => {
-            reindex_settled_buffer(state, id);
+            let indexed = reindex_buffer_now(state, id);
+            drop(turn);
+            announce_once_indexed(state, indexed, announce_saved);
             None
         }
         PollOutcome::Taken => None,
     }
 }
 
-/// Reindexes now every note whose deferred reindex has not run yet, so a
-/// search that follows reads the text as it was last saved rather than as the
-/// last debounce window left it (F25). Each file is read in a turn on its
-/// note, so a write of it still landing lands first, and with the store
-/// released, as the deferred worker reads it.
-pub fn reindex_pending_now(state: &AppState) {
-    for id in state.fts_scheduler.take_pending() {
-        let _turn = state.buffer_writes.turn(&id);
-        reindex_settled_buffer(state, &id);
-    }
-}
-
-/// Reindexes every note still waiting as the app quits, each file read with the
-/// store released. Nothing is announced: no listener outlives the quit.
-pub fn reindex_pending_at_quit(state: &AppState) {
-    for id in state.fts_scheduler.drain_pending() {
-        reindex_buffer_now(state, &id);
-    }
-}
-
-/// Reindexes a buffer whose edits have settled: the step the deferred worker
-/// runs once its debounce window passes with no newer edit (ADR-020).
+/// Reindexes a buffer whose edits have settled, in a turn on its note, and
+/// returns once its rows are in the index (ADR-020).
 ///
-/// A file the notes index holds is announced once its rows land
-/// ([`announce_indexed`]): the watcher drops the save, so this is how the
-/// outline, the tags and the graph hear of it. A file anywhere else, or under
-/// a name the walk of the notes folder skips, has no rows to change and is not
-/// announced.
+/// A file the notes index holds is announced ([`announce_saved`]): the
+/// watcher drops the save, so this is how the outline, the tags and the graph
+/// hear of it. A file anywhere else, or under a name the walk of the notes
+/// folder skips, has no rows to change and is not announced.
 pub fn reindex_settled_buffer(state: &AppState, id: &str) {
-    announce_indexed(&state.event_bus, reindex_buffer_now(state, id));
+    let indexed = {
+        let _turn = state.buffer_writes.turn(id);
+        reindex_buffer_now(state, id)
+    };
+    announce_once_indexed(state, indexed, announce_saved);
+}
+
+/// Hands `paths` to `announce` once the index has the rows written for them. A
+/// busy index has them left to the write holding it, which is waited for here,
+/// so whoever reads the index on the announcement finds them.
+fn announce_once_indexed(
+    state: &AppState,
+    paths: impl IntoIterator<Item = String>,
+    announce: fn(&EventBus, Vec<String>),
+) {
+    let paths: Vec<String> = paths.into_iter().collect();
+    if paths.is_empty() {
+        return;
+    }
+    state.notes_index.holding_writes(|| ());
+    announce(&state.event_bus, paths);
 }
 
 /// Reindexes a buffer's file, and returns the path to announce it under when
 /// the notes index holds the file.
 ///
-/// The file is read without the store, which is held only to find the row and
-/// to write what was read (TS-23). A row the index takes nothing from has no
-/// file read at all (EP-15), and one whose file moved while it was read is
-/// left to whatever moved it.
-fn reindex_buffer_now(state: &AppState, id: &str) -> Option<String> {
-    let target = match state.lock_store().reindex_target(id) {
-        Ok(target) => target,
+/// The disk is asked about the file, and the file read, without the store,
+/// which is held only to find the row and to write what was read (TS-23). A
+/// row the index takes nothing from has no file read at all (EP-15), and one
+/// whose file moved while it was read is left to whatever moved it.
+pub(crate) fn reindex_buffer_now(state: &AppState, id: &str) -> Option<String> {
+    let (target, evidence) = {
+        let store = state.lock_store();
+        match store.reindex_target(id) {
+            Ok(target) => (target?, store.encoding_evidence(id)),
+            Err(e) => {
+                tracing::debug!(buffer_id = %id, error = %e, "fts reindex failed");
+                return None;
+            }
+        }
+    };
+    let file = state.note_to_index(Path::new(target.source_path.as_deref()?))?;
+    let content = jotra_storage::buffer_store::read_indexable_text(&target, evidence);
+    let store = state.lock_store();
+    match store.get(id) {
+        Ok(now) if now.source_path == target.source_path => {}
+        _ => return None,
+    }
+    match store.reindex_with(&target, &file, &content) {
+        Ok(()) => Some(file.key().to_string()),
         Err(e) => {
             tracing::debug!(buffer_id = %id, error = %e, "fts reindex failed");
             None
         }
-    }?;
-    let content = jotra_storage::buffer_store::read_indexable_text(&target);
-    let indexed = {
-        let store = state.lock_store();
-        match store.get(id) {
-            Ok(now) if now.source_path == target.source_path => {}
-            _ => return None,
-        }
-        match store.reindex_with(&target, &content) {
-            Ok(()) => target.source_path,
-            Err(e) => {
-                tracing::debug!(buffer_id = %id, error = %e, "fts reindex failed");
-                None
-            }
-        }
-    };
-    let path = indexed?;
-    holds_own_write(state, Path::new(&path))
-        .then(|| jotra_storage::notes_index::index_key(Path::new(&path)))
+    }
 }
 
 /// Reads a note's text from its file, recording what the file held.
@@ -1368,6 +1756,9 @@ fn reindex_buffer_now(state: &AppState, id: &str) -> Option<String> {
 /// The file is read without the store, which is held to find the row and again
 /// to record what was read (ADR-047); the note's turn keeps a save of it from
 /// landing in between. The bytes are hashed once.
+///
+/// The text is read in the encoding the file is in now, which the row takes
+/// when another program changed it (ADR-049).
 pub fn read_buffer_content_inner(state: &AppState, id: &str) -> Result<Vec<u8>, String> {
     let turn = state.buffer_writes.turn(id);
     read_in_turn(state, &turn)
@@ -1380,11 +1771,12 @@ fn read_note_text(
     state: &AppState,
     id: &str,
 ) -> Result<(BufferDocument, jotra_storage::buffer_store::ReadText), String> {
-    let doc = state
-        .lock_store()
-        .get(id)
-        .map_err(|e| read_failure_message(&e))?;
-    match jotra_storage::buffer_store::read_doc_text(&doc) {
+    let (doc, evidence) = {
+        let store = state.lock_store();
+        let doc = store.get(id).map_err(|e| read_failure_message(&e))?;
+        (doc, store.encoding_evidence(id))
+    };
+    match jotra_storage::buffer_store::read_doc_text_as_it_is(&doc, evidence) {
         Ok(read) => Ok((doc, read)),
         Err(error) => {
             if let StorageError::FileTooLarge { size_bytes } = error {
@@ -1401,61 +1793,141 @@ fn read_note_text(
 /// [`read_buffer_content_inner`] for a caller already holding the note's turn.
 pub fn read_in_turn(state: &AppState, turn: &Turn) -> Result<Vec<u8>, String> {
     let id = turn.key();
-    let (doc, read) = read_note_text(state, id)?;
-    let content = read.text.as_str();
+    follow_renamed_folder(state, id);
+    let (doc, read) = match read_note_text(state, id) {
+        Ok(found) => found,
+        Err(refused) => {
+            // The refusal tells the tab its file is not what it last read, so
+            // it has to hear as well when the file is that again.
+            if let Some(read) = state.disk_state(id) {
+                state.file_tracking().told.record(id, read.hash, None);
+            }
+            return Err(refused);
+        }
+    };
     if let (Some(source_path), Some(bytes)) = (doc.source_path.as_deref(), read.bytes()) {
         let path = Path::new(source_path);
         let digest = jotra_core::hash::sha256_bytes(bytes);
-        let size = bytes.len() as u64;
-        if doc.read_only {
-            state.record_disk_state(id, path, digest, size);
-        } else {
-            let store = state.lock_store();
-            // What is recorded and kept is the file's bytes, which for a file
-            // that is not UTF-8 are not the text handed to the tab: the next
-            // save is guarded against them, and the history keeps them as
-            // they were (ADR-049).
-            //
-            // The reload of an externally changed note comes through here, so
-            // this is where the tab learns what the file holds, and where the
-            // row learns it too (`BufferStore::note_synced_from_disk`).
-            match store.note_synced_from_disk(id, digest, size) {
-                Ok(Some(disk)) => state.set_disk_state(id, disk),
-                Ok(None) => state.record_disk_state(id, path, digest, size),
-                Err(e) => {
-                    tracing::debug!(buffer_id = %id, error = %e, "the read was not recorded on the row");
-                    state.record_disk_state(id, path, digest, size);
-                }
+        match read.encoding {
+            Some(encoding) => {
+                record_text_read(
+                    state,
+                    id,
+                    path,
+                    (doc.line_ending, doc.encoding),
+                    &TextRead {
+                        text: &read.text,
+                        encoding,
+                        bytes,
+                        digest,
+                        modified: read.modified,
+                    },
+                );
+                // The text the tab is about to be given is kept. The text it is
+                // replacing was kept when Jotra read or wrote it, which is what
+                // puts the pre-overwrite text in the store before the reload
+                // lands.
+                keep_what_was_seen(state, path, bytes);
             }
-            // A file that gained or lost its carriage returns while Jotra had
-            // it open is followed rather than written back the old way.
-            let ending = jotra_core::notes::line_ending::LineEnding::detect(content);
-            if ending != doc.line_ending {
-                if let Err(e) = store.set_line_ending(id, ending) {
-                    tracing::debug!(buffer_id = %id, error = %e, "the file's line ending could not be recorded");
-                }
-            }
-            // So is a byte order mark another program added or took away.
-            let encoding = doc.encoding.unwrap_or_else(TextEncoding::utf8);
-            let found = encoding.with_bom_of(bytes);
-            if doc.encoding != Some(found) {
-                if let Err(e) = store.set_encoding(id, Some(found)) {
-                    tracing::debug!(buffer_id = %id, error = %e, "the file's encoding could not be recorded");
-                }
-            }
-            drop(store);
-            // A change no watcher reported can be another program's file
-            // renamed over the note, so the file's id moves with the record:
-            // [`note_file_unchanged`] holds the file against both.
-            state.refresh_source_identity(id, path);
-            // The text the tab is about to be given is kept. The text it is
-            // replacing was kept when Jotra read or wrote it, which is what
-            // puts the pre-overwrite text in the store before the reload
-            // lands.
-            keep_what_was_seen(state, path, bytes);
+            // A read-only row shows a view of its file, which has no ending or
+            // encoding of its own to follow.
+            None => state.set_disk_state(
+                id,
+                DiskState {
+                    hash: digest,
+                    size: bytes.len() as u64,
+                    mtime: read.modified,
+                },
+            ),
         }
     }
     Ok(read.text.into_bytes())
+}
+
+/// The text a note's file was found to hold, and the bytes it was read from
+/// with their digest.
+struct TextRead<'a> {
+    text: &'a str,
+    encoding: TextEncoding,
+    bytes: &'a [u8],
+    digest: jotra_core::hash::Sha256Digest,
+    /// When the file said it was last written, asked before the bytes were
+    /// read.
+    modified: Option<SystemTime>,
+}
+
+/// Records that note `id`'s tab shows what its file at `path` holds.
+///
+/// The reload of an externally changed note ends here, and so does an answer
+/// that takes the file, so this is where the tab learns what the file holds and
+/// where the row learns it too ([`BufferStore::note_synced_from_disk`]). What
+/// is recorded is the file's bytes, which for a file that is not UTF-8 are not
+/// the text handed to the tab: the next save is guarded against them (ADR-049).
+///
+/// `recorded` is the line ending and the encoding the row names. A file whose
+/// carriage returns or encoding another program changed is followed rather
+/// than written back the old way.
+fn record_text_read(
+    state: &AppState,
+    id: &str,
+    path: &Path,
+    recorded: (LineEnding, Option<TextEncoding>),
+    read: &TextRead<'_>,
+) {
+    let disk = DiskState {
+        hash: read.digest,
+        size: read.bytes.len() as u64,
+        mtime: read.modified,
+    };
+    let known = KnownEncoding::of(read.bytes, read.digest, read.encoding);
+    let store = state.lock_store();
+    if let Err(e) = store.note_synced_from_disk(id, disk) {
+        tracing::debug!(buffer_id = %id, error = %e, "the read was not recorded on the row");
+    }
+    state.set_disk_state(id, disk);
+    let (recorded_ending, recorded_encoding) = recorded;
+    let ending = LineEnding::detect(read.text);
+    if ending != recorded_ending {
+        if let Err(e) = store.set_line_ending(id, ending) {
+            tracing::debug!(buffer_id = %id, error = %e, "the file's line ending could not be recorded");
+        }
+    }
+    if recorded_encoding != Some(read.encoding) {
+        if let Err(e) = store.set_encoding(id, Some(read.encoding)) {
+            tracing::debug!(buffer_id = %id, error = %e, "the file's encoding could not be recorded");
+        }
+    }
+    store.remember_known_encoding(id, known);
+    drop(store);
+    // A file that was away when its tab was listed, on a disk that came back
+    // since, is there now and followed from here on: nothing reports the disk.
+    if state.is_removed_on_disk(id) {
+        state.observe_source_file(id, path);
+        state.follow_note_path(id, path);
+    }
+    // A change no watcher reported can be another program's file renamed over
+    // the note, so the file's id moves with the record: [`note_file_unchanged`]
+    // holds the file against both.
+    state.refresh_source_identity(id, path);
+    state.file_tracking().told.forget(id);
+}
+
+/// Records `bytes`, just read from the file of note `id`'s tab, for a write
+/// through the tab of a text made from them: what the guard compares the write
+/// with, and the encoding the bytes are in, which another program can have
+/// changed since the row recorded one and which the write keeps (ADR-049).
+pub(crate) fn record_read_for_write(state: &AppState, id: &str, path: &Path, bytes: &[u8]) {
+    let encoding = state.open_tabs().encoding_of(id, bytes);
+    let digest = jotra_core::hash::sha256_bytes(bytes);
+    state.record_disk_state(id, path, digest, bytes.len() as u64);
+    let Some(encoding) = encoding else {
+        return;
+    };
+    let store = state.lock_store();
+    if let Err(e) = store.set_encoding(id, Some(encoding)) {
+        tracing::debug!(buffer_id = %id, error = %e, "the file's encoding could not be recorded");
+    }
+    store.remember_known_encoding(id, KnownEncoding::of(bytes, digest, encoding));
 }
 
 /// IPC: [`read_buffer_content_inner`] as the frontend sees it.
@@ -1568,18 +2040,20 @@ pub enum NoteDiskAnswer {
 /// (ADR-028 §5), which is the one thing a re-check after a failed save must
 /// not set off.
 ///
+/// `encoding_of` answers the encoding the note's tab reads the bytes found in.
+///
 /// Answers with the bytes it read as well, `None` when nothing was read, so the
 /// caller that keeps them does not read the file again.
 fn note_file_answer_of(
     path: &Path,
     st_flags: Option<u32>,
-    encoding: TextEncoding,
+    encoding_of: impl FnOnce(&[u8]) -> TextEncoding,
 ) -> Result<(NoteDiskAnswer, Option<Vec<u8>>), String> {
     if is_not_downloaded(st_flags) {
         return Ok((NoteDiskAnswer::Undescribed, None));
     }
     Ok(
-        match jotra_storage::buffer_store::read_note_file(path, encoding)
+        match jotra_storage::buffer_store::read_note_file(path, encoding_of)
             .map_err(|e| e.to_string())?
         {
             Some((state, bytes)) => (
@@ -1624,23 +2098,23 @@ pub fn note_disk_state_inner(state: &AppState, id: &str) -> Result<NoteDiskAnswe
 /// computed from are the bytes kept.
 fn note_disk_state_in_turn(state: &AppState, turn: &Turn) -> Result<NoteDiskAnswer, String> {
     let id = turn.key();
-    let (source_path, read_only, encoding) = {
+    follow_renamed_folder(state, id);
+    let (source_path, read_only) = {
         let store = state.lock_store();
         let doc = store.get(id).map_err(|e| e.to_string())?;
         let Some(source_path) = doc.source_path else {
             return Ok(NoteDiskAnswer::NoFile);
         };
-        (
-            source_path,
-            doc.read_only,
-            doc.encoding.unwrap_or_else(TextEncoding::utf8),
-        )
+        (source_path, doc.read_only)
     };
     let path = Path::new(&source_path);
     let (answer, bytes) = note_file_answer_of(
         path,
         jotra_storage::buffer_store::dataless_flags(path),
-        encoding,
+        |bytes| {
+            let encoding = state.open_tabs().encoding_of(id, bytes);
+            encoding.unwrap_or_else(TextEncoding::utf8)
+        },
     )?;
     // This is what a tab asks after it is told its file changed, and the
     // answer decides whether it reloads at all. A tab that leaves the
@@ -1667,7 +2141,8 @@ fn note_disk_state_in_turn(state: &AppState, turn: &Turn) -> Result<NoteDiskAnsw
 /// no modification time, a file marked deleted or an id that differs or
 /// cannot be read all answer `false`, and so does a coarse modification time,
 /// where a same-size edit inside one tick keeps it
-/// ([`crate::watcher::open_files::matches_last_look`]).
+/// ([`crate::watcher::open_files::matches_last_look`]). A file whose folder was
+/// renamed is looked for first, and the tab told where it is.
 #[tauri::command]
 pub async fn note_file_unchanged<R: Runtime>(
     app: AppHandle<R>,
@@ -1691,6 +2166,7 @@ pub fn note_file_unchanged_inner(state: &AppState, id: &str) -> bool {
 /// the look at the file.
 fn note_file_unchanged_in_turn(state: &AppState, turn: &Turn) -> bool {
     let id = turn.key();
+    follow_renamed_folder(state, id);
     let source_path = {
         let store = state.lock_store();
         match store.get(id) {
@@ -1722,20 +2198,26 @@ fn note_file_unchanged_in_turn(state: &AppState, turn: &Turn) -> bool {
 
 /// What resolving a change outside Jotra left behind.
 ///
-/// `conflict_copy_path` names the file the losing text was written to. It is
-/// `None` only when the two texts turned out to be the same text, which the
-/// dirty predicate allows: it fails closed, so a note whose document has not
-/// been compared yet asks the question anyway (ADR-033 §6).
+/// `conflict_copy_path` names the file the losing text is in: the copy this
+/// answer wrote, or one beside the note that held exactly that text already.
+/// It is `None` only when the two texts turned out to be the same text, which
+/// the dirty predicate allows: it fails closed, so a note whose document has
+/// not been compared yet asks the question anyway (ADR-033 §6).
 ///
 /// `content` is what the tab must show afterwards, and is `None` when the tab
 /// keeps what it is already holding. `disk_hash` is the comparison digest of
 /// what the note's file holds once the choice has run, so the tab stops
 /// reading dirty without going back to disk for the answer.
+///
+/// `unsaved` is set when `Keep mine` could not write the tab's text in the
+/// note's encoding. The change is answered and its text is in the copy; the
+/// file holds it still, and the tab's text waits for a save.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ResolveOutcome {
     pub conflict_copy_path: Option<String>,
     pub content: Option<String>,
     pub disk_hash: String,
+    pub unsaved: bool,
 }
 
 /// Carries out the choice a person made about a file that changed under them.
@@ -1744,7 +2226,14 @@ pub struct ResolveOutcome {
 /// note is only touched once that copy is on disk
 /// ([`jotra_core::notes::reload::apply_choice`]). A copy that cannot be written
 /// stops the whole thing, because the alternative is a write that lands over
-/// a text nothing else holds.
+/// a text nothing else holds. A copy that is there already, which a save the
+/// guard stopped leaves, is the copy.
+///
+/// The other program may have saved the file in another encoding than the
+/// note's. `Keep mine` sets its bytes aside as they are, whatever they are.
+/// Taking the file shows its text in the encoding it is in now, which the row
+/// takes with it, and is refused under the code a failed read carries
+/// ([`read_failure_code`]) when the file holds no text to show.
 ///
 /// The editor's text arrives as an argument. It has to: the file is the only
 /// copy of a note (ADR-028 §1), so the one place the unsaved version exists is
@@ -1757,36 +2246,46 @@ pub struct ResolveOutcome {
 /// watcher reports none of them, and a bar is answered once, so the deferral
 /// that collapses a run of keystroke saves has nothing to collapse.
 ///
+/// `Keep mine` of a text the note's encoding has no bytes for sets the file's
+/// text aside all the same and answers the change, leaving the file as it is:
+/// the save that follows is refused for the encoding alone, which Save as UTF-8
+/// is the way out of ([`ResolveOutcome::unsaved`]).
+///
 /// An answer is a write of the tab's text, so it reaches the unsaved-text
-/// journal like a save does ([`keep_unsaved_text`]). Every answer that returns
-/// leaves that text in a file, the note's own or the copy beside it, and
-/// clears the tab's entry. One that fails keeps the text, unless its write was
-/// stopped by the guard, which left the text in a copy beside the note.
+/// journal like a save does ([`keep_unsaved_text`]). One that leaves the text in
+/// a file, the note's own or the copy beside it, clears the tab's entry. One
+/// that fails or leaves it unsaved keeps the text, unless its write was stopped
+/// by the guard, which left the text in a copy beside the note.
 pub fn resolve_external_change_inner(
     state: &AppState,
     id: &str,
     choice: ChangeChoice,
     content: &str,
 ) -> Result<ResolveOutcome, String> {
+    let handovers = state.lock_store().handovers(id);
     let turn = state.buffer_writes.turn(id);
-    resolve_in_turn(state, &turn, choice, content)
+    let asked = TabWrite {
+        turn: &turn,
+        handovers: Some(handovers),
+    };
+    resolve_in_turn(state, asked, choice, content)
 }
 
 /// [`resolve_external_change_inner`] for a caller already holding the note's
 /// turn.
 fn resolve_in_turn(
     state: &AppState,
-    turn: &Turn,
+    asked: TabWrite<'_>,
     choice: ChangeChoice,
     content: &str,
 ) -> Result<ResolveOutcome, String> {
-    let id = turn.key();
-    let answered = answer_external_change(state, turn, choice, content);
+    let answered = answer_external_change(state, asked, choice, content);
     let landing = match &answered {
+        Ok(outcome) if outcome.unsaved => SaveLanding::NotLanded,
         Ok(_) => SaveLanding::Landed,
         Err(refused) => refused.landing,
     };
-    keep_unsaved_text(state, id, content, landing, None);
+    keep_unsaved_text(state, asked, content, landing, None);
     answered.map_err(|refused| refused.message)
 }
 
@@ -1794,17 +2293,18 @@ fn resolve_in_turn(
 /// tab's text when there was none.
 fn answer_external_change(
     state: &AppState,
-    turn: &Turn,
+    asked: TabWrite<'_>,
     choice: ChangeChoice,
     content: &str,
 ) -> Result<ResolveOutcome, SaveRefused> {
-    let id = turn.key();
+    let id = asked.id();
     // An answer is a write, so it waits out a held removal like any other one
     // and for the same reasons ([`wait_out_a_held_removal`]): the path read
     // below is the one a move has already left the row on, and a file that
     // turned out to be gone is refused rather than written back. Before the
     // store lock, which answering a hold needs.
     wait_out_a_held_removal(state, id, RemovedFile::Refuse).map_err(SaveRefused::not_landed)?;
+    follow_renamed_folder(state, id);
     let (source_path, line_ending, encoding) = {
         let store = state.lock_store();
         let doc = store
@@ -1827,7 +2327,7 @@ fn answer_external_change(
     let path = Path::new(&source_path);
     answer_external_change_at(
         state,
-        turn,
+        asked,
         path,
         dataless_flags(path),
         line_ending,
@@ -1855,10 +2355,15 @@ pub fn resolve_external_change_at(
     choice: ChangeChoice,
     content: &str,
 ) -> Result<ResolveOutcome, String> {
+    let handovers = state.lock_store().handovers(id);
     let turn = state.buffer_writes.turn(id);
+    let asked = TabWrite {
+        turn: &turn,
+        handovers: Some(handovers),
+    };
     answer_external_change_at(
         state,
-        &turn,
+        asked,
         path,
         st_flags,
         line_ending,
@@ -1879,7 +2384,7 @@ pub fn resolve_external_change_at(
 #[allow(clippy::too_many_arguments)]
 fn answer_external_change_at(
     state: &AppState,
-    turn: &Turn,
+    asked: TabWrite<'_>,
     path: &Path,
     st_flags: Option<u32>,
     line_ending: LineEnding,
@@ -1887,7 +2392,7 @@ fn answer_external_change_at(
     choice: ChangeChoice,
     content: &str,
 ) -> Result<ResolveOutcome, SaveRefused> {
-    let id = turn.key();
+    let id = asked.id();
     if is_not_downloaded(st_flags) {
         return Err(SaveRefused::not_landed(format!(
             "{ERR_FILE_NOT_DOWNLOADED}: {} has not been downloaded",
@@ -1900,6 +2405,7 @@ fn answer_external_change_at(
     // One read. Two would let the copy and the text handed to the tab come
     // from different versions of the file, which is the failure this whole
     // unit is about.
+    let modified = modified_time_of(path);
     let disk_bytes = std::fs::read(path).map_err(|e| {
         SaveRefused::not_landed(format!(
             "{}: {} could not be read ({e})",
@@ -1907,73 +2413,127 @@ fn answer_external_change_at(
             path.display()
         ))
     })?;
-    // Read in the note's encoding (ADR-049), as the tab would read it.
-    let disk_text = encoding
-        .decode(&disk_bytes)
-        .map_err(|_| {
-            SaveRefused::not_landed(format!(
-                "{ERR_WRITE_FAILED}: {} is not text",
-                path.display()
-            ))
-        })?
-        .into_owned();
-
-    let disk_hash = encoding.comparison_digest_hex(&disk_bytes);
+    let found = DiskState {
+        hash: jotra_core::hash::sha256_bytes(&disk_bytes),
+        size: disk_bytes.len() as u64,
+        mtime: modified,
+    };
+    let evidence = state.lock_store().encoding_evidence(id);
+    let found_in = evidence.encoding_since(encoding, &disk_bytes);
+    let on_disk = text_to_take(&disk_bytes, found_in);
+    let record_taken = |taken: &TakenText| {
+        record_text_read(
+            state,
+            id,
+            path,
+            (line_ending, Some(encoding)),
+            &TextRead {
+                text: &taken.text,
+                encoding: taken.encoding,
+                bytes: &disk_bytes,
+                digest: found.hash,
+                modified: found.mtime,
+            },
+        );
+    };
     let mine_hash = jotra_core::hash::comparison_digest_hex(content.as_bytes());
 
     // The two texts are the same text. Writing a copy would put a duplicate
     // in the notes folder for a difference nobody can see, and writing the
     // note would rewrite its line endings for one.
-    if disk_hash == mine_hash {
-        state.record_disk_state_bytes(id, path, &disk_bytes);
+    if let Some(taken) = on_disk
+        .as_ref()
+        .ok()
+        .filter(|taken| taken.hash == mine_hash)
+    {
+        record_taken(taken);
         return Ok(ResolveOutcome {
             conflict_copy_path: None,
             content: None,
-            disk_hash,
+            disk_hash: mine_hash,
+            unsaved: false,
         });
     }
-
-    // Both sides, before either is applied (ADR-028 §5, spec 205). The file's
-    // text is about to be replaced or the tab's is about to be dropped, and
-    // which of the two it is depends on an answer that has not run yet.
-    keep_what_was_seen(state, path, &disk_bytes);
-    let mine = line_ending.apply(content);
-    match encoding.encode(&mine) {
-        Ok(bytes) => keep_what_was_seen(state, path, &bytes),
-        Err(_) => keep_what_was_seen(state, path, mine.as_bytes()),
-    }
+    let file_hash = match &on_disk {
+        Ok(taken) => taken.hash.clone(),
+        Err(_) => found_in.comparison_digest_hex(&disk_bytes),
+    };
 
     let outcome = apply_choice(choice);
-    let losing: Cow<'_, str> = match outcome.write_conflict_copy_of {
-        // The editor's text is LF whatever the file uses, so the note's own
-        // ending goes back on: the copy is the note's text in a file of its
-        // own, and a save of the note would have written it the same way.
-        Side::Mine => line_ending.apply(content),
-        // The bytes the file was found holding, kept as they were found. The
-        // recorded ending is the note's, and the program that just rewrote
-        // this file is under no obligation to have used it.
-        Side::Disk => Cow::Borrowed(disk_text.as_str()),
+    // Before anything is written: a file with no text to show is one the tab
+    // cannot take.
+    let taken = match outcome.then {
+        Action::WriteMine => None,
+        Action::TakeDisk | Action::TakeDiskAndShowCopy => {
+            Some(on_disk.map_err(|error| SaveRefused::not_landed(read_failure_message(&error)))?)
+        }
     };
-    let stamp = ignore_stamper(state);
-    let copy = write_conflict_copy(path, &losing, chrono::Utc::now(), Some(&stamp))
-        .map_err(|e| SaveRefused::not_landed(save_failure_message(&e)))?;
+
+    // Both sides, before either is applied (ADR-028 §5, spec 205). The file's
+    // text is about to be replaced or the tab's is about to be dropped.
+    keep_what_was_seen(state, path, &disk_bytes);
+    // The editor's text is LF whatever the file uses, so the note's own ending
+    // goes back on, as a save of the note would have written it.
+    let mine = line_ending.apply(content);
+    let encoded = encoding.encode(&mine);
+    let has_bytes_for_mine = encoded.is_ok();
+    let mine_as_saved = encoded.unwrap_or(Cow::Borrowed(mine.as_bytes()));
+    keep_what_was_seen(state, path, &mine_as_saved);
+
+    let losing = outcome.write_conflict_copy_of;
+    let held: Vec<&[u8]> = match losing {
+        // A save the guard stopped wrote its copy in the note's encoding, and
+        // an answer writes one in UTF-8.
+        Side::Mine => vec![mine.as_bytes(), &mine_as_saved[..]],
+        Side::Disk => vec![&disk_bytes[..]],
+    };
+    let (copy, copy_key) = match find_conflict_copy(path, &held) {
+        Some(copy) => (copy, None),
+        None => {
+            let stamp = ignore_stamper(state);
+            let now = chrono::Utc::now();
+            let copy = match losing {
+                Side::Mine => write_conflict_copy(path, &mine, now, Some(&stamp)),
+                // The bytes the file was found holding, kept as they were
+                // found: the program that just rewrote it is under no
+                // obligation to have used the note's line ending or encoding.
+                Side::Disk => write_conflict_copy_bytes(path, &disk_bytes, now, Some(&stamp)),
+            }
+            .map_err(|e| SaveRefused::not_landed(save_failure_message(&e)))?;
+            let key = index_copy(state, &copy);
+            (copy, key)
+        }
+    };
     let conflict_copy_path = Some(copy.to_string_lossy().into_owned());
-    let copy_key = index_copy(state, &copy);
-    if outcome.write_conflict_copy_of == Side::Mine {
+    if losing == Side::Mine {
         state.lock_store().remember_text_written_beside(id, content);
     }
 
     let mut rewritten = None;
     let mut set_aside = Vec::new();
-    let answered = match outcome.then {
-        Action::WriteMine => {
+    let answered = match taken {
+        None if !has_bytes_for_mine => {
+            // The change is answered, so the guard, the watcher and the file's
+            // id start from the file as it is, and only the encoding stands
+            // between the tab's text and it.
+            state.set_disk_state(id, found);
+            state.refresh_source_identity(id, path);
+            state.file_tracking().told.forget(id);
+            Ok(ResolveOutcome {
+                conflict_copy_path,
+                content: None,
+                disk_hash: file_hash,
+                unsaved: true,
+            })
+        }
+        None => {
             // What the file holds is beside the note now, so the write guard
             // has nothing left to protect and the save may land. Recording it
             // is also what makes the record true: Jotra has read this file.
-            state.record_disk_state_bytes(id, path, &disk_bytes);
+            state.set_disk_state(id, found);
             write_note_source_unannounced(
                 state,
-                turn,
+                asked,
                 content,
                 RemovedFile::Refuse,
                 None,
@@ -1985,25 +2545,63 @@ fn answer_external_change_at(
                     conflict_copy_path,
                     content: None,
                     disk_hash: written.unwrap_or(mine_hash),
+                    unsaved: false,
                 }
             })
         }
-        Action::TakeDisk | Action::TakeDiskAndShowCopy => {
+        Some(taken) => {
             // The file is left exactly as the other program wrote it. The tab
             // takes its text, and the record moves with it.
-            state.record_disk_state_bytes(id, path, &disk_bytes);
+            record_taken(&taken);
             Ok(ResolveOutcome {
                 conflict_copy_path,
-                content: Some(disk_text),
-                disk_hash,
+                content: Some(taken.text),
+                disk_hash: taken.hash,
+                unsaved: false,
             })
         }
     };
-    announce_indexed(
-        &state.event_bus,
+    announce_once_indexed(
+        state,
         rewritten.into_iter().chain(copy_key).chain(set_aside),
+        announce_indexed,
     );
     answered
+}
+
+/// When the file at `path` says it was last written, `None` when it does not
+/// say.
+fn modified_time_of(path: &Path) -> Option<SystemTime> {
+    lookup::metadata(path)
+        .and_then(|metadata| metadata.modified())
+        .ok()
+}
+
+/// A file's text as an answer hands it to the tab.
+struct TakenText {
+    encoding: TextEncoding,
+    text: String,
+    /// What the tab compares its document with
+    /// ([`jotra_core::hash::comparison_digest_hex`]).
+    hash: String,
+}
+
+/// The text `bytes` hold for a tab that takes them, in `expected` or, when they
+/// are not text in it, in the encoding an open of the file would find.
+///
+/// The person asked for this file, so the encoding is worked out as it is for
+/// a file they open (ADR-049). One that an open would show as binary, or read
+/// with characters standing in for bytes, has no text to hand over: the next
+/// save would write it back changed.
+fn text_to_take(bytes: &[u8], expected: TextEncoding) -> Result<TakenText, StorageError> {
+    let found = decode_file_in(bytes, Some(expected))
+        .filter(|found| !found.replaced)
+        .ok_or(NotInEncoding { encoding: expected })?;
+    Ok(TakenText {
+        hash: jotra_core::hash::comparison_digest_hex(found.text.as_bytes()),
+        text: found.text.into_owned(),
+        encoding: found.encoding,
+    })
 }
 
 /// IPC: [`resolve_external_change_inner`] as the bar calls it.
@@ -2015,8 +2613,8 @@ pub async fn resolve_external_change<R: Runtime>(
     content: String,
 ) -> Result<ResolveOutcome, String> {
     let ticket = note_ticket(&app, &buffer_id);
-    run_in_turn(app, ticket, ERR_WRITE_FAILED, move |state, turn| {
-        resolve_in_turn(state, turn, choice, &content)
+    run_write_in_turn(app, ticket, move |state, asked| {
+        resolve_in_turn(state, asked, choice, &content)
     })
     .await
 }
@@ -2033,15 +2631,18 @@ pub struct UnsavedNote {
 ///
 /// Called on the way out: when a tab closes, when the window closes and when
 /// Jotra quits, with whatever the editor holds that is not known to be on disk.
-/// Called too while a bar holds a note's saves, on the autosave's debounce,
-/// with the text the editor is holding back. A save that failed has journaled
-/// its text already. What this adds is text the editor held back while a bar
-/// was asking about the note's file, which no save ever carried. The next
-/// launch restores all of it ([`crate::state::restore_unsaved_text`]).
+/// Called too for text that waits longer than a few seconds for its write:
+/// while a bar holds a note's saves, while a save does not answer, and under a
+/// long autosave delay. A save that failed has journaled its text already. The
+/// next launch restores all of it ([`crate::state::restore_unsaved_text`]).
 ///
 /// Text a dated copy beside the note already holds is left out, compared by
 /// hash: a save the guard stopped wrote it there, and journaling it would put
 /// a second copy beside the note at the next launch (ADR-033 decision 15).
+///
+/// What is kept is counted under the same hold of the store
+/// ([`BufferStore::handovers`]), so a save of older text that lands later
+/// leaves it where it is.
 #[tauri::command]
 pub fn record_unsaved_notes(
     state: State<'_, AppState>,
@@ -2056,7 +2657,7 @@ pub fn record_unsaved_notes(
 /// the call fails once the rest are written, so the editor keeps its own copy
 /// of that text rather than drop it.
 pub fn record_unsaved_notes_inner(state: &AppState, notes: Vec<UnsavedNote>) -> Result<(), String> {
-    let store = state.lock_store();
+    let mut store = state.lock_store();
     let now = chrono::Utc::now();
     let total = notes.len();
     let mut unkept = 0usize;
@@ -2064,7 +2665,7 @@ pub fn record_unsaved_notes_inner(state: &AppState, notes: Vec<UnsavedNote>) -> 
         if store.copy_beside_holds(&note.id, &note.content) {
             continue;
         }
-        if let Err(e) = store.record_unsaved_text(&note.id, &note.content, now) {
+        if let Err(e) = store.hand_over_unsaved_text(&note.id, &note.content, now) {
             tracing::warn!(buffer_id = %note.id, error = %e, "unsaved text could not be journaled");
             unkept += 1;
         }
@@ -2077,6 +2678,36 @@ pub fn record_unsaved_notes_inner(state: &AppState, notes: Vec<UnsavedNote>) -> 
     Ok(())
 }
 
+/// IPC: keeps what was typed for note `note_id` before its file opened, under
+/// `id`, an id of its own that the window made
+/// ([`BufferStore::record_typed_ahead`], ADR-044 §2). Once the note's text has it,
+/// [`discard_unsaved_text`] drops it by that id.
+#[tauri::command]
+pub fn keep_typed_ahead(
+    state: State<'_, AppState>,
+    id: String,
+    note_id: String,
+    content: String,
+) -> Result<(), String> {
+    keep_typed_ahead_inner(&state, &id, &note_id, &content)
+}
+
+/// [`keep_typed_ahead`] as everything but the IPC boundary sees it.
+pub fn keep_typed_ahead_inner(
+    state: &AppState,
+    id: &str,
+    note_id: &str,
+    content: &str,
+) -> Result<(), String> {
+    let kept = state
+        .lock_store()
+        .record_typed_ahead(id, note_id, content, chrono::Utc::now());
+    kept.map_err(|e| {
+        tracing::warn!(buffer_id = %note_id, error = %e, "text typed for a file that has not opened could not be journaled");
+        format!("{ERR_WRITE_FAILED}: text typed for a file that has not opened could not be kept")
+    })
+}
+
 /// IPC: drops the unsaved-text journal entries of the tabs whose unsaved text
 /// the person chose to lose ("Close and lose changes").
 ///
@@ -2084,7 +2715,9 @@ pub fn record_unsaved_notes_inner(state: &AppState, notes: Vec<UnsavedNote>) -> 
 /// the save that failed left in the journal would come back at the next
 /// launch, beside the note, after the person was told it was gone. Text an
 /// earlier tab of the note handed over was never in the closing tab, so it is
-/// not what the person chose to lose, and it stays (ADR-044 §3).
+/// not what the person chose to lose, and it stays (ADR-044 §3). The drop is
+/// counted as a handover is, so a save still on its way that fails does not
+/// put the text back.
 #[tauri::command]
 pub fn discard_unsaved_text(state: State<'_, AppState>, ids: Vec<String>) -> Result<(), String> {
     discard_unsaved_text_inner(&state, &ids)
@@ -2092,20 +2725,37 @@ pub fn discard_unsaved_text(state: State<'_, AppState>, ids: Vec<String>) -> Res
 
 /// [`discard_unsaved_text`] as everything but the IPC boundary sees it.
 pub fn discard_unsaved_text_inner(state: &AppState, ids: &[String]) -> Result<(), String> {
-    let store = state.lock_store();
+    let mut store = state.lock_store();
     for id in ids {
-        store.clear_unsaved_text(id).map_err(|e| e.to_string())?;
+        store.discard_unsaved_text(id).map_err(|e| e.to_string())?;
     }
     Ok(())
 }
 
+/// How long the listing of the tabs waits for their files. The window shows no
+/// tab before it ends.
+const TAB_FILES_LIMIT: Duration = Duration::from_secs(1);
+
+/// How long the files that did not answer in [`TAB_FILES_LIMIT`] are waited for
+/// behind the window.
+const SILENT_FILES_LIMIT: Duration = Duration::from_secs(60 * 60);
+
 /// IPC: [`list_active_buffers_inner`], off the main thread: it measures every
-/// restored file and starts following each one.
+/// restored file and starts following each one. A file that did not answer is
+/// followed once it does, behind the answer.
 #[tauri::command]
 pub async fn list_active_buffers<R: Runtime>(
     app: AppHandle<R>,
 ) -> Result<Vec<BufferDocument>, String> {
-    run_blocking(app, ERR_READ_FAILED, list_active_buffers_inner).await
+    let (docs, silent) = run_blocking(app.clone(), ERR_READ_FAILED, list_open_tabs).await?;
+    if !silent.is_empty() {
+        std::thread::spawn(move || {
+            lookup::ask_each(silent, Instant::now() + SILENT_FILES_LIMIT, move |id| {
+                follow_once_it_answers(&app.state::<AppState>(), &id)
+            });
+        });
+    }
+    Ok(docs)
 }
 
 /// The tabs the last session left open, each file measured before anything
@@ -2117,58 +2767,198 @@ pub async fn list_active_buffers<R: Runtime>(
 /// moved is recorded on the row without the stamp a read leaves.
 /// A path with no file behind it is listed at the size on record, so a tab
 /// whose file was over the size Jotra opens without asking stays unread until
-/// its file is measured again, and is asked about when it comes back.
+/// its file is measured again, and is asked about when it comes back. So is
+/// one on a share that does not answer: the other tabs do not wait for it.
+///
+/// A file renamed only in case while Jotra was closed is still found by its old
+/// name on a disk that ignores case, and every open asks for it by the name on
+/// disk. The row takes that name here, or the next open would find no tab on the
+/// file and make a second one.
+///
+/// The launch lets a tab write the path its row names
+/// ([`crate::state::bless_persisted_sources`]). The path that leads to is
+/// recorded here, where the disk is asked.
 ///
 /// This is also where a restored tab starts being followed. A tab nobody has
 /// brought to the front is the one most likely to be sitting on a file that
 /// moved on, so waiting for the user to click it would leave the whole
 /// restored session unwatched.
 pub fn list_active_buffers_inner(state: &AppState) -> Result<Vec<BufferDocument>, String> {
-    let mut docs = {
+    list_open_tabs(state).map(|(docs, _)| docs)
+}
+
+/// [`list_active_buffers_inner`], with the ids of the tabs whose files did not
+/// answer.
+fn list_open_tabs(state: &AppState) -> Result<(Vec<BufferDocument>, Vec<String>), String> {
+    let mut docs = state
+        .lock_store()
+        .list_by_status(BufferStatus::Active)
+        .map_err(|e| e.to_string())?;
+    let paths: Vec<Option<String>> = docs.iter().map(|doc| doc.source_path.clone()).collect();
+    let found = lookup::ask_each(paths, Instant::now() + TAB_FILES_LIMIT, |path| {
+        path.as_deref().map(TabFile::at)
+    });
+
+    let mut silent = Vec::new();
+    let mut answered = Vec::new();
+    {
         let store = state.lock_store();
-        store
-            .list_by_status(BufferStatus::Active)
-            .map_err(|e| e.to_string())?
-    };
-    let mut moved: Vec<(String, u64)> = Vec::new();
-    for doc in docs.iter_mut().filter(|doc| doc.source_path.is_some()) {
-        if let Some(size) = measured_size(doc).filter(|size| *size != doc.size_bytes) {
-            doc.size_bytes = size;
-            moved.push((doc.id.clone(), size));
-        }
-    }
-    if !moved.is_empty() {
-        let store = state.lock_store();
-        for (id, size) in moved {
-            if let Err(e) = store.record_size(&id, size) {
-                tracing::debug!(buffer_id = %id, error = %e, "the measured size was not recorded");
+        for (doc, file) in docs.iter_mut().zip(found) {
+            match file {
+                None => silent.push(doc.id.clone()),
+                Some(None) => {}
+                Some(Some(file)) => {
+                    take_what_is_on_disk(&store, doc, &file);
+                    answered.push((doc.clone(), file));
+                }
             }
         }
     }
-    for doc in &docs {
-        state.follow_note_file(doc);
+    for (doc, file) in answered {
+        follow_tab_file(state, &doc, file);
     }
-    Ok(docs)
+    Ok((docs, silent))
 }
 
-/// The size of the file behind `doc`, from a stat: `None` for a note with no
-/// file, and for a path that holds no file.
-pub(crate) fn measured_size(doc: &BufferDocument) -> Option<u64> {
-    let meta = std::fs::metadata(doc.source_path.as_deref()?).ok()?;
-    meta.is_file().then_some(meta.len())
+/// Follows the file of note `id`'s tab, which did not answer while the tabs
+/// were listed. Waits for it for as long as it takes, on a thread nobody waits
+/// for. A tab that closed meanwhile, or whose file moved, is followed by
+/// whatever did that.
+fn follow_once_it_answers(state: &AppState, id: &str) {
+    let row = |store: &BufferStore| {
+        let doc = store.get(id).ok()?;
+        (doc.status == BufferStatus::Active).then_some(doc)
+    };
+    let Some(seen) = row(&state.lock_store()) else {
+        return;
+    };
+    let Some(path) = seen.source_path.as_deref() else {
+        return;
+    };
+    let file = TabFile::at(path);
+    let doc = {
+        let store = state.lock_store();
+        let Some(mut doc) = row(&store).filter(|doc| doc.source_path == seen.source_path) else {
+            return;
+        };
+        take_what_is_on_disk(&store, &mut doc, &file);
+        doc
+    };
+    follow_tab_file(state, &doc, file);
 }
+
+/// Puts what a look at the file of `doc`'s tab found on its row: the size it
+/// has now, and the name it has on disk.
+fn take_what_is_on_disk(store: &BufferStore, doc: &mut BufferDocument, file: &TabFile) {
+    let Some(size) = file.size else {
+        return;
+    };
+    if size != doc.size_bytes {
+        doc.size_bytes = size;
+        if let Err(e) = store.record_size(&doc.id, size) {
+            tracing::debug!(buffer_id = %doc.id, error = %e, "the measured size was not recorded");
+        }
+    }
+    if let Some(path) = file.name_on_disk(doc) {
+        if let Err(e) = take_name_on_disk(store, doc, path) {
+            tracing::debug!(buffer_id = %doc.id, error = %e, "the name on disk was not kept");
+        }
+    }
+}
+
+/// Starts following the file of `doc`'s tab, which may be written under the
+/// path it leads to as well.
+fn follow_tab_file(state: &AppState, doc: &BufferDocument, file: TabFile) {
+    if let Some(leads_to) = file.leads_to {
+        state.authorized_paths.record_blessed_source(leads_to);
+    }
+    state.follow_note_file(doc);
+}
+
+/// What a look at the path of a tab's file found, asked of the disk with the
+/// store let go.
+pub(crate) struct TabFile {
+    /// The file's size, from a stat: `None` for a path that holds no file.
+    pub size: Option<u64>,
+    /// Whether nothing is at the path, which is not the same as a path the
+    /// disk will not describe.
+    pub is_missing: bool,
+    /// Where the path leads, as the filesystem spells it.
+    leads_to: Option<String>,
+}
+
+impl TabFile {
+    pub(crate) fn at(path: &str) -> Self {
+        let path = Path::new(path);
+        let metadata = lookup::metadata(path);
+        Self {
+            is_missing: metadata
+                .as_ref()
+                .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound),
+            size: metadata
+                .ok()
+                .filter(std::fs::Metadata::is_file)
+                .map(|metadata| metadata.len()),
+            leads_to: crate::security::canonicalize_for_authorization(path).ok(),
+        }
+    }
+
+    /// The path the file has on disk, when `doc`'s row has the same path in
+    /// another case or another Unicode form.
+    ///
+    /// `None` for a path that leads anywhere else, which is a link: the tab
+    /// stays on the path the person opened.
+    pub(crate) fn name_on_disk(&self, doc: &BufferDocument) -> Option<String> {
+        let recorded = doc.source_path.as_deref()?;
+        self.leads_to
+            .clone()
+            .filter(|leads_to| leads_to != recorded && name_key(leads_to) == name_key(recorded))
+    }
+}
+
+/// Puts the tab on `path`, the name its file has on disk, unless another tab
+/// has that path already: no two tabs hold one.
+///
+/// A title that is the file's own name goes with it, and is written first: a
+/// row cut off between the two still has the old path, and the next launch
+/// does both again.
+pub(crate) fn take_name_on_disk(
+    store: &BufferStore,
+    doc: &mut BufferDocument,
+    path: String,
+) -> Result<(), StorageError> {
+    if store.find_active_by_source_path(&path)?.is_some() {
+        return Ok(());
+    }
+    let name = crate::commands::notes::note_name(Path::new(&path));
+    if doc.title != name && name_key(&doc.title) == name_key(&name) {
+        store.rename(&doc.id, &name)?;
+        doc.title = name;
+    }
+    store.update_source_path(&doc.id, &path)?;
+    doc.source_path = Some(path);
+    Ok(())
+}
+
+/// How long a closing tab waits for its file to say where its path leads. The
+/// stamp of a save ages out by itself.
+const STAMP_LIMIT: Duration = Duration::from_millis(250);
 
 /// Drops the stamp the note's last save left, so a stamp cannot outlive the
 /// tab that made it.
 ///
-/// A note that never reached a file has nothing stamped.
-fn forget_ignore_stamp(state: &AppState, doc: &BufferDocument, context: &'static str) {
-    let Some(path) = doc.source_path.as_deref() else {
+/// A note that never reached a file has nothing stamped. The stamp is keyed by
+/// where the path leads, which the disk is asked with the store let go.
+fn forget_ignore_stamp(state: &AppState, source_path: Option<&str>, context: &'static str) {
+    let Some(path) = source_path.map(PathBuf::from) else {
         return;
     };
-    let key = jotra_core::watcher::ignore::source_key(&crate::watcher::handler::ignore_key_path(
-        Path::new(path),
-    ));
+    let Some(resolved) = lookup::ask(Instant::now() + STAMP_LIMIT, move || {
+        crate::watcher::handler::ignore_key_path(&path)
+    }) else {
+        return;
+    };
+    let key = jotra_core::watcher::ignore::source_key(&resolved);
     let mut ignore = recover_poison(state.watcher_ignore.lock(), context);
     ignore.remove(&key);
 }
@@ -2197,11 +2987,47 @@ pub(crate) fn released_source(store: &BufferStore, source_path: Option<String>) 
 /// may write a file from outside the notes folder; reopening it blesses it
 /// again.
 pub(crate) fn revoke_released(state: &AppState, released: &[String]) {
-    for path in released {
-        state.authorized_paths.revoke_blessed_source(path);
-    }
+    let taken = state.authorized_paths.revoke_blessed_sources(released);
+    bless_what_is_open(state, taken);
     // A file put away is one a waiting `jotra --wait` is answered for.
     crate::instance::tabs_closed(state, released);
+}
+
+/// Blesses each of `paths` that an open tab shows: a file opened since the store
+/// was let go, or one a closed row named by a path that now leads to it.
+fn bless_what_is_open(state: &AppState, paths: Vec<String>) {
+    let store = state.lock_store();
+    for path in paths {
+        if let Ok(Some(_)) = store.find_active_by_source_path(&path) {
+            state.authorized_paths.record_blessed_source(path);
+        }
+    }
+}
+
+/// Takes the earlier versions of the file that went from `from` to `to` along
+/// ([`jotra_storage::note_history::NoteHistoryStore::follow_move`]).
+pub(crate) fn versions_follow(state: &AppState, from: &Path, to: &Path) {
+    if let Err(error) = state.note_history.follow_move(from, to) {
+        tracing::warn!(
+            note = %jotra_storage::paths::file_name_only(&to.to_string_lossy()),
+            %error,
+            "the earlier versions of a file could not follow it to its new name"
+        );
+    }
+}
+
+/// Takes back the permission to write `from`, which a note's file has left for
+/// another name: what stands there next is not the file the person opened. The
+/// path may be held as it is spelled and as its folder leads to it.
+pub(crate) fn release_left_path(state: &AppState, from: &Path) {
+    let mut left = vec![from.to_string_lossy().into_owned()];
+    if let (Some(folder), Some(name)) = (from.parent(), from.file_name()) {
+        if let Ok(folder) = crate::security::canonicalize_root(folder) {
+            left.push(folder.join(name).to_string_lossy().into_owned());
+        }
+    }
+    let taken = state.authorized_paths.revoke_blessed_sources(&left);
+    bless_what_is_open(state, taken);
 }
 
 /// IPC: closes one tab.
@@ -2212,27 +3038,43 @@ pub(crate) fn revoke_released(state: &AppState, released: &[String]) {
 /// closed reopen without a word. So is the permission to write the file.
 ///
 /// Waits for the note's turn, so a write still landing finishes before the
-/// record of it is forgotten.
+/// record of it is forgotten. What the close asks the disk comes last, with the
+/// store and the turn let go. A file nobody named takes its name before all of
+/// it, in a turn of its own ([`name_files_left`]).
 pub fn close_buffer_inner(state: &AppState, id: &str) -> Result<(), String> {
-    let _turn = state.buffer_writes.turn(id);
-    let released = {
+    name_files_left(state, &[id.to_string()]);
+    let turn = state.buffer_writes.turn(id);
+    let (source_path, released) = {
         let store = state.lock_store();
         let doc = store.get(id).map_err(|e| e.to_string())?;
-        forget_ignore_stamp(state, &doc, "commands::buffer::close_buffer");
         // A note whose tab has been closed is one the person has already put
         // away, so its first line no longer renames its file unasked.
         if let Some(path) = doc.source_path.as_deref() {
             state.retitle_watch.closed(std::path::Path::new(path));
         }
         store.close(id).map_err(|e| e.to_string())?;
-        released_source(&store, doc.source_path)
+        let released = released_source(&store, doc.source_path.clone());
+        (doc.source_path, released)
     };
+    forget_open_file(state, id);
+    drop(turn);
     revoke_released(state, released.as_slice());
+    forget_ignore_stamp(
+        state,
+        source_path.as_deref(),
+        "commands::buffer::close_buffer",
+    );
+    Ok(())
+}
+
+/// Drops what this process knows of the file behind note `id`, whose tab is
+/// gone.
+fn forget_open_file(state: &AppState, id: &str) {
     state.forget_disk_state(id);
     state.forget_source_record(id);
+    state.file_tracking().told.forget(id);
     state.stop_following_note(id);
     state.preview_render_cache.release_buffer(id);
-    Ok(())
 }
 
 #[tauri::command]
@@ -2246,12 +3088,13 @@ pub async fn close_buffer<R: Runtime>(app: AppHandle<R>, id: String) -> Result<(
 /// [`close_buffer_inner`] for several tabs at once, each closed after its
 /// note's turn.
 pub fn close_buffers_inner(state: &AppState, ids: &[String]) -> Result<(), String> {
+    name_files_left(state, ids);
     // One turn per note, taken in one order, so two closes of overlapping
     // sets cannot each hold a turn the other is waiting for.
     let mut order: Vec<&String> = ids.iter().collect();
     order.sort();
     order.dedup();
-    let _turns: Vec<Turn> = order
+    let turns: Vec<Turn> = order
         .into_iter()
         .map(|id| state.buffer_writes.turn(id))
         .collect();
@@ -2272,13 +3115,11 @@ pub fn close_buffers_inner(state: &AppState, ids: &[String]) -> Result<(), Strin
             .filter_map(|source| released_source(&store, source))
             .collect()
     };
-    revoke_released(state, &released);
     for id in ids {
-        state.forget_disk_state(id);
-        state.forget_source_record(id);
-        state.stop_following_note(id);
-        state.preview_render_cache.release_buffer(id);
+        forget_open_file(state, id);
     }
+    drop(turns);
+    revoke_released(state, &released);
     Ok(())
 }
 
@@ -2298,20 +3139,20 @@ pub fn delete_buffer_inner(state: &AppState, id: &str) -> Result<(), String> {
 /// [`delete_buffer_inner`] for a caller already holding the note's turn.
 pub(crate) fn delete_buffer_in_turn(state: &AppState, turn: &Turn) -> Result<(), String> {
     let id = turn.key();
-    let released = {
+    let (source_path, released) = {
         let store = state.lock_store();
-        let doc = store.get(id).ok();
-        if let Some(doc) = doc.as_ref() {
-            forget_ignore_stamp(state, doc, "commands::buffer::delete_buffer");
-        }
+        let source_path = store.get(id).ok().and_then(|doc| doc.source_path);
         store.delete(id).map_err(|e| e.to_string())?;
-        released_source(&store, doc.and_then(|doc| doc.source_path))
+        let released = released_source(&store, source_path.clone());
+        (source_path, released)
     };
+    forget_open_file(state, id);
     revoke_released(state, released.as_slice());
-    state.forget_disk_state(id);
-    state.forget_source_record(id);
-    state.stop_following_note(id);
-    state.preview_render_cache.release_buffer(id);
+    forget_ignore_stamp(
+        state,
+        source_path.as_deref(),
+        "commands::buffer::delete_buffer",
+    );
     Ok(())
 }
 
@@ -2319,6 +3160,48 @@ pub(crate) fn delete_buffer_in_turn(state: &AppState, turn: &Turn) -> Result<(),
 pub async fn delete_buffer<R: Runtime>(app: AppHandle<R>, id: String) -> Result<(), String> {
     run_blocking(app, ERR_COMMAND_STOPPED, move |state| {
         delete_buffer_inner(state, &id)
+    })
+    .await
+}
+
+/// Deletes the rows of the closed tabs among `ids`, and with them any permission
+/// to write the files they named that no open tab still holds. Answers the rows
+/// that went.
+///
+/// A file that is open again keeps its row, which its tab saves through. The
+/// store is held from the look at the rows until they have gone, so a file opened
+/// at the same moment has the row it had or one of its own.
+pub fn delete_closed_buffers_inner(
+    state: &AppState,
+    ids: &[String],
+) -> Result<Vec<String>, String> {
+    let named: std::collections::HashSet<&str> = ids.iter().map(String::as_str).collect();
+    let (deleted, released) = {
+        let store = state.lock_store();
+        let mut closed = store
+            .list_by_status(BufferStatus::History)
+            .map_err(|e| e.to_string())?;
+        closed.retain(|doc| named.contains(doc.id.as_str()));
+        let deleted: Vec<String> = closed.iter().map(|doc| doc.id.clone()).collect();
+        store.delete_many(&deleted).map_err(|e| e.to_string())?;
+        let released: Vec<String> = closed
+            .into_iter()
+            .filter_map(|doc| released_source(&store, doc.source_path))
+            .collect();
+        (deleted, released)
+    };
+    revoke_released(state, &released);
+    Ok(deleted)
+}
+
+/// IPC: [`delete_closed_buffers_inner`].
+#[tauri::command]
+pub async fn delete_closed_buffers<R: Runtime>(
+    app: AppHandle<R>,
+    ids: Vec<String>,
+) -> Result<Vec<String>, String> {
+    run_blocking(app, ERR_COMMAND_STOPPED, move |state| {
+        delete_closed_buffers_inner(state, &ids)
     })
     .await
 }
@@ -2383,12 +3266,13 @@ pub async fn set_buffer_view_position<R: Runtime>(
     .await
 }
 
-/// Keeps whether wrapping or highlighting is on for note `id`'s file.
+/// Keeps whether wrapping or highlighting is on for note `id`'s file, or clears
+/// the choice with `None`: the file then does what it does by itself.
 pub fn set_buffer_view_choice_inner(
     state: &AppState,
     id: &str,
     feature: ViewFeature,
-    on: bool,
+    on: Option<bool>,
 ) -> Result<(), String> {
     state
         .lock_store()
@@ -2403,7 +3287,7 @@ pub async fn set_buffer_view_choice<R: Runtime>(
     app: AppHandle<R>,
     id: String,
     feature: ViewFeature,
-    on: bool,
+    on: Option<bool>,
 ) -> Result<(), String> {
     run_blocking(app, ERR_COMMAND_STOPPED, move |state| {
         set_buffer_view_choice_inner(state, &id, feature, on)
@@ -2479,6 +3363,7 @@ pub fn reopen_with_encoding_inner(
         .decode(&bytes)
         .map_err(|e| read_failure_message(&StorageError::from(e)))?;
     let ending = LineEnding::detect(&text);
+    let known = KnownEncoding::of(&bytes, jotra_core::hash::sha256_bytes(&bytes), chosen);
 
     let store = state.lock_store();
     store
@@ -2487,6 +3372,9 @@ pub fn reopen_with_encoding_inner(
     store
         .set_line_ending(id, ending)
         .map_err(|e| read_failure_message(&e))?;
+    // The choice is about these bytes, whatever they look like, and the reload
+    // that follows reads them by it.
+    store.remember_known_encoding(id, known);
     store.get(id).map_err(|e| read_failure_message(&e))
 }
 
@@ -2573,7 +3461,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let missing = dir.path().join("gone.md");
         assert_eq!(
-            note_file_answer_of(&missing, None, TextEncoding::utf8())
+            note_file_answer_of(&missing, None, |_| TextEncoding::utf8())
                 .unwrap()
                 .0,
             NoteDiskAnswer::Undescribed
@@ -2587,7 +3475,7 @@ mod tests {
         std::fs::write(&path, b"one line\n").unwrap();
 
         let state = described(
-            note_file_answer_of(&path, None, TextEncoding::utf8())
+            note_file_answer_of(&path, None, |_| TextEncoding::utf8())
                 .unwrap()
                 .0,
         );
@@ -2603,7 +3491,7 @@ mod tests {
         std::fs::write(&path, b"placeholder").unwrap();
 
         assert_eq!(
-            note_file_answer_of(&path, Some(SF_DATALESS), TextEncoding::utf8())
+            note_file_answer_of(&path, Some(SF_DATALESS), |_| TextEncoding::utf8())
                 .unwrap()
                 .0,
             NoteDiskAnswer::Undescribed
@@ -2621,7 +3509,7 @@ mod tests {
         std::fs::write(&path, b"one\r\ntwo\r\n").unwrap();
 
         let state = described(
-            note_file_answer_of(&path, None, TextEncoding::utf8())
+            note_file_answer_of(&path, None, |_| TextEncoding::utf8())
                 .unwrap()
                 .0,
         );
@@ -2687,6 +3575,7 @@ mod tests {
             conflict_copy_path: Some("/notes/a (conflict 2026-09-05 10.00.00).md".to_string()),
             content: Some("what the file holds".to_string()),
             disk_hash: "abc".to_string(),
+            unsaved: false,
         })
         .unwrap();
         assert_eq!(
@@ -2695,6 +3584,7 @@ mod tests {
         );
         assert_eq!(resolved["content"], "what the file holds");
         assert_eq!(resolved["disk_hash"], "abc");
+        assert_eq!(resolved["unsaved"], false);
 
         // A tab that keeps its own text is told so by a null rather than by a
         // field that is not there: the editor branches on the value.
@@ -2702,11 +3592,13 @@ mod tests {
             conflict_copy_path: None,
             content: None,
             disk_hash: "abc".to_string(),
+            unsaved: true,
         })
         .unwrap();
         assert!(kept["content"].is_null());
         assert!(kept["conflict_copy_path"].is_null());
         assert_eq!(kept["disk_hash"], "abc");
+        assert_eq!(kept["unsaved"], true);
     }
 
     #[test]

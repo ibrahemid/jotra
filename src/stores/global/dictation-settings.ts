@@ -10,6 +10,7 @@ import {
   type AiKeyState,
 } from "../../services/tauri";
 import { logFailure } from "../../lib/log";
+import { configStore } from "./config";
 import type { DictationEngine, DictationProvider } from "../../types/config";
 import type {
   DictationCapabilities,
@@ -166,13 +167,15 @@ function createDictationSettingsStore() {
   }
 
   async function setKey(key: string): Promise<AiKeyState> {
-    const state = await dictationSetKey(key);
+    const { provider, base_url } = configStore.config().dictation;
+    const state = await dictationSetKey(provider, base_url, key);
     withKey(state);
     return state;
   }
 
   async function clearKey(): Promise<AiKeyState> {
-    const state = await dictationClearKey();
+    const { provider, base_url } = configStore.config().dictation;
+    const state = await dictationClearKey(provider, base_url);
     withKey(state);
     return state;
   }

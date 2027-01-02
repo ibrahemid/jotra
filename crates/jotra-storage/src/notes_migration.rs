@@ -17,13 +17,16 @@
 //! Neither undoes a run that mis-named a file; together they bound what a run
 //! can destroy to nothing.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::mpsc;
+use std::time::Instant;
 
 use chrono::{DateTime, Utc};
 use jotra_core::buffer::document::{BufferDocument, BufferStatus};
 use jotra_core::hash::sha256_bytes;
 use jotra_core::notes;
+use jotra_core::notes::containment::lookup;
 use serde::{Deserialize, Serialize};
 use tracing::warn;
 
@@ -102,6 +105,39 @@ pub enum RowOutcome {
     },
 }
 
+impl RowOutcome {
+    /// The file this outcome placed, when it is one [`MigrationReport::placed`]
+    /// counts.
+    fn placed_file(&self) -> Option<&str> {
+        match self {
+            Self::AlreadyOnDisk { path }
+            | Self::WrittenToNotes { path }
+            | Self::RecoveredMissingFile { path, .. }
+            | Self::PipedFile { path, .. } => Some(path),
+            Self::RecoveredUnsavedEdits { recovered, .. } => Some(recovered),
+            Self::Archived { .. }
+            | Self::VerificationFailed { .. }
+            | Self::DeletedEmpty
+            | Self::Skipped { .. } => None,
+        }
+    }
+
+    /// This outcome in a report about the files in `folder`: a file placed
+    /// outside it is not one of them, and is [`Self::Skipped`]. With no folder
+    /// named, every outcome stands.
+    fn counted_in(self, folder: Option<&str>) -> Self {
+        let Some(folder) = folder else {
+            return self;
+        };
+        match self.placed_file() {
+            Some(file) if !Path::new(file).starts_with(folder) => Self::Skipped {
+                path: file.to_string(),
+            },
+            _ => self,
+        }
+    }
+}
+
 /// One run's outcome, stored as JSON in [`crate::schema_meta`] and rendered by
 /// the report panel.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -118,6 +154,10 @@ pub struct MigrationReport {
     pub first_ran_at: String,
     /// The notes folder the run wrote into.
     pub notes_folder: String,
+    /// The folder the files counted here are in, once Jotra uses another one
+    /// for its files. `None` while they are in the folder Jotra uses.
+    #[serde(default)]
+    pub files_folder: Option<String>,
     /// The archive folder the run wrote history rows into.
     pub archive_folder: String,
     /// Notes that are now files in the notes folder.
@@ -165,11 +205,14 @@ impl MigrationReport {
         } else {
             previous.first_ran_at
         };
+        self.files_folder = previous.files_folder;
         let mut rows = previous.rows;
         for (key, outcome) in self.rows.drain(..) {
+            let says_nothing = matches!(outcome, RowOutcome::Skipped { .. });
+            let outcome = outcome.counted_in(self.files_folder.as_deref());
             match rows.iter_mut().find(|(existing, _)| *existing == key) {
                 Some(entry) => {
-                    if !matches!(outcome, RowOutcome::Skipped { .. }) {
+                    if !says_nothing {
                         entry.1 = outcome;
                     }
                 }
@@ -253,10 +296,15 @@ pub struct MigrationRoots<'a> {
 /// copy behind. Every file written is read back and compared by SHA-256
 /// against the bytes it came from, and a mirror is unlinked only after its
 /// comparison passes.
+///
+/// A row whose file has not answered by `deadline` is left as it is
+/// ([`rows_that_answer`]). Its mirror is what has the next launch run the pass
+/// again; one with no mirror has nothing left to do.
 pub fn run_notes_migration(
     store: &BufferStore,
     roots: MigrationRoots<'_>,
     now: DateTime<Utc>,
+    deadline: Instant,
 ) -> StorageResult<MigrationReport> {
     let conn = store.connection();
     let rows = all_rows(store)?;
@@ -265,6 +313,7 @@ pub fn run_notes_migration(
     if is_settled(store, &rows, &piped_files)? {
         return Ok(stored_report(store)?.unwrap_or_default());
     }
+    let rows = rows_that_answer(store, rows, deadline)?;
 
     let mut report = MigrationReport {
         ran_at: now.to_rfc3339(),
@@ -332,6 +381,48 @@ pub fn report_to_show(store: &BufferStore) -> StorageResult<Option<MigrationRepo
     Ok(stored_report(store)?.filter(MigrationReport::is_worth_showing))
 }
 
+/// Keeps `folder`, the one Jotra stops using, as the folder the report's files
+/// are in ([`MigrationReport::files_folder`]).
+///
+/// The first folder left is the one: Jotra used it while the files were placed
+/// in it, and it is kept through every later switch. A report that placed
+/// nothing, and one nobody is shown any more, names no folder.
+pub fn record_files_folder(store: &BufferStore, folder: &Path) -> StorageResult<()> {
+    let Some(mut report) = report_to_show(store)? else {
+        return Ok(());
+    };
+    if report.files_folder.is_some() || report.placed() == 0 {
+        return Ok(());
+    }
+    report.files_folder = Some(folder.to_string_lossy().into_owned());
+    store_report(store, &report)
+}
+
+/// Points [`MigrationReport::files_folder`] at where `rebase` says that folder
+/// is now. `None` from it, and a report that names no folder, leave the report
+/// as it is.
+pub(crate) fn rebase_files_folder(
+    store: &BufferStore,
+    rebase: impl FnOnce(&str) -> Option<String>,
+) -> StorageResult<()> {
+    let Some(mut report) = stored_report(store)? else {
+        return Ok(());
+    };
+    let Some(moved) = report.files_folder.as_deref().and_then(rebase) else {
+        return Ok(());
+    };
+    report.files_folder = Some(moved);
+    store_report(store, &report)
+}
+
+fn store_report(store: &BufferStore, report: &MigrationReport) -> StorageResult<()> {
+    schema_meta::set(
+        store.connection(),
+        KEY_NOTES_MIGRATION_REPORT,
+        &serde_json::to_string(report)?,
+    )
+}
+
 /// Re-points the archived notes named in `placed` at where they are now and
 /// re-counts the report.
 ///
@@ -339,7 +430,9 @@ pub fn report_to_show(store: &BufferStore) -> StorageResult<Option<MigrationRepo
 /// note out of the archive has to change the row's outcome, not the total: a
 /// total edited on its own would disagree with the rows the next re-count
 /// reads. An archived note that has arrived in the notes folder is a note that
-/// is now a file there, which is [`RowOutcome::WrittenToNotes`].
+/// is now a file there, which is [`RowOutcome::WrittenToNotes`]. One that
+/// arrived outside [`MigrationReport::files_folder`] is [`RowOutcome::Skipped`]:
+/// the report counts the files in that folder.
 ///
 /// `placed` is `(was, is)` pairs. A run that matches no row writes nothing.
 pub fn record_archive_moved(store: &BufferStore, placed: &[(String, String)]) -> StorageResult<()> {
@@ -352,7 +445,8 @@ pub fn record_archive_moved(store: &BufferStore, placed: &[(String, String)]) ->
         for (_, outcome) in report.rows.iter_mut() {
             let archived_here = matches!(outcome, RowOutcome::Archived { path } if path == was);
             if archived_here {
-                *outcome = RowOutcome::WrittenToNotes { path: is.clone() };
+                let written = RowOutcome::WrittenToNotes { path: is.clone() };
+                *outcome = written.counted_in(report.files_folder.as_deref());
                 changed = true;
             }
         }
@@ -362,11 +456,7 @@ pub fn record_archive_moved(store: &BufferStore, placed: &[(String, String)]) ->
     }
 
     report.recount();
-    schema_meta::set(
-        store.connection(),
-        KEY_NOTES_MIGRATION_REPORT,
-        &serde_json::to_string(&report)?,
-    )
+    store_report(store, &report)
 }
 
 /// Records that the user has read the report, so no later launch shows it
@@ -433,7 +523,7 @@ fn has_work(
     let conn = store.connection();
     for doc in rows {
         let migrated = queries::get_migrated_path(conn, &doc.id)?;
-        if migrated.is_some_and(|path| Path::new(&path).exists()) {
+        if migrated.is_some_and(|path| lookup::metadata(Path::new(&path)).is_ok()) {
             continue;
         }
         return Ok(true);
@@ -448,17 +538,78 @@ fn finish(store: &BufferStore, report: &mut MigrationReport) -> StorageResult<()
         report.merge_over(previous);
     }
     report.recount();
-    let conn = store.connection();
-    let json = serde_json::to_string(&report)?;
-    schema_meta::set(conn, KEY_NOTES_MIGRATION_REPORT, &json)?;
-    schema_meta::set(conn, KEY_NOTES_MIGRATION_RAN_AT, &report.ran_at)?;
-    Ok(())
+    store_report(store, report)?;
+    schema_meta::set(
+        store.connection(),
+        KEY_NOTES_MIGRATION_RAN_AT,
+        &report.ran_at,
+    )
 }
 
 fn all_rows(store: &BufferStore) -> StorageResult<Vec<BufferDocument>> {
     let mut rows = store.list_by_status(BufferStatus::Active)?;
     rows.extend(store.list_by_status(BufferStatus::History)?);
     Ok(rows)
+}
+
+/// The rows among `rows` whose files the disk says something about before
+/// `deadline`, that they are gone included, and the rows that name no file.
+///
+/// The pass reads those files while the launch waits for it and no window is
+/// up, so a file on a share that stopped answering is not asked about again
+/// (ADR-047). The files of one folder are asked in turn, so a share holds up
+/// one question for each of its folders, however many of its files were opened.
+/// The files of rows with a copy left come first: on a share that answers
+/// slowly, each launch then gets further than the one before it.
+fn rows_that_answer(
+    store: &BufferStore,
+    rows: Vec<BufferDocument>,
+    deadline: Instant,
+) -> StorageResult<Vec<BufferDocument>> {
+    let mut named = Vec::with_capacity(rows.len());
+    let mut by_folder: BTreeMap<(bool, PathBuf), BTreeSet<PathBuf>> = BTreeMap::new();
+    for doc in &rows {
+        let is_done = !store.buffers_dir().join(&doc.filename).exists();
+        let placed = queries::get_migrated_path(store.connection(), &doc.id)?;
+        let files: Vec<PathBuf> = [placed, doc.source_path.clone()]
+            .into_iter()
+            .flatten()
+            .map(PathBuf::from)
+            .collect();
+        for file in &files {
+            let folder = file.parent().unwrap_or(file).to_path_buf();
+            let in_turn = by_folder.entry((is_done, folder)).or_default();
+            in_turn.insert(file.clone());
+        }
+        named.push(files);
+    }
+
+    let (says, said) = mpsc::channel();
+    let folders = by_folder.into_values().collect();
+    lookup::ask_each(folders, deadline, move |files: BTreeSet<PathBuf>| {
+        for file in files {
+            // What it says is read again by the pass: only that it says
+            // something counts here.
+            let _ = lookup::metadata(&file);
+            if says.send(file).is_err() {
+                return;
+            }
+        }
+    });
+    let answered: HashSet<PathBuf> = said.try_iter().collect();
+
+    let mut answering = Vec::with_capacity(rows.len());
+    for (doc, files) in rows.into_iter().zip(named) {
+        if files.iter().all(|file| answered.contains(file)) {
+            answering.push(doc);
+        } else {
+            warn!(
+                note = %doc.id,
+                "a file did not answer; the migration leaves its row for a later launch"
+            );
+        }
+    }
+    Ok(answering)
 }
 
 /// Migrates one row (ADR-028 §4 steps 2 to 4).
@@ -472,7 +623,7 @@ fn migrate_row(
     let mirror = store.buffers_dir().join(&doc.filename);
 
     if let Some(path) = queries::get_migrated_path(conn, &doc.id)? {
-        if Path::new(&path).exists() {
+        if lookup::metadata(Path::new(&path)).is_ok() {
             // The copy outlived the run that placed this note, which the
             // settle check reads as unfinished work. It is safe to clear: the
             // file it was compared against is still there.
@@ -502,6 +653,7 @@ fn migrate_source_backed_row(
     now: DateTime<Utc>,
 ) -> StorageResult<RowOutcome> {
     let conn = store.connection();
+    lookup::about_to_ask(Path::new(source_path));
     let source_bytes = std::fs::read(source_path).ok();
 
     let Some(mirror_bytes) = mirror_bytes else {
@@ -749,7 +901,7 @@ fn owners_by_path(rows: &[BufferDocument]) -> HashMap<String, String> {
 /// A path in the one form two spellings of it agree on. `None` when the path
 /// does not resolve, which means no row can be pointing at it.
 fn resolve_key(path: &Path) -> Option<String> {
-    std::fs::canonicalize(path)
+    lookup::canonicalize(path)
         .ok()
         .map(|resolved| resolved.to_string_lossy().into_owned())
 }

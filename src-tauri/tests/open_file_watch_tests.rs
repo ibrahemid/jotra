@@ -10,6 +10,10 @@
 //! reaches Jotra at all — which is the write every careful program makes, and
 //! the reason the folder is watched rather than the file.
 
+#[path = "support/app_state.rs"]
+mod app_state;
+
+use app_state::AppStateBuilder;
 use jotra_core::events::bus::{EventBus, JotraEvent};
 use jotra_core::hash::sha256_bytes;
 use jotra_core::notes::guard::DiskState;
@@ -17,11 +21,12 @@ use jotra_core::notes::identity::FileIdentity;
 use jotra_core::watcher::budget::DEFAULT_SWEEP_COOLDOWN;
 use jotra_core::watcher::change_event::ExternalChange;
 use jotra_tauri_lib::security::resolve_for_containment;
+use jotra_tauri_lib::state::AppState;
 use jotra_tauri_lib::watcher::handler::{create_ignore_set, IgnoreSet, NotesDeliveries};
 use jotra_tauri_lib::watcher::moves::{FileTracking, MoveOutcome, NoteFiles};
 use jotra_tauri_lib::watcher::open_files::{
     start_open_file_watcher, DirWatcher, NoOpenNotes, OpenFileDeliveries, OpenFileRegistry,
-    WatchOutcome, WatcherKind,
+    OpenFileWatcher, WatchOutcome, WatcherKind,
 };
 use notify_debouncer_mini::{DebouncedEvent, DebouncedEventKind};
 use std::collections::{BTreeSet, HashMap};
@@ -86,6 +91,7 @@ impl TabsThatHaveRead {
                 read: HashMap::from([(note_id.to_string(), state)]),
             }),
             holds: Default::default(),
+            told: Default::default(),
         }
     }
 }
@@ -129,7 +135,7 @@ impl RecordingDirs {
 }
 
 impl DirWatcher for RecordingDirs {
-    fn watch_dir(&mut self, dir: &Path) -> Result<(), String> {
+    fn watch_dir(&self, dir: &Path) -> Result<(), String> {
         self.0
             .lock()
             .expect("watched folders")
@@ -137,7 +143,7 @@ impl DirWatcher for RecordingDirs {
         Ok(())
     }
 
-    fn unwatch_dir(&mut self, dir: &Path) -> Result<(), String> {
+    fn unwatch_dir(&self, dir: &Path) -> Result<(), String> {
         self.0.lock().expect("watched folders").remove(dir);
         Ok(())
     }
@@ -146,7 +152,7 @@ impl DirWatcher for RecordingDirs {
 /// The open-file watcher as the app runs it, over backends that record what
 /// they were asked to watch instead of watching it.
 struct OpenFiles {
-    registry: Arc<Mutex<OpenFileRegistry>>,
+    registry: Arc<OpenFileRegistry>,
     native: RecordingDirs,
     deliveries: OpenFileDeliveries,
 }
@@ -154,11 +160,11 @@ struct OpenFiles {
 impl OpenFiles {
     fn new(notes_root: &Path, ignore: &IgnoreSet, tracking: FileTracking) -> Self {
         let native = RecordingDirs::default();
-        let registry = Arc::new(Mutex::new(OpenFileRegistry::new(
+        let registry = Arc::new(OpenFileRegistry::new(
             Box::new(native.clone()),
             Box::new(RecordingDirs::default()),
             notes_root,
-        )));
+        ));
         let deliveries = OpenFileDeliveries::new(registry.clone(), ignore.clone(), tracking);
         Self {
             registry,
@@ -168,10 +174,7 @@ impl OpenFiles {
     }
 
     fn open(&self, note_id: &str, file: &Path) -> WatchOutcome {
-        self.registry
-            .lock()
-            .expect("registry")
-            .watch_parent_of(note_id, file)
+        self.registry.watch_parent_of(note_id, &canonical(file))
     }
 
     /// The notes watcher, routing to the tabs this registry holds.
@@ -179,7 +182,7 @@ impl OpenFiles {
         Notes(NotesDeliveries::new(
             root,
             ignore.clone(),
-            Arc::new(self.registry.clone()),
+            self.registry.clone(),
             tracking,
         ))
     }
@@ -347,16 +350,8 @@ fn a_folder_stops_being_watched_when_the_last_tab_in_it_closes() {
         FileTracking::untracked(),
     );
     open.open("note-1", &file);
-    open.registry
-        .lock()
-        .expect("registry")
-        .unwatch_parent_of("note-1");
-    assert!(open
-        .registry
-        .lock()
-        .expect("registry")
-        .watched_dirs()
-        .is_empty());
+    open.registry.unwatch_parent_of("note-1");
+    assert!(open.registry.watched_dirs().is_empty());
     assert!(
         open.native.watched().is_empty(),
         "a closed tab's folder must not keep a watch"
@@ -369,6 +364,115 @@ fn a_folder_stops_being_watched_when_the_last_tab_in_it_closes() {
         external(&seen).is_empty(),
         "a closed tab must not be told, saw {seen:?}"
     );
+}
+
+/// A backend that answers about one folder only once it is let go, as one on a
+/// share that is slow to answer does, and about every other at once.
+#[derive(Clone)]
+struct LateFor {
+    folder: PathBuf,
+    asked: mpsc::Sender<()>,
+    answer: Arc<Mutex<mpsc::Receiver<()>>>,
+    taken: RecordingDirs,
+}
+
+impl DirWatcher for LateFor {
+    fn watch_dir(&self, dir: &Path) -> Result<(), String> {
+        if dir == self.folder {
+            self.asked.send(()).expect("the test hears it");
+            // An error is the test being over, which answers too.
+            let _ = self.answer.lock().expect("the answer").recv();
+        }
+        self.taken.watch_dir(dir)
+    }
+
+    fn unwatch_dir(&self, dir: &Path) -> Result<(), String> {
+        self.taken.unwatch_dir(dir)
+    }
+}
+
+/// What `act` answers on a thread of its own, or `None` when it has not after
+/// a few seconds.
+fn in_time<T: Send + 'static>(act: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+    let (done, answered) = mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = done.send(act());
+    });
+    answered.recv_timeout(Duration::from_secs(5)).ok()
+}
+
+/// Every opening and closing tab asks the registry, so a folder that answers
+/// late may keep the tab that asked for it and no other, in its own folder or
+/// elsewhere.
+#[test]
+fn a_folder_that_answers_late_holds_up_no_other_tab() {
+    let dir = TempDir::new().expect("temp dir");
+    let state = Arc::new(AppStateBuilder::new(dir.path()).build());
+    let [late, near] = ["Late", "Near"].map(|name| {
+        let folder = dir.path().join(name);
+        std::fs::create_dir(&folder).expect("make a folder");
+        canonical(&folder)
+    });
+    let [first, second] = ["First.md", "Second.md"].map(|name| {
+        std::fs::write(late.join(name), b"text\n").expect("seed");
+        late.join(name)
+    });
+    let [open, opened] = ["Open.md", "Opened.md"].map(|name| {
+        std::fs::write(near.join(name), b"text\n").expect("seed");
+        near.join(name)
+    });
+    let (asked, is_asked) = mpsc::channel();
+    let (answers, answer) = mpsc::channel();
+    let backend = LateFor {
+        folder: late.clone(),
+        asked,
+        answer: Arc::new(Mutex::new(answer)),
+        taken: RecordingDirs::default(),
+    };
+    let taken = backend.taken.clone();
+    *state.open_file_watcher.lock().expect("watcher slot") =
+        Some(OpenFileWatcher::over(Arc::new(OpenFileRegistry::new(
+            Box::new(backend),
+            Box::new(RecordingDirs::default()),
+            &state.notes_root(),
+        ))));
+    state.follow_note_path("open", &open);
+
+    let opening = {
+        let (state, first) = (Arc::clone(&state), first.clone());
+        std::thread::spawn(move || state.follow_note_path("first", &first))
+    };
+    is_asked
+        .recv_timeout(Duration::from_secs(10))
+        .expect("the folder is asked for");
+    let act = |act: fn(&AppState, &Path), path: &Path| {
+        let (state, path) = (Arc::clone(&state), path.to_path_buf());
+        in_time(move || act(&state, &path)).is_some()
+    };
+    let opened_elsewhere = act(
+        |state, path| state.follow_note_path("opened", path),
+        &opened,
+    );
+    let opened_beside = act(
+        |state, path| state.follow_note_path("second", path),
+        &second,
+    );
+    let closed = act(|state, _| state.stop_following_note("open"), &open);
+    let looked_up = {
+        let (state, opened) = (Arc::clone(&state), opened.clone());
+        in_time(move || state.open_notes().note_at(&opened))
+    };
+    answers.send(()).expect("the folder answers");
+    opening.join().expect("the first tab opens once it has");
+
+    assert!(opened_elsewhere, "a file of another folder waited to open");
+    assert!(opened_beside, "a file of the same folder waited to open");
+    assert!(closed, "a tab of another folder waited to close");
+    assert_eq!(looked_up, Some(Some("opened".to_string())));
+    assert_eq!(taken.watched(), BTreeSet::from([late, near]));
+    for (id, path) in [("first", &first), ("second", &second), ("opened", &opened)] {
+        assert_eq!(state.open_notes().note_at(path).as_deref(), Some(id));
+    }
 }
 
 #[test]
@@ -705,9 +809,7 @@ fn the_platform_watcher_reports_a_rename_over_an_open_file() {
     .expect("start the open file watcher");
     let outcome = watcher
         .registry()
-        .lock()
-        .expect("registry")
-        .watch_parent_of("note-1", &file);
+        .watch_parent_of("note-1", &canonical(&file));
     assert_eq!(outcome, WatchOutcome::Watching(WatcherKind::Native));
 
     let heard = (0..4).any(|attempt| {

@@ -57,8 +57,8 @@ pub enum HoldAnswer {
     /// Nothing answered by the deadline. The file is gone and the record says
     /// so, which is what makes a write to the path it left a refusal.
     Removed,
-    /// The same file is back where it left, so nothing happened to it and the
-    /// removal was never announced.
+    /// The removal came to nothing and was never announced: a file is at the
+    /// path again, or nothing can say what became of the one that left it.
     Returned,
 }
 
@@ -366,8 +366,8 @@ impl PendingRemovals {
         true
     }
 
-    /// Drops the removal this note was waiting on, because the file is back at
-    /// the path it left.
+    /// Drops the removal this note was waiting on, because a file is at the
+    /// path it left again or the note's tab is on another path by now.
     pub fn forget(&mut self, note_id: &str) -> Option<HeldRemoval> {
         let at = self
             .held
@@ -403,7 +403,8 @@ impl PendingRemovals {
         Some(to)
     }
 
-    /// The removals nothing answered in time, which are the ones to announce.
+    /// The removals nothing answered in time, which are the ones to announce
+    /// where the path is still empty.
     ///
     /// Called after [`Self::resolve`] has had this delivery: a removal the
     /// delivery answers is a move, however long it waited for the answer.

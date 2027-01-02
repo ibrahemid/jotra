@@ -25,7 +25,7 @@
 //!   lines carry lengths, a host, a model id and a status code, and the
 //!   activity record has no field text could go in (ADR-031 rules 5.1, 5.2).
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -37,15 +37,19 @@ use jotra_core::ai::providers;
 use jotra_core::chat::{
     self, AssistantReply, AttachedNote, AttachmentRef, ChatError, ChatErrorFrame, ChatTurn,
     Conversation, Delta, ParsedProposals, ProposalFilter, ProposalStatus, Provider, RejectCode,
-    RequestIdentity, Role, StoredProposal, MAX_CONVERSATION_BYTES,
+    RequestIdentity, Role, StoredProposal, StoredTurn, MAX_CONVERSATION_BYTES,
 };
 use jotra_core::config::{AiConfig, FileExtension};
 use jotra_core::diff::{line_diff_exact, Hunk};
 use jotra_core::hash::digest_from_hex;
+use jotra_core::note_history::VersionKey;
+use jotra_core::notes::containment::lookup;
 use jotra_core::notes::host::{Capability, HostError, LastKnown, NoteHost, PermissionSet};
 use jotra_core::notes::line_ending::LineEnding;
 use jotra_core::notes::WriteOrigin;
 use jotra_core::polish;
+use jotra_core::text_encoding::{decode_file, decode_file_in, DecodedText, TextEncoding};
+use jotra_storage::buffer_store::OpenFileEncodings;
 use jotra_storage::chat_store::{ChatStore, ChatStoreError};
 use jotra_storage::note_host::NoteHostImpl;
 use jotra_storage::paths::{file_name_only, relative_slug, strip_verbatim_prefix};
@@ -54,8 +58,8 @@ use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
 use crate::connection::{
-    connection_error_message, is_consented, reject_code_of, sanitize_ai_error, AiKeyState,
-    SseLines, LINE_TOO_LONG, MAX_SSE_LINE_BYTES,
+    connection_error_message, is_consented, reject_code_of, AiKeyState, SseLines, LINE_TOO_LONG,
+    MAX_SSE_LINE_BYTES,
 };
 use crate::poison::recover_poison;
 
@@ -88,6 +92,13 @@ pub const CONVERSATION_FULL: &str = "This chat is full. Start a new chat to cont
 
 /// What a second send says while the reply to the first is still streaming.
 pub const REPLY_IN_FLIGHT: &str = "A reply is still arriving.";
+
+/// What opening, or anything that starts with reading, a chat whose file cannot
+/// be read says.
+pub const CHAT_NOT_READ: &str = "Jotra could not read this chat.";
+
+/// What a send or a decision says when the chat's file cannot be written.
+pub const CHAT_NOT_SAVED: &str = "Jotra could not save this chat.";
 
 /// The request a conversation is running: the id the pane minted for it and
 /// the token that stops it.
@@ -122,25 +133,46 @@ const EARLIER_TEXTS_MAX_BYTES: usize = 16 * 1024 * 1024;
 ///
 /// A note's earlier text is a version in the folder's history. A file outside
 /// the folder has no history, and a copy on disk would be a second copy of
-/// somebody else's file, so the text lives in memory until Undo puts it back or
-/// the app quits. The oldest is dropped first once the store holds
+/// somebody else's file, so its bytes live in memory until Undo puts them back
+/// or the app quits. The oldest is dropped first once the store holds
 /// [`EARLIER_TEXTS_MAX`] texts or [`EARLIER_TEXTS_MAX_BYTES`] bytes.
 #[derive(Default, Clone)]
 pub struct EarlierTexts {
     kept: Arc<Mutex<std::collections::VecDeque<EarlierText>>>,
 }
 
+#[derive(Clone)]
 struct EarlierText {
     key: String,
     before_hash: String,
-    text: String,
+    bytes: Vec<u8>,
+    /// The encoding the tab read `bytes` in.
+    encoding: TextEncoding,
+}
+
+impl EarlierText {
+    /// The text that puts the bytes back through a save made in `encoding`.
+    /// Bytes that are not text in it keep the letters their tab showed.
+    fn for_a_save_in(&self, encoding: Option<TextEncoding>) -> Option<String> {
+        encoding
+            .and_then(|encoding| encoding.decode_whole(&self.bytes))
+            .or_else(|| self.encoding.decode_whole(&self.bytes))
+            .map(|decoded| decoded.text.into_owned())
+    }
 }
 
 impl EarlierTexts {
-    /// Keeps what the file `key` held when it matched `before_hash`, returning
-    /// false for a text larger than the whole store.
-    pub fn keep(&self, key: &str, before_hash: &str, text: String) -> bool {
-        if text.len() > EARLIER_TEXTS_MAX_BYTES {
+    /// Keeps what the file `key` held when it matched `before_hash`, and the
+    /// encoding its tab read it in, returning false for a text larger than the
+    /// whole store.
+    pub fn keep(
+        &self,
+        key: &str,
+        before_hash: &str,
+        bytes: Vec<u8>,
+        encoding: TextEncoding,
+    ) -> bool {
+        if bytes.len() > EARLIER_TEXTS_MAX_BYTES {
             return false;
         }
         let mut kept = recover_poison(self.kept.lock(), "jotra_ai::chat::EarlierTexts::keep");
@@ -148,10 +180,11 @@ impl EarlierTexts {
         kept.push_back(EarlierText {
             key: key.to_string(),
             before_hash: before_hash.to_string(),
-            text,
+            bytes,
+            encoding,
         });
         while kept.len() > EARLIER_TEXTS_MAX
-            || kept.iter().map(|entry| entry.text.len()).sum::<usize>() > EARLIER_TEXTS_MAX_BYTES
+            || kept.iter().map(|entry| entry.bytes.len()).sum::<usize>() > EARLIER_TEXTS_MAX_BYTES
         {
             kept.pop_front();
         }
@@ -163,11 +196,11 @@ impl EarlierTexts {
         self.text(key, before_hash).is_some()
     }
 
-    fn text(&self, key: &str, before_hash: &str) -> Option<String> {
+    fn text(&self, key: &str, before_hash: &str) -> Option<EarlierText> {
         recover_poison(self.kept.lock(), "jotra_ai::chat::EarlierTexts::text")
             .iter()
             .find(|entry| entry.key == key && entry.before_hash == before_hash)
-            .map(|entry| entry.text.clone())
+            .cloned()
     }
 
     fn forget(&self, key: &str, before_hash: &str) {
@@ -179,7 +212,7 @@ impl EarlierTexts {
 /// Where a card's Undo finds the text it puts back.
 #[derive(Clone, Copy, Default)]
 pub struct UndoSources<'a> {
-    /// The notes folder's version history.
+    /// The versions kept of notes, those of a folder Jotra left included.
     pub history: Option<&'a jotra_storage::note_history::NoteHistoryStore>,
     /// This session's earlier texts of files outside the folder.
     pub session: Option<&'a EarlierTexts>,
@@ -405,7 +438,7 @@ pub struct ChatEndpointState {
     pub key_state: AiKeyState,
     /// A send carries the stored key: one is set and the target takes it
     /// ([`polish::EndpointTarget::takes_key`]), which an https address on a
-    /// private network does.
+    /// private network and a local provider's own row do.
     pub sends_key: bool,
     /// The connection is Apple's on-device model, which serves Rewrite only.
     pub is_on_device: bool,
@@ -430,6 +463,9 @@ pub struct ConversationDto {
     pub provider: String,
     /// The model its turns were sent to.
     pub model: String,
+    /// The notes folder it was read from, in full: where a file called by its
+    /// place is.
+    pub folder: String,
     /// The turns, oldest first.
     pub turns: Vec<TurnDto>,
 }
@@ -544,8 +580,7 @@ pub fn endpoint_state_from(cfg: &AiConfig, key_state: AiKeyState) -> ChatEndpoin
     match polish::resolve_endpoint(&cfg.effective_base_url()) {
         Ok(target) => ChatEndpointState {
             is_consented: !target.is_hosted || is_consented(cfg, &target.host),
-            sends_key: base.key_state.is_set
-                && crate::connection::takes_key(&target, &cfg.provider),
+            sends_key: base.key_state.is_set && target.takes_key(&cfg.provider),
             host: Some(target.host),
             host_port: Some(target.host_port),
             is_hosted: target.is_hosted,
@@ -564,21 +599,35 @@ pub fn endpoint_state_from(cfg: &AiConfig, key_state: AiKeyState) -> ChatEndpoin
 /// that ends it fails on a file nothing can recreate.
 pub fn chat_delete_inner(store: &ChatStore, chat: &ChatState, id: &str) -> Result<(), String> {
     chat.cancel(id, None);
-    store.delete(id).map_err(missing_or)
+    store
+        .delete(id)
+        .map_err(|error| missing_or(error, "Jotra could not delete this chat."))
 }
 
-/// A store failure the pane can act on: an id nothing answers to reads as a
-/// conversation that is gone, and everything else as itself.
-pub fn missing_or(error: ChatStoreError) -> String {
+/// A store failure as the pane says it: an id nothing answers to is a chat that
+/// is gone, and one with no room left is full. Anything else is logged by its
+/// kind, and the pane is handed `otherwise`, the sentence of what did not
+/// happen.
+pub fn missing_or(error: ChatStoreError, otherwise: &str) -> String {
     match error {
-        ChatStoreError::NotFound(_) | ChatStoreError::InvalidId(_) => {
-            MISSING_CONVERSATION.to_string()
+        ChatStoreError::NotFound(_) | ChatStoreError::InvalidId(_) => MISSING_CONVERSATION,
+        ChatStoreError::TooLarge { .. } => CONVERSATION_FULL,
+        other => {
+            tracing::warn!(kind = other.kind(), "{otherwise}");
+            otherwise
         }
-        other => other.to_string(),
     }
+    .to_string()
 }
 
 /// The stored conversation as the pane reads it.
+///
+/// A file is named as it is called from the folder in use
+/// ([`jotra_core::chat::StoredTurn::seen_from`]), so one a turn named in
+/// another folder is never taken for the file of that name here.
+///
+/// Those outside the folder are asked about first, all at once, so a chat still
+/// opens when the folder it was held in is on a disk that stopped answering.
 ///
 /// A pending proposal is compared against the note **as it stands now**, not
 /// against what the model was shown: the send-time text is deliberately not
@@ -595,6 +644,18 @@ pub fn conversation_dto(
     undo: UndoSources<'_>,
     conversation: Conversation,
 ) -> ConversationDto {
+    let turns: Vec<StoredTurn> = conversation
+        .turns
+        .into_iter()
+        .map(|turn| turn.seen_from(notes_root))
+        .collect();
+    let offered = turns.iter().flat_map(|turn| &turn.proposals);
+    let silent = silent_among(
+        offered
+            .map(|proposal| PathBuf::from(&proposal.path))
+            .filter(|file| is_outside(notes_root, file))
+            .collect(),
+    );
     ConversationDto {
         id: conversation.id,
         title: conversation.title,
@@ -602,8 +663,8 @@ pub fn conversation_dto(
         updated_at: conversation.updated_at,
         provider: conversation.provider,
         model: conversation.model,
-        turns: conversation
-            .turns
+        folder: notes_root.to_string_lossy().into_owned(),
+        turns: turns
             .into_iter()
             .map(|turn| TurnDto {
                 role: turn.role,
@@ -612,11 +673,41 @@ pub fn conversation_dto(
                 proposals: turn
                     .proposals
                     .into_iter()
-                    .map(|proposal| proposal_dto(notes_root, open_tabs, undo, proposal))
+                    .map(|proposal| {
+                        let is_silent = silent.contains(Path::new(&proposal.path));
+                        proposal_dto(notes_root, open_tabs, undo, is_silent, proposal)
+                    })
                     .collect(),
             })
             .collect(),
     }
+}
+
+/// How long the pane waits, in all, for the disks of files outside the folder in
+/// use (ADR-047). A chat names the files of a folder Jotra left, and a disk that
+/// stopped answering is a reason to leave one.
+const OUTSIDE_ANSWER_LIMIT: Duration = Duration::from_millis(500);
+
+/// Which of `files` are on a disk that gave no answer in
+/// [`OUTSIDE_ANSWER_LIMIT`].
+fn silent_among(files: BTreeSet<PathBuf>) -> BTreeSet<PathBuf> {
+    let asked = lookup::ask_each(
+        files.iter().cloned().collect(),
+        Instant::now() + OUTSIDE_ANSWER_LIMIT,
+        |file: PathBuf| drop(lookup::symlink_metadata(&file)),
+    );
+    files
+        .into_iter()
+        .zip(asked)
+        .filter(|(_, answer)| answer.is_none())
+        .map(|(file, _)| file)
+        .collect()
+}
+
+/// Whether `file` is the whole path of a file outside the folder at `root`, as
+/// both are spelled.
+fn is_outside(root: &Path, file: &Path) -> bool {
+    file.is_absolute() && !file.starts_with(root)
 }
 
 /// One stored proposal, with the diff it would make computed now.
@@ -631,10 +722,14 @@ pub fn conversation_dto(
 /// An applied proposal offers Undo while the note holds what the apply left
 /// and the text before it is kept, so a conversation opened again offers what
 /// the card offered when it was written.
+///
+/// A file whose disk `is_silent` is not read: its card waits for a tab on it, as
+/// that of any file outside the folder does.
 fn proposal_dto(
     notes_root: &Path,
     open_tabs: &dyn TabLookup,
     undo: UndoSources<'_>,
+    is_silent: bool,
     proposal: StoredProposal,
 ) -> ProposalDto {
     if matches!(
@@ -643,6 +738,7 @@ fn proposal_dto(
     ) {
         let undoable = proposal.status == ProposalStatus::Applied
             && !proposal.undone
+            && !is_silent
             && proposal.applied_hash.as_deref().is_some_and(|applied| {
                 can_undo(
                     notes_root,
@@ -674,9 +770,15 @@ fn proposal_dto(
     // changed: there is nothing to show but the summary, and applying will be
     // refused. A file outside the folder whose tab is closed is the exception:
     // it is unread rather than changed, and opening it is what lets it be read.
-    let resolved_path = Some(resolved_path(notes_root, &proposal.path));
-    let Some(current) = note_now(notes_root, open_tabs, &proposal.path) else {
-        let needs_tab = waits_for_a_tab(notes_root, open_tabs, &proposal.path);
+    let (resolved_path, current) = match is_silent {
+        true => (None, None),
+        false => (
+            Some(resolved_path(notes_root, &proposal.path)),
+            note_now(notes_root, open_tabs, &proposal.path),
+        ),
+    };
+    let Some(current) = current else {
+        let needs_tab = is_silent || waits_for_a_tab(notes_root, open_tabs, &proposal.path);
         return ProposalDto {
             path: proposal.path,
             summary: proposal.summary,
@@ -725,8 +827,7 @@ fn resolved_path(notes_root: &Path, path: &str) -> String {
 }
 
 /// Whether Undo can put back what the file held at `before_hash`: it still
-/// holds what the apply left, and the earlier text is a version of the note or
-/// a text this session kept of a file outside the folder.
+/// holds what the apply left, and the earlier text is kept ([`earlier_of`]).
 fn can_undo(
     notes_root: &Path,
     open_tabs: &dyn TabLookup,
@@ -738,17 +839,9 @@ fn can_undo(
     let Ok(context) = resolve_context_file(notes_root, open_tabs, path) else {
         return false;
     };
-    let holds_the_apply = read_context(notes_root, &context, path)
+    let holds_the_apply = read_context(notes_root, open_tabs, &context, path)
         .is_ok_and(|current| current.hash.eq_ignore_ascii_case(applied_hash));
-    holds_the_apply
-        && match context.scope {
-            ContextScope::Notes => undo.history.is_some_and(|history| {
-                kept_version(history, notes_root, &context, before_hash).is_some()
-            }),
-            ContextScope::OpenTab { .. } => undo
-                .session
-                .is_some_and(|session| session.has(&context.key, before_hash)),
-        }
+    holds_the_apply && earlier_of(undo, notes_root, &context, before_hash).is_some()
 }
 
 /// Whether `path` names a file outside the notes folder that is there but has
@@ -777,7 +870,7 @@ fn note_now(
     path: &str,
 ) -> Option<jotra_core::notes::host::NoteContent> {
     let context = resolve_context_file(notes_root, open_tabs, path).ok()?;
-    read_context(notes_root, &context, path).ok()
+    read_context(notes_root, open_tabs, &context, path).ok()
 }
 
 /// Everything a stream needs, resolved from config and validated.
@@ -789,7 +882,8 @@ pub struct PreparedChat {
     pub provider: Provider,
     /// The body, built by [`jotra_core::chat::build_request_body`].
     pub body: serde_json::Value,
-    /// The key, for a hosted endpoint that has one.
+    /// The key, for a hosted endpoint that has one and for a local provider
+    /// one was saved for.
     pub api_key: Option<String>,
     /// The host, for the log line and the activity record.
     pub host: String,
@@ -798,9 +892,10 @@ pub struct PreparedChat {
     pub host_port: String,
     /// The endpoint is on this machine.
     pub is_localhost: bool,
-    /// The endpoint is an address on a private network, reached without a
-    /// proxy ([`crate::connection::build_client_for`]).
-    pub is_private_network: bool,
+    /// The endpoint is an address on a private network, which a failed send is
+    /// worded by.
+    is_private_network: bool,
+    goes_direct: bool,
     /// The notes the request carries, and nothing else.
     pub context: Vec<AttachedNote>,
     /// The connection this request was frozen against, carried on every frame
@@ -821,16 +916,27 @@ impl std::fmt::Debug for PreparedChat {
             .field("host_port", &self.host_port)
             .field("is_localhost", &self.is_localhost)
             .field("is_private_network", &self.is_private_network)
+            .field("goes_direct", &self.goes_direct)
             .field("notes", &self.context.len())
             .field("identity", &self.identity)
             .finish_non_exhaustive()
     }
 }
 
+impl PreparedChat {
+    /// Whether the send goes past the system proxy
+    /// ([`polish::EndpointTarget::goes_direct`]), which is the client
+    /// [`crate::connection::build_client_for`] is asked for.
+    pub fn goes_direct(&self) -> bool {
+        self.goes_direct
+    }
+}
+
 /// Validates config and inputs and resolves the request.
 ///
-/// `lookup_key` maps a provider id to its key and is consulted only for a
-/// hosted endpoint, after consent, so a refused request reads no credential.
+/// `lookup_key` maps a provider id to its key and is consulted last, for a
+/// hosted endpoint after consent and for a local provider, which sends the key
+/// saved for it. A refused request reads no credential.
 pub fn prepare_chat(
     cfg: &AiConfig,
     turns: &[ChatTurn],
@@ -906,6 +1012,7 @@ pub fn prepare_chat(
         api_key,
         is_localhost: !target.is_hosted,
         is_private_network: target.is_private_network,
+        goes_direct: target.goes_direct(),
         identity: RequestIdentity {
             provider: cfg.provider.clone(),
             model: cfg.chat_model().to_string(),
@@ -944,13 +1051,39 @@ fn model_is_on_offer(cfg: &AiConfig, catalog: Option<&ModelCatalog>) -> Result<(
     Ok(())
 }
 
-/// Which open tab, if any, holds a file.
+/// Which open tab, if any, holds a file, and the encoding it reads it in.
 ///
 /// A file outside the notes folder is reachable only because a tab has it open
 /// (ADR-040 section 13); the app shell answers this from its open buffers.
-pub trait TabLookup {
+pub trait TabLookup: Sync {
     /// The tab `file` is open in, if any.
     fn tab_at(&self, file: &Path) -> Option<String>;
+
+    /// The encoding tab `tab_id` reads its file in now that the file holds
+    /// `bytes` (ADR-049). `None` for a tab that shows a view of its file: such a
+    /// file is read as an open would read it.
+    fn encoding_of(&self, _tab_id: &str, _bytes: &[u8]) -> Option<TextEncoding> {
+        None
+    }
+
+    /// Hears that a write left the file of tab `tab_id` holding `bytes`, in
+    /// `encoding`.
+    fn wrote(&self, _tab_id: &str, _bytes: &[u8], _encoding: TextEncoding) {}
+}
+
+/// The open tabs, as the note host asks about the notes they hold.
+struct NotesInTabs<'a>(&'a dyn TabLookup);
+
+impl OpenFileEncodings for NotesInTabs<'_> {
+    fn encoding_of(&self, file: &Path, bytes: &[u8]) -> Option<TextEncoding> {
+        self.0.encoding_of(&self.0.tab_at(file)?, bytes)
+    }
+
+    fn wrote(&self, file: &Path, bytes: &[u8], encoding: TextEncoding) {
+        if let Some(tab_id) = self.0.tab_at(file) {
+            self.0.wrote(&tab_id, bytes, encoding);
+        }
+    }
 }
 
 /// The answer when no tab is open.
@@ -1075,6 +1208,9 @@ pub struct ContextFile {
 /// the sentence it has always been refused in, which is why the tab lookup
 /// comes before the existence checks — a traversal at a path holding nothing
 /// must not start answering "This note is no longer there.".
+///
+/// A file outside the folder whose disk does not answer
+/// ([`OUTSIDE_ANSWER_LIMIT`]) is refused rather than waited for.
 pub fn resolve_context_file(
     notes_root: &Path,
     open_tabs: &dyn TabLookup,
@@ -1082,6 +1218,9 @@ pub fn resolve_context_file(
 ) -> Result<ContextFile, String> {
     let root = canonical_notes_root(notes_root);
     let given = Path::new(path);
+    if is_outside(&root, given) && !silent_among([given.to_path_buf()].into()).is_empty() {
+        return Err(format!("{} could not be read.", file_name_only(path)));
+    }
     let candidate = match given.is_absolute() {
         true => given.to_path_buf(),
         false => root.join(given),
@@ -1201,13 +1340,18 @@ pub fn apply_permissions() -> PermissionSet {
 /// Opened per note rather than per call: a call that names no note reads
 /// nothing, and the folder has already been resolved by the time this is asked
 /// for.
-fn context_host(notes_root: &Path, note_key: &str) -> Result<NoteHostImpl<'static>, String> {
+fn context_host<'a>(
+    notes_root: &Path,
+    note_key: &str,
+    tabs: &'a NotesInTabs<'a>,
+) -> Result<NoteHostImpl<'a>, String> {
     NoteHostImpl::open(
         notes_root,
         None,
         mints_nothing(context_permissions()),
         PANE_MINTS_NOTHING,
     )
+    .map(|host| host.with_encodings(Some(tabs)))
     .map_err(|_| format!("{note_key} could not be read."))
 }
 
@@ -1234,24 +1378,44 @@ fn unattachable(note_key: &str, error: &HostError) -> String {
 /// an oversized or binary file in the same words.
 fn read_context(
     notes_root: &Path,
+    open_tabs: &dyn TabLookup,
     context: &ContextFile,
     given: &str,
 ) -> Result<jotra_core::notes::host::NoteContent, String> {
     match &context.scope {
-        ContextScope::Notes => context_host(notes_root, &context.key)?
+        ContextScope::Notes => context_host(notes_root, &context.key, &NotesInTabs(open_tabs))?
             .read_note(given)
             .map_err(|error| unattachable(&context.key, &error)),
-        ContextScope::OpenTab { .. } => read_open_tab_file(context).map(|(content, _)| content),
+        ContextScope::OpenTab { tab_id } => {
+            read_open_tab_file(open_tabs, context, tab_id).map(|(content, _)| content)
+        }
+    }
+}
+
+/// The text `bytes` of tab `tab_id`'s file hold, in the encoding the tab reads
+/// them in and no other: the tab's save writes an edit of it back in that one.
+/// `None` for a binary file and for bytes that are not text in it. A tab that
+/// names no encoding has its file read as an open would read it.
+fn text_in_tab<'a>(
+    open_tabs: &dyn TabLookup,
+    tab_id: &str,
+    bytes: &'a [u8],
+) -> Option<DecodedText<'a>> {
+    match open_tabs.encoding_of(tab_id, bytes) {
+        Some(encoding) => encoding.decode_whole(bytes),
+        None => decode_file(bytes),
     }
 }
 
 /// What a file only an open tab reaches holds now, and the bytes it was read
 /// from.
 ///
-/// The text is read in the file's own encoding and the digest is of its
-/// bytes, as the host reads and digests a note.
+/// The text is the one the tab shows ([`text_in_tab`]) and the digest is of the
+/// file's bytes, as the host digests a note.
 fn read_open_tab_file(
+    open_tabs: &dyn TabLookup,
     context: &ContextFile,
+    tab_id: &str,
 ) -> Result<(jotra_core::notes::host::NoteContent, Vec<u8>), String> {
     let name = context_name(context);
     let bytes = std::fs::metadata(&context.file)
@@ -1261,7 +1425,7 @@ fn read_open_tab_file(
         return Err(format!("{name} is too large to attach."));
     }
     let read = std::fs::read(&context.file).map_err(|_| format!("{name} could not be read."))?;
-    let text = jotra_core::text_encoding::decode_file(&read)
+    let text = text_in_tab(open_tabs, tab_id, &read)
         .ok_or_else(|| format!("{name} is not text."))?
         .text
         .into_owned();
@@ -1280,9 +1444,14 @@ fn read_open_tab_file(
 /// host's ceiling ([`jotra_core::notes::host::MAX_NOTE_BYTES`]) is refused here,
 /// in the words the read would refuse it in, so the refusal arrives when the
 /// note is attached rather than after the send dialog.
-fn context_bytes(notes_root: &Path, context: &ContextFile, given: &str) -> Result<u64, String> {
+fn context_bytes(
+    notes_root: &Path,
+    open_tabs: &dyn TabLookup,
+    context: &ContextFile,
+    given: &str,
+) -> Result<u64, String> {
     let bytes = match &context.scope {
-        ContextScope::Notes => context_host(notes_root, &context.key)?
+        ContextScope::Notes => context_host(notes_root, &context.key, &NotesInTabs(open_tabs))?
             .note_summary(given)
             .map(|summary| summary.bytes)
             .map_err(|error| unattachable(&context.key, &error))?,
@@ -1322,7 +1491,7 @@ pub fn attached_sizes_in(
         if sizes.iter().any(|note| note.key == context.key) {
             continue;
         }
-        let bytes = context_bytes(notes_root, &context, path)?;
+        let bytes = context_bytes(notes_root, open_tabs, &context, path)?;
         sizes.push(AttachedSize {
             path: path.clone(),
             key: context.key,
@@ -1355,7 +1524,7 @@ pub fn read_attached_in(
         if notes.iter().any(|note| note.path == context.key) {
             continue;
         }
-        let content = read_context(notes_root, &context, path)?;
+        let content = read_context(notes_root, open_tabs, &context, path)?;
         // The key is what an apply writes to and what the conversation file
         // records; what the model is told is the name it can say back. For a
         // note those are one string. For a file outside the folder the key is
@@ -1426,6 +1595,7 @@ pub fn apply_proposal_inner(
     if let ContextScope::OpenTab { tab_id } = &context.scope {
         let tab_id = tab_id.clone();
         return apply_to_open_tab(
+            open_tabs,
             &context,
             jotra_dir,
             host,
@@ -1437,6 +1607,7 @@ pub fn apply_proposal_inner(
     }
     let written = write_through_host(
         notes_root,
+        open_tabs,
         jotra_dir,
         host,
         path,
@@ -1479,37 +1650,107 @@ pub fn undo_proposal_inner(
     history: Option<&jotra_storage::note_history::NoteHistoryStore>,
 ) -> Result<ProposalOutcome, String> {
     let context = resolve_context_file(notes_root, open_tabs, path)?;
-    let not_kept = || {
-        format!(
-            "The earlier text of {} is not kept.",
-            context_name(&context)
-        )
-    };
     if !matches!(context.scope, ContextScope::Notes) {
-        return Err(not_kept());
+        return Err(not_kept(&context));
     }
-    let history = history.ok_or_else(not_kept)?;
-    let version = kept_version(history, notes_root, &context, before_hash).ok_or_else(not_kept)?;
-    let earlier = history
-        .content(version)
+    let undo = UndoSources {
+        history,
+        session: None,
+    };
+    undo_in_folder(
+        undo,
+        notes_root,
+        open_tabs,
+        jotra_dir,
+        host,
+        path,
+        &context,
+        before_hash,
+        applied_hash,
+    )
+}
+
+/// Puts back what the note `context` held, through the note host.
+#[allow(clippy::too_many_arguments)]
+fn undo_in_folder(
+    undo: UndoSources<'_>,
+    notes_root: &Path,
+    open_tabs: &dyn TabLookup,
+    jotra_dir: &Path,
+    host: &str,
+    path: &str,
+    context: &ContextFile,
+    before_hash: &str,
+    applied_hash: &str,
+) -> Result<ProposalOutcome, String> {
+    let kept =
+        earlier_of(undo, notes_root, context, before_hash).ok_or_else(|| not_kept(context))?;
+    // The text is read in the encoding the write below is made in, so the bytes
+    // that land are the ones it was kept in.
+    let written_in = context_host(notes_root, &context.key, &NotesInTabs(open_tabs))
         .ok()
-        .and_then(|bytes| {
-            jotra_core::text_encoding::decode_file(&bytes)
-                .filter(|decoded| !decoded.replaced)
-                .map(|decoded| decoded.text.into_owned())
-        })
-        .ok_or_else(not_kept)?;
+        .and_then(|host| host.note_encoding(path).ok());
+    let earlier = kept
+        .for_a_save_in(written_in)
+        .ok_or_else(|| not_kept(context))?;
     write_through_host(
         notes_root,
+        open_tabs,
         jotra_dir,
         host,
         path,
         &context.key,
         &earlier,
         applied_hash,
-        Some(history),
+        undo.history,
         CardWrite::Undo,
     )
+}
+
+/// What Undo says of a file whose earlier text nobody kept.
+fn not_kept(context: &ContextFile) -> String {
+    format!("The earlier text of {} is not kept.", context_name(context))
+}
+
+/// The text a file held before a card's Apply, and where it is kept.
+enum Earlier<'a> {
+    /// A version in the history.
+    Version(&'a jotra_storage::note_history::NoteHistoryStore, i64),
+    /// The bytes this session holds.
+    Session(EarlierText),
+}
+
+impl Earlier<'_> {
+    /// The text that puts the bytes back through a save made in `encoding`.
+    fn for_a_save_in(&self, encoding: Option<TextEncoding>) -> Option<String> {
+        match self {
+            Self::Session(held) => held.for_a_save_in(encoding),
+            Self::Version(history, id) => decode_file_in(&history.content(*id).ok()?, encoding)
+                .filter(|decoded| !decoded.replaced)
+                .map(|decoded| decoded.text.into_owned()),
+        }
+    }
+}
+
+/// What `context` held at `before_hash`, from whoever kept it.
+///
+/// An apply to a note of the folder in use keeps a version, and one to any other
+/// file holds its bytes for the session. Jotra can use another folder since, so
+/// both are asked, whichever side of it the file is on now.
+fn earlier_of<'a>(
+    undo: UndoSources<'a>,
+    notes_root: &Path,
+    context: &ContextFile,
+    before_hash: &str,
+) -> Option<Earlier<'a>> {
+    let held = undo
+        .session
+        .and_then(|session| session.text(&context.file.to_string_lossy(), before_hash));
+    if let Some(held) = held {
+        return Some(Earlier::Session(held));
+    }
+    let history = undo.history?;
+    kept_version(history, notes_root, context, before_hash).map(|id| Earlier::Version(history, id))
 }
 
 /// [`apply_proposal_inner`], keeping what a file outside the notes folder held
@@ -1528,7 +1769,7 @@ pub fn apply_proposal_in_session(
     history: Option<&jotra_storage::note_history::NoteHistoryStore>,
     write_tab: impl FnOnce(&str, &str, &[u8]) -> Result<(), String>,
 ) -> Result<ProposalOutcome, String> {
-    let mut replaced: Option<Vec<u8>> = None;
+    let mut replaced: Option<(Vec<u8>, TextEncoding)> = None;
     let outcome = apply_proposal_inner(
         notes_root,
         open_tabs,
@@ -1539,27 +1780,27 @@ pub fn apply_proposal_in_session(
         before_hash,
         history,
         |tab_id, content, verified| {
+            // Asked before the write, which moves what the tab knows of its
+            // file's encoding on to the bytes it lands.
+            let read_in = text_in_tab(open_tabs, tab_id, verified)
+                .filter(|decoded| !decoded.replaced)
+                .map(|decoded| decoded.encoding);
             write_tab(tab_id, content, verified)?;
-            replaced = Some(verified.to_vec());
+            replaced = read_in.map(|encoding| (verified.to_vec(), encoding));
             Ok(())
         },
     )?;
     let kept = replaced
-        .and_then(|bytes| {
-            jotra_core::text_encoding::decode_file(&bytes)
-                .filter(|decoded| !decoded.replaced)
-                .map(|decoded| decoded.text.into_owned())
-        })
-        .is_some_and(|text| earlier.keep(&outcome.path, before_hash, text));
+        .is_some_and(|(bytes, encoding)| earlier.keep(&outcome.path, before_hash, bytes, encoding));
     Ok(ProposalOutcome {
         undoable: outcome.undoable || kept,
         ..outcome
     })
 }
 
-/// [`undo_proposal_inner`] for any file a card wrote: a note goes back to the
-/// version its history kept, and a file outside the folder to the text
-/// [`apply_proposal_in_session`] kept, written through its tab.
+/// [`undo_proposal_inner`] for any file a card wrote: a note goes back through
+/// the note host, and a file outside the folder through its tab, to the text
+/// that was kept of it ([`earlier_of`]).
 ///
 /// A file outside the folder that changed since the apply is refused with
 /// nothing written beside it, as its apply would have been, and its earlier
@@ -1578,22 +1819,26 @@ pub fn undo_proposal_in_session(
     write_tab: impl FnOnce(&str, &str, &[u8]) -> Result<(), String>,
 ) -> Result<ProposalOutcome, String> {
     let context = resolve_context_file(notes_root, open_tabs, path)?;
+    let undo = UndoSources {
+        history,
+        session: Some(earlier),
+    };
     let ContextScope::OpenTab { tab_id } = &context.scope else {
-        return undo_proposal_inner(
+        return undo_in_folder(
+            undo,
             notes_root,
             open_tabs,
             jotra_dir,
             host,
             path,
+            &context,
             before_hash,
             applied_hash,
-            history,
         );
     };
     let name = context_name(&context);
-    let Some(text) = earlier.text(&context.key, before_hash) else {
-        return Err(format!("The earlier text of {name} is not kept."));
-    };
+    let kept =
+        earlier_of(undo, notes_root, &context, before_hash).ok_or_else(|| not_kept(&context))?;
     let refuse = |sentence: String| {
         record_proposal(
             jotra_dir,
@@ -1605,12 +1850,15 @@ pub fn undo_proposal_in_session(
         );
         Err(sentence)
     };
-    let (current, read) = read_open_tab_file(&context)?;
+    let (current, read) = read_open_tab_file(open_tabs, &context, tab_id)?;
     if !current.hash.eq_ignore_ascii_case(applied_hash) {
         return refuse(format!(
             "{name} changed since the change was applied and was not written."
         ));
     }
+    let text = kept
+        .for_a_save_in(open_tabs.encoding_of(tab_id, &read))
+        .ok_or_else(|| not_kept(&context))?;
     if let Err(error) = write_tab(tab_id, &text, &read) {
         return refuse(error);
     }
@@ -1653,7 +1901,8 @@ impl CardWrite {
 ///
 /// The store keys a note by its path under the folder it was told of, which
 /// may be the folder's own spelling rather than the resolved one `context`
-/// holds, so both are asked.
+/// holds, so both are asked. A file of a folder Jotra used before is in neither,
+/// and its versions are still kept under its whole path.
 fn kept_version(
     history: &jotra_storage::note_history::NoteHistoryStore,
     notes_root: &Path,
@@ -1662,7 +1911,13 @@ fn kept_version(
 ) -> Option<i64> {
     let key = history
         .key_for(&context.file)
-        .or_else(|| history.key_for(&notes_root.join(&context.key)))?;
+        .or_else(|| history.key_for(&notes_root.join(&context.key)))
+        .unwrap_or_else(|| {
+            VersionKey::new(
+                None,
+                jotra_storage::notes_index::index_key(&context.file).into(),
+            )
+        });
     history
         .versions(&key)
         .ok()?
@@ -1676,6 +1931,7 @@ fn kept_version(
 #[allow(clippy::too_many_arguments)]
 fn write_through_host(
     notes_root: &Path,
+    open_tabs: &dyn TabLookup,
     jotra_dir: &Path,
     host: &str,
     path: &str,
@@ -1692,6 +1948,7 @@ fn write_through_host(
     // Only the digest is handed over: the guard compares digests, never the
     // length or the modification time, neither of which the pane knew about the
     // text it showed.
+    let tabs = NotesInTabs(open_tabs);
     let applier = NoteHostImpl::open(
         notes_root,
         None,
@@ -1699,6 +1956,7 @@ fn write_through_host(
         PANE_MINTS_NOTHING,
     )
     .map_err(|_| format!("{note_key} was not written."))?
+    .with_encodings(Some(&tabs))
     .with_history(history)
     .with_write_lock(Some(WriteLock::in_data_folder(jotra_dir)));
     let outcome = applier.write_note(path, content, LastKnown::Hash(digest), WriteOrigin::Chat);
@@ -1750,6 +2008,7 @@ fn write_through_host(
 /// whatever a second read would find.
 #[allow(clippy::too_many_arguments)]
 fn apply_to_open_tab(
+    open_tabs: &dyn TabLookup,
     context: &ContextFile,
     jotra_dir: &Path,
     host: &str,
@@ -1761,7 +2020,7 @@ fn apply_to_open_tab(
     let name = context_name(context);
     // A file that grew past the ceiling or stopped being text since the offer
     // was made is refused in the words the attach would have used.
-    let (current, read) = read_open_tab_file(context)?;
+    let (current, read) = read_open_tab_file(open_tabs, context, tab_id)?;
     if current.hash != before_hash {
         record_proposal(
             jotra_dir,
@@ -2038,11 +2297,12 @@ fn log_rejected(status: u16, code: Option<RejectCode>) {
     );
 }
 
-/// What a request that never reached the host reads as.
+/// What a request that got no answer reads as.
 ///
 /// A local runtime that refused the connection is the one case with a step
 /// behind it, so it gets a typed failure naming the runtime and the port it
-/// was expected on. Everything else keeps the sanitized transport line.
+/// was expected on. Everything else reads as Rewrite says it
+/// ([`connection_error_message`]).
 fn transport_frame(prepared: &PreparedChat, error: &reqwest::Error) -> ChatErrorFrame {
     if prepared.is_localhost && error.is_connect() {
         return ChatErrorFrame::from_error(
@@ -2055,7 +2315,13 @@ fn transport_frame(prepared: &PreparedChat, error: &reqwest::Error) -> ChatError
     }
     ChatErrorFrame::untyped(
         "unreachable",
-        connection_error_message(error, prepared.is_localhost, prepared.is_private_network),
+        connection_error_message(
+            error,
+            &prepared.host,
+            prepared.is_localhost,
+            prepared.is_private_network,
+            false,
+        ),
         &prepared.identity,
     )
 }
@@ -2129,6 +2395,7 @@ async fn run_chat_stream(
 
     let mut stream = response.bytes_stream();
     let mut lines = SseLines::default();
+    let mut has_begun = false;
     let mut is_whole = false;
     loop {
         let item = tokio::select! {
@@ -2142,12 +2409,19 @@ async fn run_chat_stream(
             Err(error) => {
                 on_event(ChatEvent::Error(ChatErrorFrame::untyped(
                     "stream_failed",
-                    sanitize_ai_error(&error.to_string()),
+                    connection_error_message(
+                        &error,
+                        &prepared.host,
+                        prepared.is_localhost,
+                        prepared.is_private_network,
+                        has_begun,
+                    ),
                     &prepared.identity,
                 )));
                 return;
             }
         };
+        has_begun = true;
         let Ok(complete) = lines.push(&bytes) else {
             tracing::warn!(
                 host = %prepared.host,
@@ -2377,7 +2651,7 @@ fn record_reply(
         && reply.proposals.is_empty()
         && reply.dropped.is_empty()
         && !reply.truncated;
-    let saved = store.load(conversation_id).and_then(|mut conversation| {
+    let saved = store.change(conversation_id, |conversation| {
         if !empty {
             conversation.push_assistant(
                 shown.to_string(),
@@ -2386,10 +2660,13 @@ fn record_reply(
                 ChatStore::now(),
             );
         }
-        store.save(&conversation)
+        true
     });
     if let Err(error) = saved {
-        tracing::warn!(error = %error, "the reply was not saved to its conversation");
+        tracing::warn!(
+            kind = error.kind(),
+            "the reply was not saved to its conversation"
+        );
     }
 }
 
@@ -2405,15 +2682,9 @@ pub fn record_status(
     path: &str,
     status: ProposalStatus,
 ) {
-    let saved = store.load(conversation_id).and_then(|mut conversation| {
-        if !conversation.set_proposal_status(turn, path, status, ChatStore::now()) {
-            tracing::warn!(turn, "no stored proposal answers to that turn");
-        }
-        store.save(&conversation)
-    });
-    if let Err(error) = saved {
-        tracing::warn!(error = %error, "a proposal's status was not saved");
-    }
+    warn_unless_recorded(record_decision(store, conversation_id, |conversation| {
+        conversation.set_proposal_status(turn, path, status, ChatStore::now())
+    }));
 }
 
 /// Records what a card's write did: an apply that landed is applied with the
@@ -2429,34 +2700,71 @@ pub fn record_apply(
         record_status(store, conversation_id, turn, path, ProposalStatus::Refused);
         return;
     };
-    update_conversation(store, conversation_id, |conversation| {
+    warn_unless_recorded(record_decision(store, conversation_id, |conversation| {
         conversation.record_applied(turn, path, applied.hash.clone(), ChatStore::now())
-    });
+    }));
 }
 
 /// Records that Undo put back what the note held before the proposal.
 pub fn record_undo(store: &ChatStore, conversation_id: &str, turn: usize, path: &str) {
-    update_conversation(store, conversation_id, |conversation| {
+    warn_unless_recorded(record_decision(store, conversation_id, |conversation| {
         conversation.record_undone(turn, path, ChatStore::now())
-    });
+    }));
 }
 
-/// Loads, changes and saves one conversation, warning when the change names
-/// no proposal or the file cannot be saved.
-fn update_conversation(
+/// Records that a proposal was turned down. The record is all a discard does,
+/// so one that could not be made is answered in the sentence the card shows.
+pub fn record_discard(
     store: &ChatStore,
     conversation_id: &str,
-    change: impl FnOnce(&mut Conversation) -> bool,
-) {
-    let saved = store.load(conversation_id).and_then(|mut conversation| {
-        if !change(&mut conversation) {
-            tracing::warn!("no stored proposal answers to that turn");
-        }
-        store.save(&conversation)
-    });
-    if let Err(error) = saved {
-        tracing::warn!(error = %error, "a proposal's status was not saved");
+    turn: usize,
+    path: &str,
+) -> Result<(), String> {
+    record_decision(store, conversation_id, |conversation| {
+        conversation.set_proposal_status(turn, path, ProposalStatus::Discarded, ChatStore::now())
+    })
+    .map_err(|error| missing_or(error, CHAT_NOT_SAVED))
+}
+
+/// Writes what became of one proposal into its conversation. A card whose reply
+/// was never saved has no proposal there, and nothing to record.
+fn record_decision(
+    store: &ChatStore,
+    conversation_id: &str,
+    decide: impl FnOnce(&mut Conversation) -> bool,
+) -> Result<(), ChatStoreError> {
+    store
+        .annotate(conversation_id, |conversation| {
+            let is_stored = decide(conversation);
+            if !is_stored {
+                tracing::warn!("no stored proposal answers to that turn");
+            }
+            is_stored
+        })
+        .map(drop)
+}
+
+fn warn_unless_recorded(recorded: Result<(), ChatStoreError>) {
+    if let Err(error) = recorded {
+        tracing::warn!(kind = error.kind(), "a proposal's status was not saved");
     }
+}
+
+/// The file a card in the pane is for, in full, from the turn that offers it
+/// ([`Conversation::proposal_file`]): the folder in use can be another one
+/// since.
+pub fn card_file(
+    store: &ChatStore,
+    notes_root: &Path,
+    conversation_id: &str,
+    turn: usize,
+    path: &str,
+) -> Result<String, String> {
+    store
+        .load(conversation_id)
+        .map(|conversation| conversation.proposal_file(turn, path, notes_root))
+        .map(|file| file.to_string_lossy().into_owned())
+        .map_err(|error| missing_or(error, CHAT_NOT_READ))
 }
 
 /// One conversation as the pane opens it.
@@ -2471,10 +2779,16 @@ pub fn open_conversation(
     undo: UndoSources<'_>,
     id: &str,
 ) -> Result<ConversationDto, String> {
-    let mut conversation = store.load(id).map_err(missing_or)?;
+    let mut conversation = store
+        .load(id)
+        .map_err(|error| missing_or(error, CHAT_NOT_READ))?;
     if conversation.drop_decided_text() {
-        if let Err(error) = store.save(&conversation) {
-            tracing::warn!(error = %error, "a conversation was not saved without its decided text");
+        match store.annotate(id, Conversation::drop_decided_text) {
+            Ok(cleaned) => conversation = cleaned,
+            Err(error) => tracing::warn!(
+                kind = error.kind(),
+                "a conversation was not saved without its decided text"
+            ),
         }
     }
     Ok(conversation_dto(notes_root, open_tabs, undo, conversation))
@@ -2516,7 +2830,9 @@ fn attachment_refs(context: &[AttachedNote]) -> Vec<AttachmentRef> {
 /// user's turn is saved after the request is resolved rather than before: a
 /// send a switch, a consent or a missing key refuses never happened, and a
 /// file that recorded it would grow a turn with no reply every time somebody
-/// pressed Send against a connection that is not ready.
+/// pressed Send against a connection that is not ready. The request is built
+/// from a copy, and the turn is then added to the file as it stands, which a
+/// rename or a card's decision can have changed while a key was waited for.
 #[allow(clippy::too_many_arguments)]
 pub fn prepare_send(
     cfg: &AiConfig,
@@ -2530,27 +2846,40 @@ pub fn prepare_send(
     context_paths: &[String],
     truncate_to: Option<usize>,
 ) -> Result<PreparedChat, String> {
-    let mut conversation = store.load(conversation_id).map_err(missing_or)?;
+    let mut conversation = store
+        .load(conversation_id)
+        .map_err(|error| missing_or(error, CHAT_NOT_READ))?;
     let context = read_attached_in(notes_root, open_tabs, context_paths)?;
     let attached_bytes: usize = context.iter().map(|note| note.text.len()).sum();
+    let attachments = attachment_refs(&context);
+    let now = ChatStore::now();
+    let add_turn = |conversation: &mut Conversation| {
+        if let Some(len) = truncate_to {
+            conversation.truncate(len, now.clone());
+        }
+        conversation.push_user(
+            text.clone(),
+            attachments.clone(),
+            Some(notes_root),
+            now.clone(),
+        );
+        conversation.provider = cfg.provider.clone();
+        conversation.model = cfg.chat_model().to_string();
+        true
+    };
 
-    if let Some(len) = truncate_to {
-        conversation.truncate(len, ChatStore::now());
-    }
-    conversation.push_user(text, attachment_refs(&context), ChatStore::now());
-    conversation.provider = cfg.provider.clone();
-    conversation.model = cfg.chat_model().to_string();
+    add_turn(&mut conversation);
     if !fits_in_a_file(&conversation) {
         return Err(CONVERSATION_FULL.to_string());
     }
 
-    let turns = conversation.request_turns();
+    let turns = conversation.request_turns(notes_root);
     let prepared = prepare_chat(cfg, &turns, context, catalog, lookup_key)
         .map_err(|error| error.to_string())?;
 
     store
-        .save(&conversation)
-        .map_err(|error| error.to_string())?;
+        .change(conversation_id, add_turn)
+        .map_err(|error| missing_or(error, CHAT_NOT_SAVED))?;
     log_request(&prepared, attached_bytes, turns.len());
     Ok(prepared)
 }
@@ -2760,6 +3089,64 @@ mod tests {
 
         assert_eq!(
             read_attached_in(&notes, &tabs, std::slice::from_ref(&given)),
+            Err("README.md is not text.".to_string())
+        );
+    }
+
+    /// The one tab of [`StubTabs`], reading its file in an encoding of its own.
+    struct TabReadingIn {
+        tabs: StubTabs,
+        encoding: TextEncoding,
+    }
+
+    impl TabReadingIn {
+        fn open(file: &str, encoding: &str) -> Self {
+            Self {
+                tabs: StubTabs::open(Path::new(file), "tab-1"),
+                encoding: TextEncoding::from_label(encoding).expect("an encoding"),
+            }
+        }
+    }
+
+    impl TabLookup for TabReadingIn {
+        fn tab_at(&self, path: &Path) -> Option<String> {
+            self.tabs.tab_at(path)
+        }
+
+        fn encoding_of(&self, _tab_id: &str, _bytes: &[u8]) -> Option<TextEncoding> {
+            Some(self.encoding)
+        }
+    }
+
+    #[test]
+    fn an_outside_open_tab_is_read_in_the_encoding_the_tab_reads_it_in() {
+        let bytes = TextEncoding::from_label("windows-1251")
+            .expect("an encoding")
+            .encode("Привет! Встретимся завтра утром у метро.\n")
+            .expect("Windows-1251 text")
+            .into_owned();
+        let (_dir, notes, given) = notes_and_an_outside_file(&bytes);
+        let tabs = TabReadingIn::open(&given, "KOI8-R");
+
+        let attached = read_attached_in(&notes, &tabs, std::slice::from_ref(&given))
+            .expect("the open tab is context");
+
+        assert_eq!(
+            attached[0].text,
+            tabs.encoding.decode(&bytes).expect("KOI8-R text")
+        );
+    }
+
+    #[test]
+    fn an_outside_file_that_is_no_text_in_its_tabs_encoding_is_refused() {
+        let (_dir, notes, given) = notes_and_an_outside_file(b"caf\xe9 cr\xe8me, th\xe9\n");
+
+        assert_eq!(
+            read_attached_in(
+                &notes,
+                &TabReadingIn::open(&given, "UTF-8"),
+                std::slice::from_ref(&given)
+            ),
             Err("README.md is not text.".to_string())
         );
     }
@@ -3052,6 +3439,50 @@ mod tests {
         );
     }
 
+    #[test]
+    fn undo_in_an_encoding_an_outside_file_was_not_in_keeps_the_letters_its_tab_showed() {
+        // No detection answers this encoding: only the tab knows the letters.
+        let letters = "Le café est ouvert. Une réunion demain.\n";
+        let bytes = TextEncoding::from_label("macintosh")
+            .expect("an encoding")
+            .encode(letters)
+            .expect("Mac Roman text")
+            .into_owned();
+        let (_dir, notes, given) = notes_and_an_outside_file(&bytes);
+        let jotra = tempfile::TempDir::new().expect("temp dir");
+        let earlier = EarlierTexts::default();
+        let before = jotra_core::hash::sha256_hex(&bytes);
+        let applied = apply_proposal_in_session(
+            &earlier,
+            &notes,
+            &TabReadingIn::open(&given, "macintosh"),
+            jotra.path(),
+            "api.example.com",
+            &given,
+            "Closed.\n",
+            &before,
+            None,
+            saves_to(Path::new(&given)),
+        )
+        .expect("the proposal applies");
+
+        undo_proposal_in_session(
+            &earlier,
+            &notes,
+            &TabReadingIn::open(&given, "UTF-8"),
+            jotra.path(),
+            "api.example.com",
+            &given,
+            &before,
+            &applied.hash,
+            None,
+            saves_to(Path::new(&given)),
+        )
+        .expect("undone");
+
+        assert_eq!(std::fs::read_to_string(&given).expect("read"), letters);
+    }
+
     /// A conversation whose one reply proposed a change to `path` that was
     /// applied, leaving the file holding `applied_hash`.
     fn applied_card(
@@ -3230,20 +3661,23 @@ mod tests {
     #[test]
     fn the_session_drops_its_oldest_earlier_text_first() {
         let earlier = EarlierTexts::default();
+        let keep = |key: &str, length: usize| {
+            earlier.keep(key, "hash", vec![b'x'; length], TextEncoding::utf8())
+        };
         for index in 0..=EARLIER_TEXTS_MAX {
-            assert!(earlier.keep(&format!("file-{index}"), "hash", "text".to_string()));
+            assert!(keep(&format!("file-{index}"), 4));
         }
         assert!(!earlier.has("file-0", "hash"));
         assert!(earlier.has("file-1", "hash"));
         assert!(earlier.has(&format!("file-{EARLIER_TEXTS_MAX}"), "hash"));
 
         let half = EARLIER_TEXTS_MAX_BYTES / 2 + 1;
-        assert!(earlier.keep("first-large", "hash", "x".repeat(half)));
-        assert!(earlier.keep("second-large", "hash", "x".repeat(half)));
+        assert!(keep("first-large", half));
+        assert!(keep("second-large", half));
         assert!(!earlier.has("first-large", "hash"));
         assert!(earlier.has("second-large", "hash"));
 
-        assert!(!earlier.keep("huge", "hash", "x".repeat(EARLIER_TEXTS_MAX_BYTES + 1)));
+        assert!(!keep("huge", EARLIER_TEXTS_MAX_BYTES + 1));
         assert!(!earlier.has("huge", "hash"));
     }
 
@@ -3406,6 +3840,30 @@ mod tests {
         );
         assert!(prepared.api_key.is_none());
         assert!(prepared.is_localhost);
+        assert!(prepared.goes_direct());
+    }
+
+    #[test]
+    fn a_local_provider_sends_the_key_saved_for_it() {
+        let mut cfg = config(true, "", "llama3");
+        cfg.provider = "jan".to_string();
+        let prepared = prepare_chat(&cfg, &turns(), Vec::new(), None, |account| {
+            (account == "jan").then(|| "k".to_string())
+        })
+        .expect("prepared");
+        assert_eq!(prepared.api_key.as_deref(), Some("k"));
+        assert!(prepared.is_localhost);
+        assert!(prepared.goes_direct());
+        assert!(cfg.consented_hosts.is_empty(), "no consent is asked for");
+
+        let state = endpoint_state_from(
+            &cfg,
+            AiKeyState {
+                is_set: true,
+                memory_only: false,
+            },
+        );
+        assert!(state.sends_key);
     }
 
     #[test]
@@ -3444,7 +3902,7 @@ mod tests {
         let prepared = prepare_chat(&cfg, &turns(), Vec::new(), None, no_key).expect("prepared");
         assert!(prepared.api_key.is_none());
         assert!(!prepared.is_localhost);
-        assert!(prepared.is_private_network);
+        assert!(prepared.is_private_network && prepared.goes_direct());
 
         let state = endpoint_state_from(
             &cfg,
@@ -3713,6 +4171,7 @@ mod tests {
         })
         .expect("prepared");
         assert_eq!(prepared.api_key.as_deref(), Some("secret"));
+        assert!(!prepared.goes_direct(), "the system proxy still carries it");
         // The pane and the rewrite path now share one account, so the state
         // the settings row reports is the one the send reads.
         assert_eq!(
@@ -3759,6 +4218,7 @@ Tell me if that reads better.\n";
         conversation.push_user(
             "Tighten the opening.".to_string(),
             Vec::new(),
+            None,
             ChatStore::now(),
         );
         store.save(&conversation).expect("seed the conversation");
@@ -3816,6 +4276,7 @@ Tell me if that reads better.\n";
         conversation.push_user(
             "x".repeat(MAX_CONVERSATION_BYTES),
             Vec::new(),
+            None,
             ChatStore::now(),
         );
         assert!(!fits_in_a_file(&conversation));
@@ -4117,6 +4578,179 @@ Tell me if that reads better.\n";
         );
     }
 
+    /// Chat on, over a server on this machine: a send needs no consent and no
+    /// key.
+    fn chat_on() -> AiConfig {
+        AiConfig {
+            provider: "custom".to_string(),
+            base_url: "http://localhost:11434/v1".to_string(),
+            model: "a-model".to_string(),
+            chat: jotra_core::config::AiChatConfig {
+                enabled: true,
+                ..Default::default()
+            },
+            ..AiConfig::default()
+        }
+    }
+
+    /// Two notes folders, each with a `Todo.md` that holds the folder's name.
+    fn two_folders(dir: &tempfile::TempDir) -> [PathBuf; 2] {
+        ["Jotra", "Vault"].map(|name| {
+            let folder = dir.path().join(name);
+            std::fs::create_dir(&folder).expect("a notes folder");
+            std::fs::write(folder.join("Todo.md"), format!("{name}\n")).expect("its Todo.md");
+            canonical_notes_root(&folder)
+        })
+    }
+
+    /// Sends one message with the `Todo.md` of `folder` attached.
+    fn send_todo_from(folder: &Path, store: &ChatStore) -> PreparedChat {
+        prepare_send(
+            &chat_on(),
+            store,
+            folder,
+            &NoTabs,
+            None,
+            |_| None,
+            ID,
+            "Tidy it.".to_string(),
+            &["Todo.md".to_string()],
+            None,
+        )
+        .expect("the message is sent")
+    }
+
+    #[test]
+    fn a_turn_names_the_file_of_the_folder_it_was_sent_from() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let [mine, other] = two_folders(&dir);
+        let store = store_in(&dir.path().join("data"));
+        send_todo_from(&mine, &store);
+
+        let attached_from = |folder: &Path| {
+            open_conversation(&store, folder, &NoTabs, UndoSources::NONE, ID)
+                .expect("opened")
+                .turns[1]
+                .attachments[0]
+                .path
+                .clone()
+        };
+        assert_eq!(attached_from(&mine), "Todo.md");
+
+        let named = attached_from(&other);
+        assert_eq!(Path::new(&named), mine.join("Todo.md"));
+        assert_eq!(
+            read_attached_in(&other, &NoTabs, &[named]),
+            Err("Todo.md is not in your folder.".to_string()),
+            "the file of the folder in use is another one"
+        );
+    }
+
+    /// What `work` answers, which has to come whatever the disk of the folder
+    /// Jotra left does.
+    #[cfg(debug_assertions)]
+    fn in_time<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> T {
+        let (answered, answer) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = answered.send(work());
+        });
+        answer
+            .recv_timeout(Duration::from_secs(20))
+            .expect("it waits for a disk that does not answer")
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn a_chat_opens_while_the_disk_of_the_folder_it_was_held_in_is_silent() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let [mine, other] = two_folders(&dir);
+        let store = store_in(&dir.path().join("data"));
+        let sent = send_todo_from(&mine, &store);
+        let reply = "```jotra-proposal path=\"Todo.md\" summary=\"Tidy\"\ntidy\n```\n";
+        let offered = chat::parse_proposals(reply, &sent.context, false);
+        record_reply(
+            &store,
+            ID,
+            "Here.",
+            &offered,
+            false,
+            &tests_support::test_identity(),
+        );
+        let open = || {
+            let (store, other) = (store.clone(), other.clone());
+            in_time(move || open_conversation(&store, &other, &NoTabs, UndoSources::NONE, ID))
+                .expect("opened")
+                .turns
+                .remove(2)
+                .proposals
+                .remove(0)
+        };
+        let share = jotra_core::notes::containment::lookup::stop_answering(&mine);
+
+        let offer = open();
+        assert!(offer.needs_tab && !offer.stale, "it is unread, not changed");
+        let (in_use, named) = (other.clone(), offer.path.clone());
+        let refused = in_time(move || resolve_context_file(&in_use, &NoTabs, &named));
+        assert_eq!(refused, Err("Todo.md could not be read.".to_string()));
+
+        let applied = Ok(ProposalOutcome {
+            path: "Todo.md".to_string(),
+            hash: "after".to_string(),
+            bytes: 5,
+            changed: true,
+            undoable: true,
+        });
+        record_apply(&store, ID, 2, "Todo.md", &applied);
+        assert!(!open().undoable);
+        drop(share);
+    }
+
+    /// A reply is saved by its own task, and a rename by a command beside it.
+    #[test]
+    fn a_rename_while_replies_are_saved_loses_neither() {
+        let data = tempfile::TempDir::new().expect("temp dir");
+        let store = store_in(data.path());
+        let identity = tests_support::test_identity();
+
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                for n in 0..100 {
+                    let nothing = ParsedProposals::default();
+                    record_reply(
+                        &store,
+                        ID,
+                        &format!("reply {n}"),
+                        &nothing,
+                        false,
+                        &identity,
+                    );
+                }
+            });
+            scope.spawn(|| {
+                for n in 0..100 {
+                    store.rename(ID, &format!("name {n}")).expect("renamed");
+                }
+            });
+        });
+
+        let saved = store.load(ID).expect("load");
+        assert_eq!(saved.turns.len(), 101, "a rename wrote over a reply");
+        assert_eq!(saved.title, "name 99", "a reply wrote over the last rename");
+    }
+
+    #[test]
+    fn a_chat_file_that_cannot_be_read_is_said_in_a_sentence() {
+        let data = tempfile::TempDir::new().expect("temp dir");
+        let store = store_in(data.path());
+        let file = data.path().join("chats").join(format!("{ID}.json"));
+        std::fs::write(file, "{").expect("damage the file");
+
+        assert_eq!(
+            open_conversation(&store, data.path(), &NoTabs, UndoSources::NONE, ID).map(|_| ()),
+            Err("Jotra could not read this chat.".to_string())
+        );
+    }
+
     #[test]
     fn a_pending_proposal_is_read_against_the_note_as_it_stands() {
         let (notes, attached) = notes_with("one intro\nand another intro\n");
@@ -4270,6 +4904,7 @@ Tell me if that reads better.\n";
                 bytes: 10,
                 hash: "abcd".to_string(),
             }],
+            None,
             "2026-09-15T10:01:00+00:00".to_string(),
         );
 
@@ -5227,6 +5862,81 @@ mod stream_budget_tests {
     }
 }
 
+#[cfg(test)]
+mod lost_connection_tests {
+    use super::tests_support::*;
+    use super::*;
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    /// The one failure a request ends with, from a client that soon gives up on
+    /// the next byte.
+    fn failure(prepared: &PreparedChat) -> ChatErrorFrame {
+        failure_within(prepared, Duration::from_secs(2), Duration::from_millis(750))
+    }
+
+    fn failure_within(
+        prepared: &PreparedChat,
+        connect: Duration,
+        read: Duration,
+    ) -> ChatErrorFrame {
+        let seen = Arc::new(Mutex::new(Vec::<ChatErrorFrame>::new()));
+        let sink = seen.clone();
+        let cancel = CancellationToken::new();
+        block_on(async {
+            let client = crate::connection::build_client_with(connect, read).expect("client");
+            run_chat_stream(&client, prepared, &cancel, |event| {
+                if let ChatEvent::Error(frame) = event {
+                    sink.lock().expect("frames").push(frame);
+                }
+            })
+            .await;
+        });
+        let frames = seen.lock().expect("frames").clone();
+        assert_eq!(frames.len(), 1, "one terminal failure: {frames:?}");
+        frames[0].clone()
+    }
+
+    #[test]
+    fn a_hosted_server_that_cannot_be_reached_is_named() {
+        // Bind then drop to obtain a port with nothing listening.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        drop(listener);
+
+        let mut prepared = prepared_for(
+            &format!("http://127.0.0.1:{port}"),
+            Provider::OpenAiCompatible,
+            None,
+        );
+        prepared.host = "api.example.com".to_string();
+        prepared.is_localhost = false;
+
+        // Windows asks a port nobody listens on for two seconds before it says so.
+        let patience = Duration::from_secs(20);
+        let frame = failure_within(&prepared, patience, patience);
+        assert_eq!(frame.kind, "unreachable");
+        assert_eq!(frame.message, "Could not reach api.example.com.");
+    }
+
+    #[test]
+    fn a_silent_server_is_told_from_a_reply_that_stopped_arriving() {
+        let silence = Duration::from_secs(3);
+        for (piece, expected) in [
+            ("", "127.0.0.1 did not answer."),
+            (
+                "data: {\"choices\":[{\"delta\":{\"content\":\"first\"}}]}\n\n",
+                "The connection to 127.0.0.1 was lost before the reply ended.",
+            ),
+        ] {
+            let base = spawn_trickle(vec![(piece, silence)]);
+            let frame = failure(&prepared_for(&base, Provider::OpenAiCompatible, None));
+            assert_eq!(frame.kind, "stream_failed");
+            assert_eq!(frame.message, expected);
+        }
+    }
+}
+
 /// Fixtures the streaming tests share.
 #[cfg(test)]
 mod tests_support {
@@ -5354,6 +6064,7 @@ mod tests_support {
             host_port: "127.0.0.1:0".to_string(),
             is_localhost: true,
             is_private_network: false,
+            goes_direct: true,
             context,
             identity: RequestIdentity {
                 provider: "custom".to_string(),

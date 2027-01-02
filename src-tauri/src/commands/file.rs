@@ -3,6 +3,7 @@ use std::time::Instant;
 
 use crate::commands::buffer::ERR_READ_FAILED;
 use crate::commands::offload::run_blocking;
+use crate::commands::storage::file_panel;
 use crate::poison::recover_poison;
 use crate::security::{
     canonicalize_for_authorization, paths_equal_for_authorization, resolve_for_containment,
@@ -12,15 +13,16 @@ use jotra_core::buffer::document::BufferDocument;
 use jotra_core::buffer::manager::BufferManager;
 use jotra_core::events::bus::JotraEvent;
 use jotra_core::file_ops::{self, FileOpenMode};
+use jotra_core::notes::containment::lookup;
+use jotra_core::notes::guard::DiskState;
 use jotra_core::notes::line_ending::LineEnding;
 use jotra_core::notes::materialise::{decide_open, OpenDecision};
 use jotra_core::serial::Turn;
-use jotra_core::text_encoding::{decode_detected_owned, TextEncoding};
+use jotra_core::text_encoding::decode_detected_owned;
 use jotra_core::watcher::change_event::ExternalChange;
 use jotra_storage::paths::file_name_only;
 use serde::Serialize;
 use tauri::{AppHandle, Manager, Runtime};
-use tauri_plugin_dialog::DialogExt;
 
 const ERR_UNAUTHORIZED_PATH: &str =
     "Jotra cannot open that file from here. Use File > Open File, or drop it onto the window.";
@@ -292,18 +294,24 @@ fn shown_tab_answer(state: &AppState, canonical: &str) -> Result<Option<FileOpen
 /// it opened, and an open of the tab's own path, which the frontend answers
 /// without Rust, costs nothing either. A tab restored at launch whose file
 /// Jotra has not read answers through its own open, which measures the file
-/// and asks first (ADR-019).
+/// and asks first (ADR-019). A tab whose file was marked deleted is told that
+/// it is back, with no digest, since nothing says what it holds.
 fn open_tab_answer(state: &AppState, canonical: &str) -> Result<Option<FileOpenResult>, String> {
-    let store = state.lock_store();
-    let Some(existing) = store
+    let existing = state
+        .lock_store()
         .find_active_by_source_path(canonical)
-        .map_err(|e| e.to_string())?
-    else {
+        .map_err(|e| e.to_string())?;
+    let Some(existing) = existing else {
         return Ok(None);
     };
     state
         .authorized_paths
         .record_blessed_source(canonical.to_string());
+    if state.is_removed_on_disk(&existing.id) {
+        state.observe_source_file(&existing.id, Path::new(canonical));
+        crate::commands::preview::lapse_scripts_opt_in_now(state, &existing.id);
+        tell_tab_of_change(state, &existing.id, canonical, None, None);
+    }
     let mode = file_ops::classify_file(existing.size_bytes, existing.read_only).once_open();
     Ok(Some(FileOpenResult {
         mode,
@@ -369,6 +377,20 @@ fn open_file_classified(
     Ok(opened)
 }
 
+/// Whether the tab of a file opened again takes no typing: a file of bytes is
+/// shown as a hex view, and a page Jotra wrote ([`open_generated_document`]) is
+/// nobody's to change.
+pub(crate) fn opens_read_only(state: &AppState, canonical: &str, is_binary: bool) -> bool {
+    is_binary || is_generated_document(state, canonical)
+}
+
+fn is_generated_document(state: &AppState, canonical: &str) -> bool {
+    let page = crate::generated::generated_document_path(&state.jotra_dir, "");
+    page.parent()
+        .and_then(|folder| crate::security::canonicalize_root(folder).ok())
+        .is_some_and(|folder| Path::new(canonical).parent() == Some(folder.as_path()))
+}
+
 /// [`open_file_classified`] without the watch, which is the whole of the open.
 fn open_file_classified_inner(
     state: &AppState,
@@ -395,11 +417,21 @@ fn open_file_classified_inner(
     // the row keeps beside the ending, both read off the decoded text so a
     // UTF-16 file's CRLF counts as CRLF.
     //
-    // The file is read, hashed once and decoded before the store is taken
-    // (ADR-047); the store is held for the rows alone.
+    // The file is described, read, hashed once and decoded before the store is
+    // taken (ADR-047); the store is held for the rows alone. Described first:
+    // a file written while it is read is then on record as older than it is.
+    let read_only = opens_read_only(state, canonical, is_binary);
+    let in_the_index = state.note_to_index(file_path);
+    let modified = lookup::metadata(file_path)
+        .and_then(|metadata| metadata.modified())
+        .ok();
     let bytes = std::fs::read(file_path).map_err(|e| io_read_failure_message(&e))?;
     let digest = jotra_core::hash::sha256_bytes(&bytes);
-    let bytes_prefix = bytes[..bytes.len().min(file_ops::BINARY_CHECK_BYTES)].to_vec();
+    let on_disk = DiskState {
+        hash: digest,
+        size: bytes.len() as u64,
+        mtime: modified,
+    };
     let (content, line_ending, encoding) = if is_binary {
         (
             file_ops::generate_hex_dump(&bytes, size_bytes as usize),
@@ -434,43 +466,39 @@ fn open_file_classified_inner(
         .map_err(|e| e.to_string())?
     {
         store.restore(&history_buf.id).map_err(|e| e.to_string())?;
-        // A file the row keeps as a hex view because it opened as one before
-        // UTF-16 was text (ADR-049) opens as text now. A NUL is what made it
-        // binary then; a document Jotra generated is read-only without one,
-        // and stays read-only.
-        if history_buf.read_only && !is_binary && bytes_prefix.contains(&0) {
-            store
-                .set_read_only(&history_buf.id, false)
-                .map_err(|e| e.to_string())?;
-        }
-        if !is_binary {
-            store
-                .set_line_ending(&history_buf.id, line_ending)
-                .map_err(|e| e.to_string())?;
-            store
-                .set_encoding(&history_buf.id, encoding)
-                .map_err(|e| e.to_string())?;
+        // The file can have turned from bytes into text since its tab closed,
+        // or back, and can have another size. The editor shows what the row
+        // says, so the row takes what this open found.
+        store
+            .set_read_only(&history_buf.id, read_only)
+            .map_err(|e| e.to_string())?;
+        store
+            .record_size(&history_buf.id, size_bytes)
+            .map_err(|e| e.to_string())?;
+        store
+            .set_line_ending(&history_buf.id, line_ending)
+            .map_err(|e| e.to_string())?;
+        store
+            .set_encoding(&history_buf.id, encoding)
+            .map_err(|e| e.to_string())?;
+        if let Some(encoding) = encoding {
+            store.remember_encoding(&history_buf.id, digest, encoding);
         }
         // Reopening reads the file; it never writes it back. The index is
         // refreshed instead, which is the only thing the old write-back was
         // achieving now that the file is the only copy (ADR-028 §1). It takes
         // the text just read, measured as the file is now, rather than reading
         // the file a second time.
-        if !is_binary {
-            let restored = store.get(&history_buf.id).map_err(|e| e.to_string())?;
-            let measured = BufferDocument {
-                size_bytes,
-                ..restored
-            };
-            if let Err(e) = store.reindex_with(&measured, &content) {
+        let doc = store.get(&history_buf.id).map_err(|e| e.to_string())?;
+        if let Some(file) = in_the_index.as_ref().filter(|_| !is_binary) {
+            if let Err(e) = store.reindex_with(&doc, file, &content) {
                 tracing::debug!(buffer_id = %history_buf.id, error = %e, "reindex on reopening failed");
             }
         }
         state
             .authorized_paths
             .record_blessed_source(canonical.to_string());
-        state.record_disk_state(&history_buf.id, file_path, digest, size_bytes);
-        let doc = store.get(&history_buf.id).map_err(|e| e.to_string())?;
+        state.set_disk_state(&history_buf.id, on_disk);
         return Ok(FileOpenResult {
             mode,
             size_bytes,
@@ -494,13 +522,21 @@ fn open_file_classified_inner(
     // No stamp: opening a file writes nothing, so there is no write of Jotra's
     // own for a watcher to mistake for somebody else's.
     store
-        .open_from_path(&new_doc, &content)
+        .open_from_path_unindexed(&new_doc)
         .map_err(|e| e.to_string())?;
+    if let Some(file) = &in_the_index {
+        store
+            .reindex_with(&new_doc, file, &content)
+            .map_err(|e| e.to_string())?;
+    }
+    if let Some(encoding) = encoding {
+        store.remember_encoding(&new_doc.id, digest, encoding);
+    }
 
     state
         .authorized_paths
         .record_blessed_source(canonical.to_string());
-    state.record_disk_state(&new_doc.id, file_path, digest, size_bytes);
+    state.set_disk_state(&new_doc.id, on_disk);
     Ok(FileOpenResult {
         mode,
         size_bytes,
@@ -594,8 +630,7 @@ fn open_confirmed_path(state: &AppState, canonical: &str) -> Result<FileOpenResu
 #[tauri::command]
 pub async fn pick_files_to_open(app: tauri::AppHandle) -> Result<Vec<String>, String> {
     let (tx, rx) = tokio::sync::oneshot::channel::<Option<Vec<tauri_plugin_dialog::FilePath>>>();
-    app.dialog()
-        .file()
+    file_panel(&app)
         .set_title("Open File")
         .pick_files(move |paths| {
             let _ = tx.send(paths);
@@ -647,8 +682,7 @@ pub async fn pick_note_save_path(
     let (folder, name) = suggest_note_save_path(&app.state::<AppState>(), &id)?;
 
     let (tx, rx) = tokio::sync::oneshot::channel::<Option<tauri_plugin_dialog::FilePath>>();
-    app.dialog()
-        .file()
+    file_panel(&app)
         .set_title("Save As")
         .set_directory(&folder)
         .set_file_name(name)
@@ -670,10 +704,8 @@ pub fn suggest_note_save_path(
     id: &str,
 ) -> Result<(std::path::PathBuf, String), String> {
     let notes_root = state.notes_root();
-    // Read before the store lock: the config lock is never taken under it.
     let extension = state.default_extension();
-    let store = state.lock_store();
-    let doc = store.get(id).map_err(|e| e.to_string())?;
+    let doc = state.lock_store().get(id).map_err(|e| e.to_string())?;
     let suggested =
         crate::notes::mint_note_path(&notes_root, &doc.title, chrono::Utc::now(), extension);
     let name = suggested
@@ -706,7 +738,9 @@ pub fn accept_note_save_path(state: &AppState, picked: &Path) -> Result<String, 
 /// the file's digest actually moved since Jotra last read or wrote it: a
 /// reopen of a file nothing touched is not an external change, and emitting
 /// for it anyway would reload (or prompt over) an editor that has nothing new
-/// to show.
+/// to show. A file marked deleted is the exception, as it is for the watchers
+/// ([`jotra_core::watcher::change_event::modification_is_news`]): it is there
+/// again, and the tab refuses every save until it hears so.
 ///
 /// Best-effort: a file that cannot be read here still opens its tab.
 ///
@@ -728,20 +762,23 @@ pub fn accept_note_save_path(state: &AppState, picked: &Path) -> Result<String, 
 /// reopened (ADR-028 §1) — [`open_generated_document`] seeds its title-only
 /// entry once and nothing here may overwrite that with the full text.
 ///
-/// The file is read outside the store, in the tab's turn, and the store is
-/// held only for the row's line ending, the index and the opt-in (ADR-047).
-/// The event goes out after the store is let go.
+/// The file is looked up and read outside the store, in the tab's turn, and
+/// the store is held only for the row's line ending, the index and the opt-in
+/// (ADR-047). The event goes out after the store is let go.
 fn resync_open_buffer(state: &AppState, turn: &Turn, doc: &BufferDocument) {
     debug_assert_eq!(turn.key(), doc.id);
     let Some(path) = doc.source_path.as_deref() else {
         return;
     };
+    let in_the_index = state.note_to_index(Path::new(path));
+    let written = lookup::metadata(Path::new(path)).and_then(|metadata| metadata.modified());
     let Ok(source) = std::fs::read(path) else {
         return;
     };
-    // The tab's encoding stands: it is what the open detected or what Reopen
-    // with Encoding chose, and opening the file again chooses nothing.
-    let encoding = doc.encoding.unwrap_or_else(TextEncoding::utf8);
+    // The encoding the tab reads these bytes in (ADR-049). The row takes it
+    // with the read, not here: opening the file again chooses nothing.
+    let evidence = state.lock_store().encoding_evidence(&doc.id);
+    let encoding = evidence.encoding_of(doc, written.ok(), &source);
     let text = (!doc.read_only)
         .then(|| encoding.decode(&source).ok())
         .flatten();
@@ -762,9 +799,16 @@ fn resync_open_buffer(state: &AppState, turn: &Turn, doc: &BufferDocument) {
     // the front, whose editor is not mounted and which reads the file itself
     // the moment it is. Silence costs nothing there and a claim costs a prompt
     // over a document nobody touched.
+    let digest = jotra_core::hash::sha256_bytes(&source);
     let changed = state
         .disk_state(&doc.id)
-        .is_some_and(|known| known.hash != jotra_core::hash::sha256_bytes(&source));
+        .is_some_and(|known| known.hash != digest);
+    let came_back = state.is_removed_on_disk(&doc.id);
+    if changed || came_back {
+        // What another program left at the path is another file, so its id goes
+        // on record, and a deletion on record ends.
+        state.observe_source_file(&doc.id, Path::new(path));
+    }
     {
         let store = state.lock_store();
         if let Some(text) = text.as_deref() {
@@ -775,19 +819,18 @@ fn resync_open_buffer(state: &AppState, turn: &Turn, doc: &BufferDocument) {
                 }
             }
         }
-        if !doc.read_only {
+        if let Some(file) = &in_the_index {
             // Bytes that are not text in the note's encoding index as no text,
             // as a reindex that read them itself would.
-            match store.reindex_target(&doc.id) {
-                Ok(Some(target)) => {
-                    if let Err(e) = store.reindex_with(&target, text.as_deref().unwrap_or("")) {
-                        tracing::debug!(buffer_id = %doc.id, error = %e, "reindex after reopening failed");
-                    }
+            let text = text.as_deref().unwrap_or("");
+            let reindexed = store.reindex_target(&doc.id).and_then(|target| {
+                match target.filter(|target| target.source_path == doc.source_path) {
+                    Some(target) => store.reindex_with(&target, file, text),
+                    None => Ok(()),
                 }
-                Ok(None) => {}
-                Err(e) => {
-                    tracing::debug!(buffer_id = %doc.id, error = %e, "reindex after reopening failed");
-                }
+            });
+            if let Err(e) = reindexed {
+                tracing::debug!(buffer_id = %doc.id, error = %e, "reindex after reopening failed");
             }
         }
         // Another program changed the file, so an opt-in given to the bytes
@@ -800,21 +843,43 @@ fn resync_open_buffer(state: &AppState, turn: &Turn, doc: &BufferDocument) {
             );
         }
     }
-    if changed {
+    if changed || came_back {
         // The digest is the file's own, computed from the bytes just read, in
         // the form the editor compares its document against. A reopen is the
         // one place the file has already been read, so leaving it out and
         // making the editor go back to disk would be an IPC round trip for an
         // answer already in hand.
-        state.event_bus.emit(JotraEvent::BufferExternal {
-            buffer_id: doc.id.clone(),
-            path: path.to_string(),
-            change: ExternalChange::Modified,
-            new_path: None,
-            disk_hash: Some(encoding.comparison_digest_hex(&source)),
-            writer: None,
-        });
+        let disk_hash = encoding.comparison_digest_hex(&source);
+        tell_tab_of_change(state, &doc.id, path, Some(digest), Some(disk_hash));
     }
+}
+
+/// Tells note `id`'s tab that opening its file again found it holding
+/// something else, or there again after it was deleted.
+///
+/// `digest` is of the bytes the file holds and `disk_hash` is the one the
+/// editor compares its document against, neither known for a file that was not
+/// read. Recorded like a change a watcher reports, so the file put back as the
+/// tab read it is told too ([`crate::watcher::moves::ToldChanges`]). Emitted
+/// with the store let go.
+fn tell_tab_of_change(
+    state: &AppState,
+    id: &str,
+    path: &str,
+    digest: Option<jotra_core::hash::Sha256Digest>,
+    disk_hash: Option<String>,
+) {
+    if let Some(read) = state.disk_state(id) {
+        state.file_tracking().told.record(id, read.hash, digest);
+    }
+    state.event_bus.emit(JotraEvent::BufferExternal {
+        buffer_id: id.to_string(),
+        path: path.to_string(),
+        change: ExternalChange::Modified,
+        new_path: None,
+        disk_hash,
+        writer: None,
+    });
 }
 
 /// Writes `content` to the fixed path a generated document titled `title`
@@ -867,6 +932,13 @@ pub fn open_generated_document(
         });
     }
 
+    let on_disk = DiskState {
+        hash: jotra_core::hash::sha256_bytes(content.as_bytes()),
+        size: size_bytes,
+        mtime: lookup::metadata(&path)
+            .and_then(|metadata| metadata.modified())
+            .ok(),
+    };
     let store = state.lock_store();
 
     if let Some(closed) = store
@@ -877,7 +949,7 @@ pub fn open_generated_document(
         state
             .authorized_paths
             .record_blessed_source(canonical.clone());
-        state.record_disk_state_bytes(&closed.id, &path, content.as_bytes());
+        state.set_disk_state(&closed.id, on_disk);
         let doc = store.get(&closed.id).map_err(|e| e.to_string())?;
         return Ok(FileOpenResult {
             mode: FileOpenMode::Normal,
@@ -900,7 +972,7 @@ pub fn open_generated_document(
         .open_from_path_unindexed(&new_doc)
         .map_err(|e| e.to_string())?;
     state.authorized_paths.record_blessed_source(canonical);
-    state.record_disk_state_bytes(&new_doc.id, &path, content.as_bytes());
+    state.set_disk_state(&new_doc.id, on_disk);
     Ok(FileOpenResult {
         mode: FileOpenMode::Normal,
         size_bytes,

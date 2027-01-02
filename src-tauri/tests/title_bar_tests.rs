@@ -35,6 +35,10 @@ impl FakeWindow {
 }
 
 impl TitleBarWindow for FakeWindow {
+    fn is_visible(&self) -> Result<bool, TitleBarError> {
+        Ok(true)
+    }
+
     fn is_maximized(&self) -> Result<bool, TitleBarError> {
         Ok(self.maximized)
     }

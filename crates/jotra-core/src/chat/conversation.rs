@@ -1,5 +1,7 @@
 //! The document one conversation is saved as (ADR-040 section 8).
 
+use std::path::{Path, PathBuf};
+
 use serde::{Deserialize, Serialize};
 
 use super::*;
@@ -51,6 +53,12 @@ pub struct StoredTurn {
     pub role: Role,
     /// What was said, with any proposal already removed (section 9).
     pub content: String,
+    /// The folder the turn names its files in, in full: the notes folder it was
+    /// sent from. Absent on a turn that names no file by its place in one, and
+    /// in files written before the field existed, whose files are in the folder
+    /// in use ([`Conversation::stamp_folder`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder: Option<String>,
     /// The notes a user turn put in front of the model.
     #[serde(default)]
     pub attachments: Vec<AttachmentRef>,
@@ -76,7 +84,8 @@ pub struct StoredTurn {
 /// An attached note, named rather than copied.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AttachmentRef {
-    /// The note's path, folder-relative.
+    /// The note's place in [`StoredTurn::folder`], or the whole path of a file
+    /// that was outside it.
     pub path: String,
     /// How large the note was when it was attached.
     pub bytes: u64,
@@ -106,7 +115,7 @@ pub struct AssistantReply {
 /// They are computed again when the conversation is opened.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StoredProposal {
-    /// The note it changes.
+    /// The note it changes, named as [`AttachmentRef::path`] names one.
     pub path: String,
     /// The one line the model gave for it, empty when it gave none.
     pub summary: String,
@@ -143,6 +152,100 @@ pub enum ProposalStatus {
     Refused,
 }
 
+impl StoredTurn {
+    /// The turn as it reads while Jotra uses `in_use`: a file is called by its
+    /// place there when the turn was sent from that folder, and by its whole
+    /// path when it was sent from another.
+    pub fn seen_from(mut self, in_use: &Path) -> Self {
+        let Some(folder) = self.folder.take().map(PathBuf::from) else {
+            return self;
+        };
+        if folder != in_use {
+            for name in self.names_mut() {
+                *name = text(&in_full(&folder, name));
+            }
+        }
+        self
+    }
+
+    /// The file this turn calls `name`, in full. `in_use` is the folder in use,
+    /// which holds the files of a turn with no folder recorded.
+    fn file(&self, name: &str, in_use: &Path) -> PathBuf {
+        in_full(self.folder_or(in_use), name)
+    }
+
+    /// What the model is told the file this turn calls `name` is called: its
+    /// place in the folder in use, with the name of its own folder before it
+    /// when that is another one. No name tells where a folder is on this
+    /// machine (ADR-031 rule 2.5).
+    fn prompt_name(&self, name: &str, in_use: &Path) -> String {
+        let folder = self.folder_or(in_use);
+        if !is_place(name) {
+            return outside_name(name);
+        }
+        match folder.file_name().filter(|_| folder != in_use) {
+            Some(folder) => format!("{}/{name}", folder.to_string_lossy()),
+            None => name.to_string(),
+        }
+    }
+
+    /// The turn with `folder` recorded, when it names a file by its place.
+    fn in_folder(mut self, folder: Option<String>) -> Self {
+        self.folder = folder.filter(|_| self.has_places());
+        self
+    }
+
+    fn folder_or<'a>(&'a self, in_use: &'a Path) -> &'a Path {
+        self.folder.as_deref().map_or(in_use, Path::new)
+    }
+
+    fn has_places(&self) -> bool {
+        self.names().any(is_place)
+    }
+
+    fn names(&self) -> impl Iterator<Item = &str> {
+        let attached = self.attachments.iter().map(|note| note.path.as_str());
+        attached.chain(self.proposals.iter().map(|item| item.path.as_str()))
+    }
+
+    fn names_mut(&mut self) -> impl Iterator<Item = &mut String> {
+        let attached = self.attachments.iter_mut().map(|note| &mut note.path);
+        attached.chain(self.proposals.iter_mut().map(|item| &mut item.path))
+    }
+}
+
+/// Whether a stored name is a place in the turn's folder, rather than the whole
+/// path of a file outside it.
+fn is_place(name: &str) -> bool {
+    Path::new(name).is_relative()
+}
+
+/// The file `name` is in `folder`, in full. A place has `/` between its
+/// segments on every system.
+fn in_full(folder: &Path, name: &str) -> PathBuf {
+    if !is_place(name) {
+        return PathBuf::from(name);
+    }
+    let mut file = folder.to_path_buf();
+    file.extend(name.split('/'));
+    file
+}
+
+/// The place of `file` in `folder`, or `None` when it is not inside it.
+fn place_in(folder: &Path, file: &Path) -> Option<String> {
+    let segments: Vec<_> = file
+        .strip_prefix(folder)
+        .ok()?
+        .components()
+        .map(|segment| segment.as_os_str().to_string_lossy())
+        .collect();
+    (!segments.is_empty()).then(|| segments.join("/"))
+}
+
+fn text(path: &Path) -> String {
+    path.to_string_lossy().into_owned()
+}
+
 impl Conversation {
     /// An empty conversation, created at `now`.
     pub fn new(id: String, now: String, provider: String, model: String) -> Self {
@@ -172,25 +275,35 @@ impl Conversation {
             .unwrap_or_else(|| DEFAULT_TITLE.to_string())
     }
 
-    /// Appends a user turn, naming the conversation if it is still unnamed.
-    pub fn push_user(&mut self, content: String, attachments: Vec<AttachmentRef>, now: String) {
+    /// Appends a user turn sent from `folder`, naming the conversation if it is
+    /// still unnamed.
+    pub fn push_user(
+        &mut self,
+        content: String,
+        attachments: Vec<AttachmentRef>,
+        folder: Option<&Path>,
+        now: String,
+    ) {
         if self.title == DEFAULT_TITLE {
             self.title = Self::title_from(&content);
         }
-        self.turns.push(StoredTurn {
+        let turn = StoredTurn {
             role: Role::User,
             content,
+            folder: None,
             attachments,
             proposals: Vec::new(),
             identity: None,
             dropped: Vec::new(),
             truncated: false,
-        });
+        };
+        self.turns.push(turn.in_folder(folder.map(text)));
         self.updated_at = now;
     }
 
     /// Appends an assistant turn, what it carried and lost, and the
-    /// connection that answered.
+    /// connection that answered. Its files are in the folder of the turn it
+    /// answers.
     pub fn push_assistant(
         &mut self,
         content: String,
@@ -198,15 +311,18 @@ impl Conversation {
         identity: Option<RequestIdentity>,
         now: String,
     ) {
-        self.turns.push(StoredTurn {
+        let asked_from = self.turns.last().and_then(|asked| asked.folder.clone());
+        let turn = StoredTurn {
             role: Role::Assistant,
             content,
+            folder: None,
             attachments: Vec::new(),
             proposals: reply.proposals,
             identity,
             dropped: reply.dropped,
             truncated: reply.truncated,
-        });
+        };
+        self.turns.push(turn.in_folder(asked_from));
         self.updated_at = now;
     }
 
@@ -226,8 +342,9 @@ impl Conversation {
     /// remembers. A reply that offered changes carries one line per change,
     /// naming the file, the summary and what became of it, because the text
     /// it was stored with has the change removed and "do the same to the next
-    /// one" needs the model to know what it did.
-    pub fn request_turns(&self) -> Vec<ChatTurn> {
+    /// one" needs the model to know what it did. A file of another folder than
+    /// `in_use`, the one in use, is named with that folder's name.
+    pub fn request_turns(&self, in_use: &Path) -> Vec<ChatTurn> {
         self.turns
             .iter()
             .map(|turn| {
@@ -236,7 +353,8 @@ impl Conversation {
                     if !content.is_empty() {
                         content.push_str("\n\n");
                     }
-                    content.push_str(&proposal_line(proposal));
+                    let name = turn.prompt_name(&proposal.path, in_use);
+                    content.push_str(&proposal_line(&name, proposal));
                 }
                 ChatTurn {
                     role: turn.role,
@@ -246,8 +364,76 @@ impl Conversation {
             .collect()
     }
 
+    /// The file the card of a proposal in turn `turn` is for, in full. `name` is
+    /// what the proposal is stored under, or the whole path.
+    ///
+    /// A reply that could not be saved has no turn here. Its card is answered
+    /// for by the last one, which is the turn it replied to.
+    pub fn proposal_file(&self, turn: usize, name: &str, in_use: &Path) -> PathBuf {
+        match self.turns.get(turn).or_else(|| self.turns.last()) {
+            Some(turn) => turn.file(name, in_use),
+            None => in_full(in_use, name),
+        }
+    }
+
+    /// Records `folder` for every turn that names a file by its place in a
+    /// folder nobody recorded, returning whether there was one.
+    ///
+    /// Such a turn is about the folder in use, so this is what keeps it about
+    /// that folder once Jotra uses another.
+    pub fn stamp_folder(&mut self, folder: &Path) -> bool {
+        let mut is_stamped = false;
+        for turn in &mut self.turns {
+            if turn.folder.is_none() && turn.has_places() {
+                turn.folder = Some(text(folder));
+                is_stamped = true;
+            }
+        }
+        is_stamped
+    }
+
+    /// Every file the turns name, in full.
+    pub fn files<'a>(&'a self, in_use: &'a Path) -> impl Iterator<Item = PathBuf> + 'a {
+        self.turns
+            .iter()
+            .flat_map(move |turn| turn.names().map(move |name| turn.file(name, in_use)))
+    }
+
+    /// Follows a move of `in_use`, the folder in use, returning whether a name
+    /// changed. `now_at` answers where a file or a folder is now, and `None` for
+    /// one that was left where it was.
+    ///
+    /// A file that did not go with its turn's folder is named in full from here
+    /// on, so the name is not read as a file the new folder has there.
+    pub fn follow_move(
+        &mut self,
+        in_use: &Path,
+        now_at: impl Fn(&Path) -> Option<PathBuf>,
+    ) -> bool {
+        let mut has_followed = false;
+        for turn in &mut self.turns {
+            let folder = turn.folder_or(in_use).to_path_buf();
+            let folder_now = now_at(&folder).unwrap_or_else(|| folder.clone());
+            for name in turn.names_mut() {
+                let file = in_full(&folder, name);
+                let file_now = now_at(&file).unwrap_or(file);
+                let place = is_place(name).then(|| place_in(&folder_now, &file_now));
+                let name_now = place.flatten().unwrap_or_else(|| text(&file_now));
+                has_followed |= *name != name_now;
+                *name = name_now;
+            }
+            if let Some(recorded) = &mut turn.folder {
+                let recorded_now = text(&folder_now);
+                has_followed |= *recorded != recorded_now;
+                *recorded = recorded_now;
+            }
+        }
+        has_followed
+    }
+
     /// Records what became of one proposal, returning false when the turn or
-    /// the path names nothing.
+    /// the path names nothing. `path` is what the proposal is stored under, or
+    /// the file in full.
     ///
     /// An applied or discarded proposal drops its text and keeps its digest
     /// and summary (ADR-040 section 8, amended): the decision is made, and the
@@ -260,10 +446,7 @@ impl Conversation {
         status: ProposalStatus,
         now: String,
     ) -> bool {
-        let Some(turn) = self.turns.get_mut(turn) else {
-            return false;
-        };
-        let Some(proposal) = turn.proposals.iter_mut().find(|item| item.path == path) else {
+        let Some(proposal) = self.proposal_mut(turn, path) else {
             return false;
         };
         proposal.status = status;
@@ -326,24 +509,22 @@ impl Conversation {
     }
 
     fn proposal_mut(&mut self, turn: usize, path: &str) -> Option<&mut StoredProposal> {
-        self.turns
-            .get_mut(turn)?
-            .proposals
-            .iter_mut()
-            .find(|item| item.path == path)
+        let turn = self.turns.get_mut(turn)?;
+        let folder = turn.folder.as_deref().map(Path::new);
+        turn.proposals.iter_mut().find(|item| {
+            item.path == path
+                || folder.is_some_and(|folder| in_full(folder, &item.path) == Path::new(path))
+        })
     }
 }
 
-/// The line an earlier proposal adds to its turn in a request.
+/// The line an earlier proposal for the file `name` adds to its turn in a
+/// request.
 ///
 /// The file is written as the attached list writes it, so one request spells a
 /// file one way and a line break in a name does not split the line.
-///
-/// A file outside the notes folder is named by its folder and its own name,
-/// as its attachment was (ADR-031 rule 2.5, amended 2026-09-19), never by the
-/// absolute path its key holds.
-fn proposal_line(proposal: &StoredProposal) -> String {
-    let name = write_path_attribute(&prompt_name(&proposal.path));
+fn proposal_line(name: &str, proposal: &StoredProposal) -> String {
+    let name = write_path_attribute(name);
     let outcome = match proposal.status {
         ProposalStatus::Pending => "not decided",
         ProposalStatus::Applied => "applied",
@@ -358,17 +539,16 @@ fn proposal_line(proposal: &StoredProposal) -> String {
     }
 }
 
-/// What the model is told a stored key is called.
-fn prompt_name(path: &str) -> String {
-    let file = std::path::Path::new(path);
-    if !file.is_absolute() {
-        return path.to_string();
-    }
+/// What the model is told a file outside the notes folder is called: the folder
+/// it is in and its own name, as its attachment was (ADR-031 rule 2.5, amended
+/// 2026-09-19), never the whole path.
+fn outside_name(path: &str) -> String {
+    let file = Path::new(path);
     let name = file
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_default();
-    match file.parent().and_then(std::path::Path::file_name) {
+    match file.parent().and_then(Path::file_name) {
         Some(folder) => format!("{}/{name}", folder.to_string_lossy()),
         None => name,
     }

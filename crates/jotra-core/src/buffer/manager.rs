@@ -88,8 +88,8 @@ impl BufferManager {
 
     /// Creates a new note and assigns the next tab order.
     ///
-    /// When `title` is `None` the note is named for today's date, which is the
-    /// name its file takes on the first keystroke (ADR-028 §2). The row's
+    /// When `title` is `None` the note is called what its file will be,
+    /// [`crate::notes::minted_stem`] (ADR-041 §2). The row's
     /// `filename` stays `{id}.txt` and identifies the row; it names no path.
     pub fn create_buffer(&mut self, title: Option<String>) -> JotraResult<BufferDocument> {
         if let Some(ref t) = title {
@@ -100,7 +100,7 @@ impl BufferManager {
         let id = Uuid::new_v4().to_string();
         let resolved_title = title
             .map(|t| t.trim().to_string())
-            .unwrap_or_else(|| crate::notes::date_stem(now));
+            .unwrap_or_else(|| crate::notes::minted_stem(now));
         let filename = format!("{id}.txt");
         let tab_order = self.next_tab_order;
         self.next_tab_order += 1;
@@ -242,22 +242,6 @@ impl BufferManager {
             .collect();
         history.sort_by_key(|doc| std::cmp::Reverse(doc.closed_at));
         history
-    }
-
-    /// Rewrites tab order to match `ordered_ids`.
-    ///
-    /// Returns [`JotraError::BufferNotFound`] if any id is unknown; partial
-    /// reorderings may be observed in that case.
-    pub fn reorder_tabs(&mut self, ordered_ids: &[String]) -> JotraResult<()> {
-        for (position, id) in ordered_ids.iter().enumerate() {
-            let doc = self
-                .buffers
-                .get_mut(id.as_str())
-                .ok_or_else(|| JotraError::BufferNotFound { id: id.clone() })?;
-            doc.tab_order = position as u32;
-            doc.updated_at = Utc::now();
-        }
-        Ok(())
     }
 }
 

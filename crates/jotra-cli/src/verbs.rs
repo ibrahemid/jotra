@@ -19,6 +19,8 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use jotra_core::config::FileExtension;
+use jotra_core::notes::containment::{resolve_for_containment, resolve_inside};
+use jotra_core::notes::file_name::{is_kept_as_typed, typed_file_name};
 use jotra_core::notes::links::Resolution;
 use jotra_core::notes::{
     explicit_extension, minted_stem, name_is_taken, note_display_name, note_file_stem, rename_stem,
@@ -781,7 +783,7 @@ fn new_note(name: Option<&str>, json: bool, ctx: &Context) -> Outcome {
     }
 }
 
-/// Renames a note in place through `note_ops::rename_note`.
+/// Renames a file in place through `jotra_storage::note_ops`, as the app does.
 ///
 /// No stamp is passed. The guard exists to keep the app from reading its own
 /// write back as somebody else's; from another process there is nothing to
@@ -789,20 +791,35 @@ fn new_note(name: Option<&str>, json: bool, ctx: &Context) -> Outcome {
 /// change it is. No disk state is passed either: this process holds no record
 /// of what the file last looked like, so there is nothing to compare against.
 ///
-/// The name goes through `jotra_core::notes::rename_stem`, the same function the
-/// app's rename runs: one trailing `.md` comes off, the characters no filename
-/// may carry are dropped, and what comes back is a stem and never a path, so
-/// the note stays in the folder it was in.
+/// In the notes folder the name goes through `jotra_core::notes::rename_stem`:
+/// one trailing `.md` comes off, the characters no filename may carry are
+/// dropped, and what comes back is a stem. The name the note has already and a
+/// dotfile's are left whole (`jotra_core::notes::file_name::is_kept_as_typed`).
+/// Anywhere else it is the whole file name, taken as it was typed or refused
+/// (`jotra_core::notes::file_name::typed_file_name`). Neither is ever a path,
+/// so the file stays in the folder it was in.
 ///
 /// Links naming the note by its old name are not rewritten.
 fn rename_note(arg: &str, new_name: &str, json: bool, ctx: &Context) -> Outcome {
     let Some(from) = note_file(arg, ctx) else {
         return Outcome::failed(format!("nothing called {arg}"));
     };
-    let Some(stem) = rename_stem(&from, new_name) else {
-        return Outcome::failed(NAME_IS_EMPTY.to_string());
+    let is_in_notes_folder = resolve_for_containment(&ctx.notes_dir)
+        .is_some_and(|notes| resolve_inside(&notes, &from).is_some());
+    let renamed = if is_in_notes_folder && !is_kept_as_typed(&from, new_name) {
+        let Some(stem) = rename_stem(&from, new_name) else {
+            return Outcome::failed(NAME_IS_EMPTY.to_string());
+        };
+        note_ops::rename_note(&from, &stem, None, WriteOrigin::Cli, None)
+    } else {
+        let name = match typed_file_name(&from, new_name, cfg!(windows)) {
+            Ok(name) => name,
+            Err(refusal) => return Outcome::failed(refusal.to_string()),
+        };
+        note_ops::prepare_rename_to(&from, &name, None, WriteOrigin::Cli, None)
+            .and_then(note_ops::PreparedRename::commit)
     };
-    match note_ops::rename_note(&from, &stem, None, WriteOrigin::Cli, None) {
+    match renamed {
         Ok(to) => path_outcome(json, &to, Some(&from)),
         Err(error) => Outcome::failed(format!(
             "cannot rename {}: {}",

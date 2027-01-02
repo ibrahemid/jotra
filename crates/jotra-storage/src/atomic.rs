@@ -26,13 +26,17 @@
 //! new file is a third refusal, and it names the folder rather than the file,
 //! because that is what the person has to change.
 
+use std::fs::{File, FileTimes, Permissions};
 use std::io::{self, Write};
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use jotra_core::workspace::TEMP_FILE_PREFIX;
 use tempfile::{Builder, NamedTempFile};
 use thiserror::Error;
+use tracing::{debug, warn};
+
+use crate::paths::for_a_direct_call;
 
 /// Why [`write_atomic`] would not replace the file it was aimed at.
 ///
@@ -181,25 +185,170 @@ pub(crate) enum PlaceFailure {
     Failed(AtomicWriteError),
 }
 
-/// Copies the destination's permission bits onto the replacement file.
+/// What the filesystem keeps about a file beside its bytes: its permissions,
+/// its dates and, on macOS and Linux, its extended attributes, which hold
+/// Finder tags, colour labels and whatever else a tool has hung on the file.
 ///
-/// `tempfile` creates the replacement 0600 and `persist` renames it over the
-/// destination, so a save that did not do this would narrow a 0644 config or a
-/// 0755 script to owner-only read/write the first time it was edited. Absent
-/// or unreadable metadata means there is nothing to inherit (a file being
-/// created) and leaves the temp file's own mode in place.
-///
-/// Windows is not covered: the replacement inherits the directory's ACL, and
-/// carrying the read-only attribute across would make `persist` fail.
-#[cfg(unix)]
-fn inherit_mode(target: &Path, replacement: &std::fs::File) {
-    use std::os::unix::fs::PermissionsExt;
+/// Replacing a file, or writing a trashed one again, makes a new file, so all
+/// of it has to be carried across by hand. Best effort throughout: what cannot
+/// be read is left out and what the volume will not take is logged, because
+/// losing a colour label is not a reason to lose a save.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct CarriedMetadata {
+    permissions: Option<Permissions>,
+    modified: Option<SystemTime>,
+    #[cfg(any(target_os = "macos", windows))]
+    created: Option<SystemTime>,
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    attributes: Vec<metadata::Attribute>,
+}
 
-    let Ok(metadata) = std::fs::metadata(target) else {
-        return;
-    };
-    let mode = metadata.permissions().mode() & 0o7777;
-    let _ = replacement.set_permissions(std::fs::Permissions::from_mode(mode));
+impl std::fmt::Debug for CarriedMetadata {
+    /// Leaves the attributes out: one of them is the address a file was
+    /// downloaded from.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CarriedMetadata")
+            .field("permissions", &self.permissions)
+            .field("modified", &self.modified)
+            .field("attribute_bytes", &self.attribute_bytes())
+            .finish_non_exhaustive()
+    }
+}
+
+impl CarriedMetadata {
+    /// What the file at `path` carries now, or nothing when there is no file.
+    pub fn of(path: &Path) -> Self {
+        let Ok(metadata) = std::fs::metadata(path) else {
+            return Self::default();
+        };
+        Self {
+            permissions: Some(permission_bits(&metadata)),
+            modified: metadata.modified().ok(),
+            #[cfg(any(target_os = "macos", windows))]
+            created: metadata.created().ok(),
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            attributes: metadata::attributes_of(path),
+        }
+    }
+
+    /// Puts it on the file at `path`: the attributes, then the dates, then the
+    /// permissions, so a read-only file still takes the first two. A link at
+    /// `path` is not followed.
+    pub fn put_on(&self, path: &Path) {
+        match open_itself(path) {
+            Ok(file) => self.put_on_file(&file, |what, error| {
+                warn!(file = %path.display(), what, %error, "a file was written without all it carried");
+            }),
+            Err(error) => {
+                warn!(file = %path.display(), %error, "a file was written without what it carried");
+            }
+        }
+    }
+
+    /// How many bytes the attributes hold, for a caller that keeps them in
+    /// memory.
+    pub fn attribute_bytes(&self) -> usize {
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        {
+            self.attributes.iter().map(metadata::Attribute::len).sum()
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        0
+    }
+
+    /// What a save carries onto the bytes that replace this file.
+    ///
+    /// Not the date it was changed, which is the save's own. Not the records of
+    /// where the file came from rather than what it holds: carried forward, the
+    /// quarantine one would have Gatekeeper keep asking about a file the user
+    /// has been editing all along. Nothing on Windows, where the replacement
+    /// inherits the folder's access list and the read-only attribute would make
+    /// the rename fail.
+    fn for_replacement(self) -> Self {
+        if cfg!(windows) {
+            return Self::default();
+        }
+        Self {
+            modified: None,
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            attributes: self
+                .attributes
+                .into_iter()
+                .filter(|attribute| !attribute.says_where_from())
+                .collect(),
+            ..self
+        }
+    }
+
+    /// [`Self::put_on`] for a file already open, naming to `missed` what the
+    /// volume would not take.
+    fn put_on_file(&self, file: &File, missed: impl Fn(&str, io::Error)) {
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        for attribute in &self.attributes {
+            if let Err(error) = attribute.put_on(file) {
+                missed(&attribute.name(), error);
+            }
+        }
+        if let Some(times) = self.times() {
+            if let Err(error) = file.set_times(times) {
+                missed("dates", error);
+            }
+        }
+        if let Some(permissions) = &self.permissions {
+            if let Err(error) = file.set_permissions(permissions.clone()) {
+                missed("permissions", error);
+            }
+        }
+    }
+
+    /// The dates as one change: on macOS an earlier modified date set by itself
+    /// takes the created one back with it.
+    fn times(&self) -> Option<FileTimes> {
+        #[cfg(target_os = "macos")]
+        use std::os::macos::fs::FileTimesExt;
+        #[cfg(windows)]
+        use std::os::windows::fs::FileTimesExt;
+
+        let times = self
+            .modified
+            .map(|modified| FileTimes::new().set_modified(modified));
+        #[cfg(any(target_os = "macos", windows))]
+        if let Some(created) = self.created {
+            return Some(times.unwrap_or_default().set_created(created));
+        }
+        times
+    }
+}
+
+/// A file's permissions as a file of its own can be given them.
+fn permission_bits(metadata: &std::fs::Metadata) -> Permissions {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        // The mode carries the kind of file in its upper bits.
+        Permissions::from_mode(metadata.permissions().mode() & 0o7777)
+    }
+    #[cfg(not(unix))]
+    metadata.permissions()
+}
+
+/// Opens the file at `path` itself, so what is set through it lands on no file
+/// a link there points at.
+fn open_itself(path: &Path) -> io::Result<File> {
+    let mut options = File::options();
+    options.write(true);
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0);
+    }
+    options.open(path)
 }
 
 /// Answers whether the file at `target` may be replaced at all.
@@ -244,17 +393,11 @@ pub fn refuse_unreplaceable_destination(target: &Path) -> Result<(), AtomicWrite
         }
     }
 
-    // macOS `uchg`: the user-immutable flag, which Finder shows as "Locked".
     // A rename over a locked file fails with EPERM, which would otherwise
     // reach the editor as a bare I/O error.
     #[cfg(target_os = "macos")]
-    {
-        use std::os::macos::fs::MetadataExt;
-
-        const UF_IMMUTABLE: u32 = 0x0000_0002;
-        if metadata.st_flags() & UF_IMMUTABLE != 0 {
-            return Err(AtomicWriteError::ReadOnly);
-        }
+    if is_locked(&metadata) {
+        return Err(AtomicWriteError::ReadOnly);
     }
 
     // Windows has no stable way to read a file's link count from safe std —
@@ -271,59 +414,89 @@ pub fn refuse_unreplaceable_destination(target: &Path) -> Result<(), AtomicWrite
     Ok(())
 }
 
-/// The platform calls that carry a file's metadata across a replacement.
+/// Whether a file carries `uchg`, the macOS flag Finder shows as "Locked".
+#[cfg(target_os = "macos")]
+pub(crate) fn is_locked(metadata: &std::fs::Metadata) -> bool {
+    use std::os::macos::fs::MetadataExt;
+
+    const UF_IMMUTABLE: u32 = 0x0000_0002;
+    metadata.st_flags() & UF_IMMUTABLE != 0
+}
+
+/// The platform calls that read and write a file's extended attributes.
 ///
-/// The one place in this crate that reaches past safe Rust, and the reason
-/// `lib.rs` denies rather than forbids it. Extended attributes and a file's
-/// creation date have no safe API in `std`, and both are lost by the rename a
-/// save performs, so the alternative to these calls is losing a user's Finder
-/// tags and the date every note says it was written.
+/// They reach past safe Rust because `std` has no API for them, and the
+/// alternative is losing a user's Finder tags with every save.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod metadata {
     #![allow(unsafe_code)]
 
+    use std::ffi::CString;
+    use std::fs::File;
+    use std::io;
     use std::path::Path;
 
-    /// Copies the destination's extended attributes onto the replacement.
-    ///
-    /// Finder tags, colour labels, "where from" records and whatever else a tool
-    /// has hung on the file live here, and a rename would drop every one of them.
-    /// Best effort throughout: an attribute that cannot be read or written is
-    /// logged and skipped, because losing a colour label is not a reason to lose
-    /// a save.
-    pub(super) fn inherit_xattrs(target: &Path, replacement: &std::fs::File) {
-        use std::ffi::CString;
-        use std::os::unix::ffi::OsStrExt;
-        use std::os::unix::io::AsRawFd;
+    /// One extended attribute: its name and its value.
+    #[derive(Clone, PartialEq, Eq)]
+    pub(super) struct Attribute {
+        name: CString,
+        value: Vec<u8>,
+    }
 
-        use tracing::debug;
+    impl Attribute {
+        /// The name, as a log line shows it.
+        pub(super) fn name(&self) -> std::borrow::Cow<'_, str> {
+            self.name.to_string_lossy()
+        }
 
-        // Records of where the file came from rather than what it holds. Carrying
-        // the quarantine attribute forward would have Gatekeeper keep asking about
-        // a file the user has been editing all along, and provenance is the same
-        // shape of claim.
-        const NOT_COPIED: &[&[u8]] = &[b"com.apple.quarantine", b"com.apple.provenance"];
+        /// How many bytes it holds, its name included.
+        pub(super) fn len(&self) -> usize {
+            self.name.as_bytes().len() + self.value.len()
+        }
 
-        let Ok(path) = CString::new(target.as_os_str().as_bytes()) else {
-            return;
-        };
+        /// Whether it records where the file came from rather than what it
+        /// holds.
+        pub(super) fn says_where_from(&self) -> bool {
+            matches!(
+                self.name.as_bytes(),
+                b"com.apple.quarantine" | b"com.apple.provenance"
+            )
+        }
 
-        let Some(names) = list_xattr_names(&path) else {
-            return;
-        };
+        /// Hangs it on an open file.
+        pub(super) fn put_on(&self, file: &File) -> io::Result<()> {
+            use std::os::unix::io::AsRawFd;
 
-        for name in names {
-            if NOT_COPIED.contains(&name.as_bytes()) {
-                continue;
-            }
-            let Some(value) = read_xattr(&path, &name) else {
-                debug!(file = %target.display(), attribute = ?name, "an extended attribute could not be read");
-                continue;
-            };
-            if !write_xattr(replacement.as_raw_fd(), &name, &value) {
-                debug!(file = %target.display(), attribute = ?name, "an extended attribute could not be carried over");
+            match write_xattr(file.as_raw_fd(), &self.name, &self.value) {
+                true => Ok(()),
+                false => Err(io::Error::last_os_error()),
             }
         }
+    }
+
+    /// Every extended attribute of the file at `path`. One that cannot be read
+    /// is logged and left out.
+    pub(super) fn attributes_of(path: &Path) -> Vec<Attribute> {
+        use std::os::unix::ffi::OsStrExt;
+
+        let Ok(c_path) = CString::new(path.as_os_str().as_bytes()) else {
+            return Vec::new();
+        };
+        let names = list_xattr_names(&c_path).unwrap_or_default();
+        names
+            .into_iter()
+            .filter_map(|name| match read_xattr(&c_path, &name) {
+                Some(value) => Some(Attribute { name, value }),
+                None => {
+                    tracing::debug!(
+                        file = %path.display(),
+                        attribute = ?name,
+                        "an extended attribute could not be read"
+                    );
+                    None
+                }
+            })
+            .collect()
     }
 
     /// Every extended attribute name on `path`, or `None` when the file has none
@@ -332,9 +505,7 @@ mod metadata {
     /// A refusal is logged, because it costs the file every attribute it has
     /// and nothing else in the save would say so. An empty list is not: a file
     /// with no attributes is the ordinary case.
-    fn list_xattr_names(path: &std::ffi::CString) -> Option<Vec<std::ffi::CString>> {
-        use std::ffi::CString;
-
+    fn list_xattr_names(path: &CString) -> Option<Vec<CString>> {
         // SAFETY: `path` is a valid NUL-terminated C string, and the size probe
         // passes a null buffer with length 0, which is how both platforms are
         // asked how much room the answer needs.
@@ -377,10 +548,7 @@ mod metadata {
     }
 
     /// One extended attribute's value.
-    pub(super) fn read_xattr(
-        path: &std::ffi::CString,
-        name: &std::ffi::CString,
-    ) -> Option<Vec<u8>> {
+    pub(super) fn read_xattr(path: &CString, name: &CString) -> Option<Vec<u8>> {
         // SAFETY: both strings are valid and NUL-terminated; the size probe passes
         // a null buffer with length 0.
         let size = unsafe { get_xattr(path.as_ptr(), name.as_ptr(), std::ptr::null_mut(), 0) };
@@ -406,13 +574,9 @@ mod metadata {
     }
 
     /// Hangs one extended attribute on an open file. `true` when it landed.
-    pub(super) fn write_xattr(
-        fd: std::os::unix::io::RawFd,
-        name: &std::ffi::CString,
-        value: &[u8],
-    ) -> bool {
-        // SAFETY: `fd` is the temp file this function was handed, still open;
-        // `name` is NUL-terminated and `value` is read for exactly its length.
+    pub(super) fn write_xattr(fd: std::os::unix::io::RawFd, name: &CString, value: &[u8]) -> bool {
+        // SAFETY: `fd` is the file this function was handed, still open; `name`
+        // is NUL-terminated and `value` is read for exactly its length.
         unsafe { set_xattr(fd, name.as_ptr(), value.as_ptr().cast(), value.len()) == 0 }
     }
 
@@ -469,80 +633,7 @@ mod metadata {
     ) -> libc::c_int {
         libc::fsetxattr(fd, name, value, size, 0)
     }
-
-    /// The date the destination was created, read before it is replaced.
-    ///
-    /// macOS keeps a creation date per file and Finder shows it. A rename gives
-    /// the note the temp file's date, so without this every save would report a
-    /// note the user started last year as created moments ago.
-    #[cfg(target_os = "macos")]
-    pub(super) fn birthtime_of(target: &Path) -> Option<libc::timespec> {
-        use std::os::macos::fs::MetadataExt;
-
-        let metadata = std::fs::metadata(target).ok()?;
-        Some(libc::timespec {
-            tv_sec: metadata.st_birthtime(),
-            tv_nsec: metadata.st_birthtime_nsec(),
-        })
-    }
-
-    /// Puts the creation date back on the file now sitting at `target`.
-    ///
-    /// Best effort: a filesystem that does not carry creation dates, or a path
-    /// that cannot be encoded, leaves the date the rename gave it.
-    #[cfg(target_os = "macos")]
-    pub(super) fn restore_birthtime(target: &Path, birthtime: libc::timespec) {
-        use std::ffi::CString;
-        use std::os::unix::ffi::OsStrExt;
-
-        use tracing::debug;
-
-        // `sys/attr.h`. Not in `libc`, so the two values the call needs are named
-        // here rather than spelled out at the call site.
-        const ATTR_BIT_MAP_COUNT: u16 = 5;
-        const ATTR_CMN_CRTIME: u32 = 0x0000_0200;
-
-        let Ok(path) = CString::new(target.as_os_str().as_bytes()) else {
-            return;
-        };
-
-        let mut attributes = libc::attrlist {
-            bitmapcount: ATTR_BIT_MAP_COUNT,
-            reserved: 0,
-            commonattr: ATTR_CMN_CRTIME,
-            volattr: 0,
-            dirattr: 0,
-            fileattr: 0,
-            forkattr: 0,
-        };
-        let mut value = birthtime;
-
-        // SAFETY: `attributes` asks for exactly one attribute and `value` is the
-        // `timespec` that attribute takes, so the buffer and the size declared for
-        // it are what the kernel will read.
-        let result = unsafe {
-            libc::setattrlist(
-                path.as_ptr(),
-                std::ptr::addr_of_mut!(attributes).cast(),
-                std::ptr::addr_of_mut!(value).cast(),
-                std::mem::size_of::<libc::timespec>(),
-                0,
-            )
-        };
-        if result != 0 {
-            debug!(
-                file = %target.display(),
-                error = %std::io::Error::last_os_error(),
-                "the file's creation date could not be put back"
-            );
-        }
-    }
 }
-
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-use metadata::inherit_xattrs;
-#[cfg(target_os = "macos")]
-use metadata::{birthtime_of, restore_birthtime};
 
 /// Creates the temp file a save is written to before it is renamed into place.
 ///
@@ -553,7 +644,9 @@ use metadata::{birthtime_of, restore_birthtime};
 /// [`TEMP_FILE_PREFIX`], which [`jotra_core::workspace::is_ignored_name`]
 /// answers for.
 pub fn temp_sibling(dir: &Path) -> io::Result<NamedTempFile> {
-    Builder::new().prefix(TEMP_FILE_PREFIX).tempfile_in(dir)
+    Builder::new()
+        .prefix(TEMP_FILE_PREFIX)
+        .tempfile_in(for_a_direct_call(dir))
 }
 
 /// Writes `bytes` to `target` such that observers see either the old
@@ -658,7 +751,7 @@ fn new_temp_sibling(dir: &Path, private: bool) -> io::Result<NamedTempFile> {
     if private {
         return Builder::new()
             .prefix(TEMP_FILE_PREFIX)
-            .make_in(dir, owner_only::create_new);
+            .make_in(for_a_direct_call(dir), owner_only::create_new);
     }
     let _ = private;
     temp_sibling(dir)
@@ -808,19 +901,12 @@ pub(crate) struct PreparedReplacement {
     tmp: NamedTempFile,
     #[cfg(unix)]
     dir: std::path::PathBuf,
-    #[cfg(target_os = "macos")]
-    birthtime: Option<libc::timespec>,
 }
 
-/// A replacement in place, with the destination's creation date still to put
-/// back and its folder still to sync.
+/// A replacement in place, with its folder still to sync.
 pub(crate) struct PlacedReplacement {
     #[cfg(unix)]
     dir: std::path::PathBuf,
-    #[cfg(target_os = "macos")]
-    target: std::path::PathBuf,
-    #[cfg(target_os = "macos")]
-    birthtime: Option<libc::timespec>,
 }
 
 /// Writes `bytes` to a temp file beside `target`, syncs it and carries the
@@ -862,14 +948,14 @@ fn prepare_replacement_synced_by(
 
     tmp.as_file_mut().write_all(bytes)?;
 
-    // Before the sync, so the mode and attributes are on the disk with the
+    // Before the sync, so what the destination carried is on the disk with the
     // bytes: a crash right after the rename otherwise leaves the file with the
     // temp file's defaults.
-    #[cfg(unix)]
-    inherit_mode(target, tmp.as_file());
-
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
-    inherit_xattrs(target, tmp.as_file());
+    CarriedMetadata::of(target)
+        .for_replacement()
+        .put_on_file(tmp.as_file(), |what, error| {
+            debug!(file = %target.display(), what, %error, "a save left out part of what the file carried");
+        });
 
     sync(tmp.as_file())?;
 
@@ -877,8 +963,6 @@ fn prepare_replacement_synced_by(
         tmp,
         #[cfg(unix)]
         dir: dir.to_path_buf(),
-        #[cfg(target_os = "macos")]
-        birthtime: birthtime_of(target),
     })
 }
 
@@ -915,17 +999,11 @@ impl PreparedReplacement {
             tmp,
             #[cfg(unix)]
             dir,
-            #[cfg(target_os = "macos")]
-            birthtime,
         } = self;
-        match tmp.persist(target) {
+        match tmp.persist(for_a_direct_call(target)) {
             Ok(_) => Ok(PlacedReplacement {
                 #[cfg(unix)]
                 dir,
-                #[cfg(target_os = "macos")]
-                target: target.to_path_buf(),
-                #[cfg(target_os = "macos")]
-                birthtime,
             }),
             Err(refused) => {
                 let error = refused.error;
@@ -934,8 +1012,6 @@ impl PreparedReplacement {
                         tmp: refused.file,
                         #[cfg(unix)]
                         dir,
-                        #[cfg(target_os = "macos")]
-                        birthtime,
                     }));
                 }
                 let error = if cfg!(windows) {
@@ -950,14 +1026,8 @@ impl PreparedReplacement {
 }
 
 impl PlacedReplacement {
-    /// Puts the destination's creation date back and syncs its folder, so the
-    /// rename itself survives a crash.
+    /// Syncs the folder, so the rename itself survives a crash.
     pub(crate) fn finish(self) {
-        #[cfg(target_os = "macos")]
-        if let Some(birthtime) = self.birthtime {
-            restore_birthtime(&self.target, birthtime);
-        }
-
         #[cfg(unix)]
         if let Ok(dir_handle) = std::fs::File::open(&self.dir) {
             let _ = dir_handle.sync_all();

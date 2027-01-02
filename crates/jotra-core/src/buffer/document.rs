@@ -18,7 +18,7 @@ pub enum BufferStatus {
 }
 
 /// What was turned on or off for one file from its file mode menu. `None` is no
-/// choice: the file's tier and its longest line decide.
+/// choice: the file's tier, its longest line and Word wrap decide.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ViewChoices {
     /// Whether long lines wrap.

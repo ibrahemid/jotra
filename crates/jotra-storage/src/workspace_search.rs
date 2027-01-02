@@ -17,10 +17,11 @@
 //! paths with the full stack, by walking from the root down to them only.
 
 use std::collections::HashSet;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use ignore::WalkBuilder;
+use jotra_core::workspace::{is_ignored, is_mac_attributes_name};
 
 /// Result of a bounded workspace file walk.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -40,7 +41,7 @@ pub fn build_walk(root: &Path) -> WalkBuilder {
 }
 
 /// [`build_walk`], entering only the entries `enters` accepts.
-fn walk_entering(
+pub(crate) fn walk_entering(
     root: &Path,
     enters: impl Fn(&Path) -> bool + Send + Sync + 'static,
 ) -> WalkBuilder {
@@ -54,10 +55,10 @@ fn walk_entering(
         .git_exclude(true)
         .ignore(true);
 
-    let ignores = jotra_core::workspace::default_ignored_dirs();
     builder.filter_entry(move |entry| {
         let name = entry.file_name().to_string_lossy();
-        !ignores.iter().any(|ig| *ig == name) && enters(entry.path())
+        let is_folder = entry.file_type().is_some_and(|kind| kind.is_dir());
+        !is_ignored(&name) && (is_folder || !is_mac_attributes_name(&name)) && enters(entry.path())
     });
     builder
 }
@@ -109,6 +110,29 @@ pub fn walk_index_within(root: &Path, targets: &[PathBuf], cap: usize) -> IndexW
         on_the_way.contains(path) || path.ancestors().any(|at| targets.contains(at))
     };
     collect_walk(walk_entering(root, enters), root, cap)
+}
+
+/// Whether what is at `path` is what the folders under `root` list there: the
+/// path is found, and resolves to itself.
+///
+/// A disk that ignores case or Unicode form finds a file under other spellings
+/// of its names too, and a link is found where its file is not. The walk comes
+/// across neither, so neither is a path of the name index.
+pub fn is_listed_path(root: &Path, path: &Path) -> bool {
+    let Ok(rel) = path.strip_prefix(root) else {
+        return false;
+    };
+    // Windows takes the steps back out as the two are joined.
+    if !rel
+        .components()
+        .all(|step| matches!(step, Component::Normal(_)))
+    {
+        return false;
+    }
+    match (root.canonicalize(), path.canonicalize()) {
+        (Ok(root), Ok(resolved)) => resolved == root.join(rel),
+        _ => false,
+    }
 }
 
 /// Collects up to `cap` workspace-relative file paths from `walk`.
@@ -200,6 +224,13 @@ impl WorkspaceIgnore {
         // matcher's own root makes `matched_path_or_any_parents` panic, and the
         // global matcher's root is the home directory, not the workspace.
         let is_dir = path.is_dir();
+        if !is_dir
+            && path
+                .file_name()
+                .is_some_and(|name| is_mac_attributes_name(&name.to_string_lossy()))
+        {
+            return false;
+        }
         if self
             .root_rules
             .matched_path_or_any_parents(rel, is_dir)
@@ -263,6 +294,39 @@ mod tests {
 
         let walk = walk_index(dir.path(), 1000);
         assert_eq!(walk.paths, vec!["src/lib.rs".to_string()]);
+    }
+
+    #[test]
+    fn the_attributes_a_mac_keeps_beside_a_file_are_left_out() {
+        let dir = TempDir::new().unwrap();
+        write(dir.path(), "Plan.md", "x");
+        write(dir.path(), "._Plan.md", "x");
+        write(dir.path(), "src/keep.tmp", "x");
+        write(dir.path(), "._kept/inside.md", "x");
+
+        let mut walked = walk_index(dir.path(), 1000).paths;
+        walked.sort();
+
+        assert_eq!(walked, ["._kept/inside.md", "Plan.md", "src/keep.tmp"]);
+        assert!(is_path_indexed(dir.path(), &dir.path().join("Plan.md")));
+        assert!(!is_path_indexed(dir.path(), &dir.path().join("._Plan.md")));
+    }
+
+    #[test]
+    fn a_drives_own_trash_is_not_walked() {
+        let dir = TempDir::new().unwrap();
+        write(dir.path(), "a.txt", "x");
+        write(dir.path(), ".Trash-1000/files/todo.txt", "x");
+        write(dir.path(), ".Trashes/501/todo.txt", "x");
+        write(dir.path(), "$RECYCLE.BIN/S-1-5-21/$R1.txt", "x");
+
+        let walk = walk_index(dir.path(), 1000);
+
+        assert_eq!(walk.paths, vec!["a.txt".to_string()]);
+        assert!(!is_path_indexed(
+            dir.path(),
+            &dir.path().join(".Trash-1000/files/todo.txt")
+        ));
     }
 
     #[test]
@@ -427,6 +491,50 @@ mod tests {
         let walk = within(root, &["a"], 3);
         assert_eq!(walk.paths.len(), 3);
         assert!(walk.truncated);
+    }
+
+    #[test]
+    fn a_path_is_listed_only_as_the_disk_spells_it() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        write(root, "Docs/README.md", "x");
+        write(root, "Docs/r\u{e9}sum\u{e9}.md", "x");
+
+        for listed in ["Docs", "Docs/README.md", "Docs/r\u{e9}sum\u{e9}.md"] {
+            assert!(is_listed_path(root, &root.join(listed)), "{listed}");
+        }
+        for other in [
+            "Docs/readme.md",
+            "docs/README.md",
+            "Docs/re\u{301}sume\u{301}.md",
+            "Docs/gone.md",
+            "Docs/../Docs/README.md",
+        ] {
+            assert!(!is_listed_path(root, &root.join(other)), "{other}");
+        }
+        assert!(!is_listed_path(&root.join("Docs"), root));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_is_not_listed_as_the_file_it_points_at() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        let elsewhere = TempDir::new().unwrap();
+        write(elsewhere.path(), "sub/a.md", "x");
+        write(root, "real.md", "x");
+        for (target, link) in [
+            (root.join("real.md"), "link.md"),
+            (elsewhere.path().join("sub/a.md"), "a.md"),
+            (elsewhere.path().join("sub"), "sub"),
+        ] {
+            std::os::unix::fs::symlink(target, root.join(link)).unwrap();
+        }
+
+        for path in ["link.md", "a.md", "sub", "sub/a.md"] {
+            assert!(!is_listed_path(root, &root.join(path)), "{path}");
+        }
+        assert_eq!(walk_index(root, 10).paths, ["real.md"]);
     }
 
     #[test]

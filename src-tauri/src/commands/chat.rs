@@ -10,14 +10,15 @@ use std::cell::Cell;
 use std::path::Path;
 
 use jotra_ai::chat::{self, PaneFrame, TabLookup};
-use jotra_core::chat::{ChatError, ProposalStatus};
+use jotra_core::chat::ChatError;
 use jotra_core::config::AiConfig;
 use jotra_core::hash::Sha256Digest;
 use jotra_core::polish;
 use jotra_core::serial::Turn;
+use jotra_core::text_encoding::TextEncoding;
 use jotra_storage::chat_store::{ChatStore, ConversationSummary};
 use jotra_storage::paths::file_name_only;
-use tauri::{AppHandle, Manager, State};
+use tauri::{AppHandle, Manager, Runtime, State};
 use tokio_util::sync::CancellationToken;
 
 pub use jotra_ai::chat::{
@@ -27,7 +28,6 @@ pub use jotra_ai::chat::{
     ProposalOutcome, TurnDto, UndoSources, CHAT_SHUTDOWN_BUDGET, REPLY_IN_FLIGHT,
 };
 
-use super::ai::AiKeyState;
 use crate::events::{emit_event, JotraFrontendEvent};
 use crate::poison::recover_poison;
 use crate::state::AppState;
@@ -39,6 +39,14 @@ struct Tabs<'a>(&'a dyn OpenNotes);
 impl TabLookup for Tabs<'_> {
     fn tab_at(&self, file: &Path) -> Option<String> {
         self.0.note_at(file)
+    }
+
+    fn encoding_of(&self, tab_id: &str, bytes: &[u8]) -> Option<TextEncoding> {
+        self.0.encoding_of(tab_id, bytes)
+    }
+
+    fn wrote(&self, tab_id: &str, bytes: &[u8], encoding: TextEncoding) {
+        self.0.wrote(tab_id, bytes, encoding);
     }
 }
 
@@ -182,7 +190,7 @@ fn undo_sources<'a>(state: &'a AppState, chat: &'a ChatState) -> UndoSources<'a>
     }
 }
 
-fn chat_config(app: &AppHandle) -> AiConfig {
+fn chat_config<R: Runtime>(app: &AppHandle<R>) -> AiConfig {
     let state = app.state::<AppState>();
     let guard = recover_poison(state.config.lock(), "commands::chat::config");
     guard.ai.clone()
@@ -191,38 +199,61 @@ fn chat_config(app: &AppHandle) -> AiConfig {
 /// Reports where the chat endpoint points and what it still needs, so the pane
 /// can ask for consent or a key before a note is sent rather than after.
 #[tauri::command]
-pub fn chat_state(app: AppHandle) -> ChatEndpointState {
-    let cfg = chat_config(&app);
-    let key_state = if jotra_ai::connection::needs_key_lookup(&cfg) {
-        super::ai::key_state_for(&app, &cfg.provider)
-    } else {
-        AiKeyState {
-            is_set: false,
-            memory_only: false,
-        }
-    };
-    endpoint_state_from(&cfg, key_state)
+pub async fn chat_state<R: Runtime>(app: AppHandle<R>) -> Result<ChatEndpointState, String> {
+    let task_app = app.clone();
+    crate::commands::offload::run_blocking(
+        app,
+        crate::commands::offload::ERR_COMMAND_STOPPED,
+        move |state| {
+            let cfg = chat_config(&task_app);
+            let ai = task_app.state::<super::ai::AiState>();
+            let key_state = super::ai::connection_key_state(&ai, state, &cfg);
+            Ok(endpoint_state_from(&cfg, key_state))
+        },
+    )
+    .await
 }
 
 /// The sizes the send dialog must state, read off disk at the moment it asks.
+///
+/// Off the main thread: a file outside the notes folder is looked for among the
+/// open tabs, which waits for the store, and each one named is asked of its
+/// disk (ADR-047).
 #[tauri::command]
-pub fn chat_attached_sizes(
-    app: AppHandle,
+pub async fn chat_attached_sizes<R: Runtime>(
+    app: AppHandle<R>,
     paths: Vec<String>,
 ) -> Result<Vec<AttachedSize>, String> {
-    let state = app.state::<AppState>();
-    attached_sizes_in(&state.notes_root(), &state.open_tabs(), &paths)
+    crate::commands::offload::run_detached(
+        crate::commands::offload::ERR_COMMAND_STOPPED,
+        move || {
+            let state = app.state::<AppState>();
+            attached_sizes_in(&state.notes_root(), &state.open_tabs(), &paths)
+        },
+    )
+    .await
 }
 
 /// The conversation folder under this instance's data directory.
-fn chat_store(app: &AppHandle) -> ChatStore {
+fn chat_store<R: Runtime>(app: &AppHandle<R>) -> ChatStore {
     ChatStore::new(&app.state::<AppState>().jotra_dir)
 }
 
 /// The conversations the folder holds, most recently changed first.
+///
+/// This and the commands that change a conversation run off the main thread:
+/// each waits for the writes of the chat files before it (ADR-047).
 #[tauri::command]
-pub fn chat_list(app: AppHandle) -> Result<Vec<ConversationSummary>, String> {
-    chat_store(&app).list().map_err(|error| error.to_string())
+pub async fn chat_list(app: AppHandle) -> Result<Vec<ConversationSummary>, String> {
+    crate::commands::offload::run_detached(
+        crate::commands::offload::ERR_COMMAND_STOPPED,
+        move || {
+            chat_store(&app)
+                .list()
+                .map_err(|error| chat::missing_or(error, "Jotra could not read your chats."))
+        },
+    )
+    .await
 }
 
 /// One conversation, with every pending proposal read against the note as it
@@ -235,57 +266,82 @@ pub fn chat_list(app: AppHandle) -> Result<Vec<ConversationSummary>, String> {
 pub async fn chat_open(app: AppHandle, id: String) -> Result<ConversationDto, String> {
     crate::commands::offload::run_detached(
         crate::commands::offload::ERR_COMMAND_STOPPED,
+        move || open_in_state(&app.state::<AppState>(), &app.state::<ChatState>(), &id),
+    )
+    .await
+}
+
+/// [`chat_open`] against the app's state.
+pub fn open_in_state(
+    state: &AppState,
+    chat: &ChatState,
+    id: &str,
+) -> Result<ConversationDto, String> {
+    let open_tabs = state.open_tabs();
+    chat::open_conversation(
+        &ChatStore::new(&state.jotra_dir),
+        &state.notes_root(),
+        &Tabs(&open_tabs),
+        undo_sources(state, chat),
+        id,
+    )
+}
+
+/// An empty conversation, on disk before the pane sees it.
+#[tauri::command]
+pub async fn chat_new(app: AppHandle) -> Result<ConversationDto, String> {
+    crate::commands::offload::run_detached(
+        crate::commands::offload::ERR_COMMAND_STOPPED,
         move || {
+            let cfg = chat_config(&app);
+            let made = chat_store(&app)
+                .create(&cfg.provider, cfg.chat_model())
+                .map_err(|error| chat::missing_or(error, "Jotra could not start a chat."))?;
             let state = app.state::<AppState>();
-            let chat = app.state::<ChatState>();
-            let open_tabs = state.open_tabs();
-            chat::open_conversation(
-                &chat_store(&app),
+            Ok(conversation_dto(
                 &state.notes_root(),
-                &Tabs(&open_tabs),
-                undo_sources(&state, &chat),
-                &id,
-            )
+                &state.open_tabs(),
+                UndoSources::NONE,
+                made,
+            ))
         },
     )
     .await
 }
 
-/// An empty conversation, on disk before the pane sees it.
-#[tauri::command]
-pub fn chat_new(app: AppHandle) -> Result<ConversationDto, String> {
-    let cfg = chat_config(&app);
-    let made = chat_store(&app)
-        .create(&cfg.provider, cfg.chat_model())
-        .map_err(|error| error.to_string())?;
-    let state = app.state::<AppState>();
-    Ok(conversation_dto(
-        &state.notes_root(),
-        &state.open_tabs(),
-        UndoSources::NONE,
-        made,
-    ))
-}
-
 /// Names a conversation. A title that holds nothing leaves the name it has.
 #[tauri::command]
-pub fn chat_rename(app: AppHandle, id: String, title: String) -> Result<ConversationDto, String> {
-    let renamed = chat_store(&app)
-        .rename(&id, &title)
-        .map_err(chat::missing_or)?;
-    let state = app.state::<AppState>();
-    Ok(conversation_dto(
-        &state.notes_root(),
-        &state.open_tabs(),
-        undo_sources(&state, &app.state::<ChatState>()),
-        renamed,
-    ))
+pub async fn chat_rename(
+    app: AppHandle,
+    id: String,
+    title: String,
+) -> Result<ConversationDto, String> {
+    crate::commands::offload::run_detached(
+        crate::commands::offload::ERR_COMMAND_STOPPED,
+        move || {
+            let renamed = chat_store(&app)
+                .rename(&id, &title)
+                .map_err(|error| chat::missing_or(error, "Jotra could not rename this chat."))?;
+            let state = app.state::<AppState>();
+            Ok(conversation_dto(
+                &state.notes_root(),
+                &state.open_tabs(),
+                undo_sources(&state, &app.state::<ChatState>()),
+                renamed,
+            ))
+        },
+    )
+    .await
 }
 
 /// Unlinks a conversation. There is no trash for one, because it is not a note.
 #[tauri::command]
-pub fn chat_delete(app: AppHandle, id: String) -> Result<(), String> {
-    chat_delete_inner(&chat_store(&app), &app.state::<ChatState>(), &id)
+pub async fn chat_delete(app: AppHandle, id: String) -> Result<(), String> {
+    crate::commands::offload::run_detached(
+        crate::commands::offload::ERR_COMMAND_STOPPED,
+        move || chat_delete_inner(&chat_store(&app), &app.state::<ChatState>(), &id),
+    )
+    .await
 }
 
 /// Renders one reply to the fragment the pane inserts into its own DOM.
@@ -293,12 +349,19 @@ pub fn chat_delete(app: AppHandle, id: String) -> Result<(), String> {
 /// The untrusted variant: a model's reply is untrusted input (ADR-031 rule
 /// 4.1), so raw HTML is dropped rather than passed through, and the pane loads
 /// neither the diagram runtime nor the math one. A panic in the renderer fails
-/// this reply's render instead of the app (ADR-045).
+/// this reply's render instead of the app (ADR-045). Off the main thread, as a
+/// long reply takes as long to render as a long note (ADR-047).
 #[tauri::command]
-pub fn chat_render_reply(markdown: String) -> Result<String, String> {
-    render_reply_with(&markdown, |markdown| {
-        jotra_render::render_markdown_fragment_untrusted(markdown).html
-    })
+pub async fn chat_render_reply(markdown: String) -> Result<String, String> {
+    crate::commands::offload::run_detached(
+        crate::commands::offload::ERR_COMMAND_STOPPED,
+        move || {
+            render_reply_with(&markdown, |markdown| {
+                jotra_render::render_markdown_fragment_untrusted(markdown).html
+            })
+        },
+    )
+    .await
 }
 
 fn render_reply_with(
@@ -359,13 +422,18 @@ pub fn announce_note_change(state: &AppState, note_id: &str, file: &Path, bytes:
     // with it (ADR-043). An open-tab apply saves through the editor's path,
     // which carries the opt-in over its own write; this is what takes it back.
     crate::commands::preview::lapse_scripts_opt_in_now(state, note_id);
+    // The digest the tab is handed is of the text it is about to read.
+    let encoding = state
+        .open_tabs()
+        .encoding_of(note_id, bytes)
+        .unwrap_or_else(TextEncoding::utf8);
     state
         .event_bus
         .emit(crate::watcher::open_files::open_note_modified(
             note_id,
             file,
             Some(bytes),
-            crate::watcher::moves::encoding_of_note(state, note_id),
+            encoding,
             Some(jotra_core::notes::Writer::Chat),
         ));
 }
@@ -373,7 +441,7 @@ pub fn announce_note_change(state: &AppState, note_id: &str, file: &Path, bytes:
 /// Sends one frame to the pane. A frame that cannot be delivered is a warning:
 /// the reply is already in the file, and there is nothing a second attempt
 /// would reach.
-fn emit_to_pane(app: &AppHandle, event: JotraFrontendEvent) {
+fn emit_to_pane<R: Runtime>(app: &AppHandle<R>, event: JotraFrontendEvent) {
     if let Err(error) = emit_event(app, event) {
         tracing::warn!(error = %error, "failed to emit chat frame");
     }
@@ -385,9 +453,12 @@ fn emit_to_pane(app: &AppHandle, event: JotraFrontendEvent) {
 /// `conversation_id` names the file the turns live in and keys the
 /// `jotra://ai-chat` frames; `request_id` names this send among the sends that
 /// conversation has had, so a stop and a frame both say which reply they mean.
+///
+/// Everything before the reply runs on the blocking pool: it reads the notes
+/// and the key, and a locked key store waits for its password (ADR-047).
 #[tauri::command]
-pub async fn chat_send(
-    app: AppHandle,
+pub async fn chat_send<R: Runtime>(
+    app: AppHandle<R>,
     conversation_id: String,
     text: String,
     context_paths: Vec<String>,
@@ -404,31 +475,40 @@ pub async fn chat_send(
     // surely as the end of the stream.
     let (cancel, guard) = begin_request(&app.state::<ChatState>(), &conversation_id, &request_id)?;
 
-    let store = chat_store(&app);
-    let catalog = app
-        .state::<super::ai::AiState>()
-        .live_catalog(&cfg.provider);
-    let prepared = {
-        let state = app.state::<AppState>();
-        let open_tabs = state.open_tabs();
-        chat::prepare_send(
-            &cfg,
-            &store,
-            &state.notes_root(),
-            &Tabs(&open_tabs),
-            catalog.as_ref(),
-            |account| super::ai::key_for(&app, account),
-            &conversation_id,
-            text,
-            &context_paths,
-            truncate_to,
-        )?
-    };
+    let task_app = app.clone();
+    let task_id = conversation_id.clone();
+    // The claim goes with the work, which reads and writes the file it is on.
+    let (prepared, guard) = crate::commands::offload::run_blocking(
+        app.clone(),
+        crate::commands::offload::ERR_COMMAND_STOPPED,
+        move |state| {
+            let catalog = task_app
+                .state::<super::ai::AiState>()
+                .live_catalog(&cfg.provider);
+            let open_tabs = state.open_tabs();
+            let prepared = chat::prepare_send(
+                &cfg,
+                &chat_store(&task_app),
+                &state.notes_root(),
+                &Tabs(&open_tabs),
+                catalog.as_ref(),
+                |account| super::ai::key_for(&task_app, account),
+                &task_id,
+                text,
+                &context_paths,
+                truncate_to,
+            )?;
+            Ok((prepared, guard))
+        },
+    )
+    .await
+    .map_err(super::ai::send_refusal)?;
 
-    let client = super::ai::build_client_for(prepared.is_private_network)?;
+    let client = super::ai::build_client_for(prepared.goes_direct())?;
 
     let attached = prepared.context.clone();
     let accepted_identity = prepared.identity.clone();
+    let store = chat_store(&app);
     let task_app = app.clone();
     let task_id = conversation_id.clone();
     let task_request_id = request_id.clone();
@@ -470,12 +550,7 @@ pub fn chat_stop(chat: State<'_, ChatState>, conversation_id: String, request_id
     chat.cancel(&conversation_id, request_id.as_deref());
 }
 
-/// Writes a proposal the user applied, and records what became of it.
-///
-/// The status reaches the conversation whichever way the write went: a
-/// proposal the guard refused is as decided as one it wrote, and a card that
-/// still offered its two buttons after a refusal would offer a write that
-/// cannot happen.
+/// Writes a proposal the user applied ([`apply_card`]).
 ///
 /// Off the main thread: the write reads and writes the note's file, and waits
 /// for any save of an open tab on it that is still landing (ADR-047).
@@ -489,32 +564,23 @@ pub async fn chat_apply_proposal(
     before_hash: String,
 ) -> Result<ProposalOutcome, String> {
     crate::commands::offload::run_detached(crate::commands::buffer::ERR_WRITE_FAILED, move || {
-        apply_proposal_blocking(app, conversation_id, turn, path, new_content, before_hash)
+        let card = Card {
+            conversation_id: &conversation_id,
+            turn,
+            path: &path,
+        };
+        let outcome = apply_card(
+            &app.state::<AppState>(),
+            app.state::<ChatState>().earlier_texts(),
+            &chat_host(&app),
+            card,
+            &new_content,
+            &before_hash,
+        );
+        announce_activity(&app);
+        outcome
     })
     .await
-}
-
-/// [`chat_apply_proposal`] on the thread that runs it.
-fn apply_proposal_blocking(
-    app: AppHandle,
-    conversation_id: String,
-    turn: usize,
-    path: String,
-    new_content: String,
-    before_hash: String,
-) -> Result<ProposalOutcome, String> {
-    let host = chat_host(&app);
-    let outcome = apply_proposal_to_state(
-        &app.state::<AppState>(),
-        app.state::<ChatState>().earlier_texts(),
-        &host,
-        &path,
-        &new_content,
-        &before_hash,
-    );
-    chat::record_apply(&chat_store(&app), &conversation_id, turn, &path, &outcome);
-    announce_activity(&app);
-    outcome
 }
 
 /// The file `path` names, and the turn ([`AppState::buffer_writes`]) of the
@@ -597,6 +663,86 @@ pub fn apply_proposal_to_state(
     outcome
 }
 
+/// A card in the pane: the change one stored turn offers, by the name the pane
+/// has for its file.
+#[derive(Debug, Clone, Copy)]
+pub struct Card<'a> {
+    /// The conversation the card is in.
+    pub conversation_id: &'a str,
+    /// The turn that offers the change.
+    pub turn: usize,
+    /// The file the change is for.
+    pub path: &'a str,
+}
+
+impl Card<'_> {
+    /// The file the card is for, in full ([`chat::card_file`]).
+    fn file(&self, state: &AppState, chats: &ChatStore) -> Result<String, String> {
+        chat::card_file(
+            chats,
+            &state.notes_root(),
+            self.conversation_id,
+            self.turn,
+            self.path,
+        )
+    }
+}
+
+/// Writes the change a card offers, and records what became of it.
+///
+/// The status reaches the conversation whichever way the write went: a
+/// proposal the guard refused is as decided as one it wrote, and a card that
+/// still offered its two buttons after a refusal would offer a write that
+/// cannot happen.
+pub fn apply_card(
+    state: &AppState,
+    earlier: &EarlierTexts,
+    host: &str,
+    card: Card<'_>,
+    new_content: &str,
+    before_hash: &str,
+) -> Result<ProposalOutcome, String> {
+    let chats = ChatStore::new(&state.jotra_dir);
+    let file = card.file(state, &chats)?;
+    let outcome = apply_proposal_to_state(state, earlier, host, &file, new_content, before_hash);
+    chat::record_apply(&chats, card.conversation_id, card.turn, card.path, &outcome);
+    outcome
+}
+
+/// Puts back what a card's file held before its change was applied, and records
+/// that in the conversation.
+pub fn undo_card(
+    state: &AppState,
+    earlier: &EarlierTexts,
+    host: &str,
+    card: Card<'_>,
+    before_hash: &str,
+    applied_hash: &str,
+) -> Result<ProposalOutcome, String> {
+    let chats = ChatStore::new(&state.jotra_dir);
+    let file = card.file(state, &chats)?;
+    let outcome = undo_proposal_to_state(state, earlier, host, &file, before_hash, applied_hash);
+    if outcome.is_ok() {
+        chat::record_undo(&chats, card.conversation_id, card.turn, card.path);
+    }
+    outcome
+}
+
+/// Records that a card's change was read and turned down.
+pub fn discard_card(state: &AppState, host: &str, card: Card<'_>) -> Result<(), String> {
+    let chats = ChatStore::new(&state.jotra_dir);
+    let file = card.file(state, &chats)?;
+    chat::record_discard(&chats, card.conversation_id, card.turn, card.path)?;
+    discard_proposal_inner(
+        &state.notes_root(),
+        &state.open_tabs(),
+        &state.jotra_dir,
+        host,
+        &file,
+    );
+    Ok(())
+}
+
 /// The file a card's Apply or Undo writes, resolved in the turn of the tab
 /// holding it ([`context_in_turn`]), which is held from here to the notice
 /// that follows the write.
@@ -656,9 +802,9 @@ impl CardTarget {
         // the write as one landing over a change Jotra never saw, which for a
         // file outside the folder would leave a dated copy beside it.
         if let Some(context) = self.context.as_ref() {
-            state.record_disk_state_bytes(tab_id, &context.file, verified);
+            crate::commands::buffer::record_read_for_write(state, tab_id, &context.file, verified);
         }
-        crate::commands::buffer::save_in_turn(state, turn, content)
+        crate::commands::buffer::write_through_tab(state, turn, content)
             .map_err(|error| save_error_sentence(&self.name, &error))?;
         // The save recorded the state it wrote, and the turn held here keeps
         // any other record of this tab from landing before it is read.
@@ -694,8 +840,7 @@ impl CardTarget {
     }
 }
 
-/// Puts back what a file held before the card's Apply, records that in the
-/// conversation, and tells a tab holding the file what it now holds.
+/// Undoes a proposal the user applied ([`undo_card`]).
 ///
 /// Undo is a second write the activity log records on its own line. Off the
 /// main thread, like the apply it undoes (ADR-047).
@@ -709,25 +854,26 @@ pub async fn chat_undo_proposal(
     applied_hash: String,
 ) -> Result<ProposalOutcome, String> {
     crate::commands::offload::run_detached(crate::commands::buffer::ERR_WRITE_FAILED, move || {
-        let host = chat_host(&app);
-        let outcome = undo_proposal_to_state(
+        let card = Card {
+            conversation_id: &conversation_id,
+            turn,
+            path: &path,
+        };
+        let outcome = undo_card(
             &app.state::<AppState>(),
             app.state::<ChatState>().earlier_texts(),
-            &host,
-            &path,
+            &chat_host(&app),
+            card,
             &before_hash,
             &applied_hash,
         );
-        if outcome.is_ok() {
-            chat::record_undo(&chat_store(&app), &conversation_id, turn, &path);
-        }
         announce_activity(&app);
         outcome
     })
     .await
 }
 
-/// [`chat_undo_proposal`] against the app's state
+/// Undoes one proposal against the app's state
 /// ([`chat::undo_proposal_in_session`]).
 ///
 /// A note goes back through the note host to the version its history kept. A
@@ -773,28 +919,28 @@ pub fn undo_proposal_to_state(
     outcome
 }
 
-/// Records that a proposal was read and not applied.
+/// Records that a proposal was read and not applied ([`discard_card`]).
 #[tauri::command]
-pub fn chat_discard_proposal(app: AppHandle, conversation_id: String, turn: usize, path: String) {
-    let (notes_root, jotra_dir) = {
-        let state = app.state::<AppState>();
-        (state.notes_root(), state.jotra_dir.clone())
-    };
-    discard_proposal_inner(
-        &notes_root,
-        &app.state::<AppState>().open_tabs(),
-        &jotra_dir,
-        &chat_host(&app),
-        &path,
-    );
-    chat::record_status(
-        &chat_store(&app),
-        &conversation_id,
-        turn,
-        &path,
-        ProposalStatus::Discarded,
-    );
-    announce_activity(&app);
+pub async fn chat_discard_proposal(
+    app: AppHandle,
+    conversation_id: String,
+    turn: usize,
+    path: String,
+) -> Result<(), String> {
+    crate::commands::offload::run_detached(
+        crate::commands::offload::ERR_COMMAND_STOPPED,
+        move || {
+            let card = Card {
+                conversation_id: &conversation_id,
+                turn,
+                path: &path,
+            };
+            discard_card(&app.state::<AppState>(), &chat_host(&app), card)?;
+            announce_activity(&app);
+            Ok(())
+        },
+    )
+    .await
 }
 
 /// The host the pane is talking to, which is how the log names it.
@@ -856,7 +1002,9 @@ mod render_reply_tests {
     #[test]
     fn a_reply_renders_to_its_fragment() {
         assert_eq!(
-            chat_render_reply("**bold**".to_string()).unwrap().trim(),
+            tauri::async_runtime::block_on(chat_render_reply("**bold**".to_string()))
+                .unwrap()
+                .trim(),
             "<p><strong>bold</strong></p>"
         );
     }

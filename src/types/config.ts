@@ -214,10 +214,12 @@ export interface JotraConfig {
   dictation: DictationConfig;
 }
 
-/** A value in config.toml the launch could not use (ADR-048). `key` is empty
- * when the file is not TOML at all. */
+/** A value in config.toml Jotra could not use (ADR-048). `key` is empty when
+ * none of the file could be read. */
 export interface ConfigDiagnostic {
   key: string;
   line: number;
   message: string;
+  /** What the file is saved in, when that is why: config.toml is UTF-8. */
+  encoding?: string;
 }

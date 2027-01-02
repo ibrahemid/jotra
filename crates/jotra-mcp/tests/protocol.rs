@@ -4,14 +4,18 @@
 //! own implementation meets, so the framing and the method names are part of
 //! what is asserted.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use tokio::io::{AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 
 use jotra_core::mcp_dialect::Dialect;
 use jotra_mcp::consent::{ConfigGate, DenyAll, EnabledReads};
 use jotra_mcp::tools::{
-    FixedAppFolder, ToolHost, CONTEXT_TOOLS, READ_TOOLS, SHOW_TOOLS, WRITE_TOOLS,
+    Cancelled, FixedAppFolder, ReviewAnswer, ReviewUnavailable, ToolHost, WriteProposal,
+    WriteReview, CONTEXT_TOOLS, READ_TOOLS, SHOW_TOOLS, WRITE_TOOLS,
 };
 
 /// The version this test speaks. rmcp negotiates from its known list.
@@ -51,10 +55,16 @@ fn host(notes: &Path, db: &Path) -> ToolHost {
 /// A host on the gate production runs, over settings that approve the test
 /// client for both directions.
 fn approved_host(fixture: &Fixture) -> ToolHost {
+    host_approving(fixture, false)
+}
+
+/// [`approved_host`], over settings that hold each write of the test client
+/// for the person when `review` is set.
+fn host_approving(fixture: &Fixture, review: bool) -> ToolHost {
     let jotra_dir = fixture.db.parent().expect("the data folder");
     std::fs::write(
         jotra_dir.join("config.toml"),
-        "[mcp]\nenabled = true\n\n[[mcp.approved_clients]]\nname = \"Test Client\"\nread = true\nwrite = true\n",
+        format!("[mcp]\nenabled = true\n\n[[mcp.approved_clients]]\nname = \"Test Client\"\nread = true\nwrite = true\nreview = {review}\n"),
     )
     .expect("seed the settings file");
     ToolHost::open(
@@ -849,6 +859,56 @@ async fn the_files_and_the_folder_index_are_resources_a_client_can_read() {
     );
 }
 
+/// A folder with more files than one page holds is listed to its end, each
+/// file once, with the folder index on the first page alone.
+#[tokio::test]
+async fn the_file_resources_are_listed_a_page_at_a_time() {
+    let fixture = fixture();
+    let logs = fixture.notes.join("Logs");
+    std::fs::create_dir(&logs).expect("a folder");
+    for number in 0..150 {
+        std::fs::write(logs.join(format!("{number:03}.md")), "text\n").expect("note");
+    }
+    let (mut writer, mut reader, _) = session(approved_host(&fixture)).await;
+
+    let mut uris = Vec::new();
+    let mut pages = Vec::new();
+    let mut params = serde_json::json!({});
+    for id in 2..10 {
+        let listed = call(
+            &mut writer,
+            &mut reader,
+            serde_json::json!({ "jsonrpc": "2.0", "id": id, "method": "resources/list", "params": params }),
+        )
+        .await;
+        let page = listed["result"]["resources"]
+            .as_array()
+            .expect("a resource list");
+        pages.push(page.len());
+        uris.extend(
+            page.iter()
+                .map(|resource| resource["uri"].as_str().expect("a uri").to_string()),
+        );
+        let Some(next) = listed["result"]["nextCursor"].as_str() else {
+            break;
+        };
+        params = serde_json::json!({ "cursor": next });
+    }
+
+    let mut expected = vec![
+        "jotra-folder://index".to_string(),
+        "jotra-folder://file/Launch.md".to_string(),
+    ];
+    expected.extend((0..150).map(|number| format!("jotra-folder://file/Logs/{number:03}.md")));
+    expected.push("jotra-folder://file/Plan.md".to_string());
+    assert_eq!(uris, expected);
+    assert_eq!(
+        pages,
+        [101, 52],
+        "the index stands beside the first hundred"
+    );
+}
+
 #[tokio::test]
 async fn resources_are_refused_while_the_server_is_off() {
     let fixture = fixture();
@@ -890,4 +950,150 @@ async fn resources_are_refused_while_the_server_is_off() {
             "{answer}"
         );
     }
+}
+
+/// The person in front of a held write, who applies it after ten seconds.
+/// Says when a write is held and whether its program gave up on it first.
+struct AppliesLate {
+    held: UnboundedSender<()>,
+    given_up: UnboundedSender<bool>,
+}
+
+impl AppliesLate {
+    fn new() -> (Box<Self>, UnboundedReceiver<()>, UnboundedReceiver<bool>) {
+        let (held, holds) = unbounded_channel();
+        let (given_up, endings) = unbounded_channel();
+        (Box::new(Self { held, given_up }), holds, endings)
+    }
+}
+
+impl WriteReview for AppliesLate {
+    fn review(
+        &self,
+        _proposal: &WriteProposal,
+        cancelled: Cancelled<'_>,
+    ) -> Result<ReviewAnswer, ReviewUnavailable> {
+        let _ = self.held.send(());
+        let applied = Instant::now() + Duration::from_secs(10);
+        while !cancelled() && Instant::now() < applied {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let given_up = cancelled();
+        let _ = self.given_up.send(given_up);
+        if given_up {
+            return Err(ReviewUnavailable::Cancelled);
+        }
+        Ok(ReviewAnswer::Apply)
+    }
+}
+
+/// What `channel` carries next, within `allowed`.
+async fn next<T>(channel: &mut UnboundedReceiver<T>, allowed: Duration, what: &str) -> T {
+    tokio::time::timeout(allowed, channel.recv())
+        .await
+        .unwrap_or_else(|_| panic!("{what}: nothing came"))
+        .unwrap_or_else(|| panic!("{what}: the server is gone"))
+}
+
+/// Every file in `folder`, by name, with what it holds.
+fn texts_in(folder: &Path) -> BTreeMap<String, String> {
+    std::fs::read_dir(folder)
+        .expect("list the folder")
+        .map(|entry| {
+            let entry = entry.expect("entry");
+            let text = std::fs::read_to_string(entry.path()).expect("read");
+            (entry.file_name().to_string_lossy().into_owned(), text)
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn a_held_write_of_every_tool_ends_when_the_client_cancels_the_call() {
+    let fixture = fixture();
+    let before = texts_in(&fixture.notes);
+    let calls = [
+        (
+            "write_note",
+            serde_json::json!({ "path": "Plan.md", "content": "new\n", "overwrite": true }),
+        ),
+        (
+            "create_note",
+            serde_json::json!({ "name": "Ideas", "content": "new\n" }),
+        ),
+        (
+            "rename_note",
+            serde_json::json!({ "path": "Plan.md", "new_name": "Roadmap" }),
+        ),
+        (
+            "append_note",
+            serde_json::json!({ "path": "Plan.md", "text": "new" }),
+        ),
+        (
+            "replace_in_note",
+            serde_json::json!({ "path": "Plan.md", "old_text": "# Plan", "new_text": "new" }),
+        ),
+        ("today", serde_json::json!({ "text": "new" })),
+    ];
+    for name in WRITE_TOOLS {
+        assert!(calls.iter().any(|(tool, _)| tool == name), "{name}");
+    }
+    let (person, mut holds, mut endings) = AppliesLate::new();
+    let host = host_approving(&fixture, true).with_review_source(person);
+    let (mut writer, _reader, _) = session(host).await;
+
+    for (id, (tool, arguments)) in (2..).zip(calls) {
+        send(
+            &mut writer,
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "tools/call",
+                "params": { "name": tool, "arguments": arguments }
+            }),
+        )
+        .await;
+        next(&mut holds, Duration::from_secs(10), tool).await;
+
+        send(
+            &mut writer,
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "method": "notifications/cancelled",
+                "params": { "requestId": id, "reason": "the call timed out" }
+            }),
+        )
+        .await;
+        assert!(
+            next(&mut endings, Duration::from_secs(20), tool).await,
+            "{tool} waited for the person after it was cancelled"
+        );
+    }
+    assert_eq!(texts_in(&fixture.notes), before);
+}
+
+/// The SDK goes on for five seconds with the calls it has when a client closes
+/// the connection, so an end that comes sooner is the server's own.
+#[tokio::test]
+async fn a_held_write_ends_as_soon_as_the_client_closes_the_connection() {
+    let fixture = fixture();
+    let before = texts_in(&fixture.notes);
+    let (person, mut holds, mut endings) = AppliesLate::new();
+    let host = host_approving(&fixture, true).with_review_source(person);
+    let (mut writer, reader, _) = session(host).await;
+    send(
+        &mut writer,
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": { "name": "append_note", "arguments": { "path": "Plan.md", "text": "new" } }
+        }),
+    )
+    .await;
+    next(&mut holds, Duration::from_secs(10), "the append").await;
+
+    drop(writer);
+    drop(reader);
+    assert!(next(&mut endings, Duration::from_secs(4), "the append").await);
+    assert_eq!(texts_in(&fixture.notes), before);
 }

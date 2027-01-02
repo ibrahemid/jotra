@@ -20,12 +20,14 @@ use jotra_core::notes::line_ending::LineEnding;
 use jotra_core::notes::reload::ChangeChoice;
 use jotra_core::text_encoding::TextEncoding;
 use jotra_tauri_lib::commands::buffer::{
-    read_buffer_content_inner, resolve_external_change_at, save_buffer_content_inner,
+    close_buffer_inner, read_buffer_content_inner, resolve_external_change_at,
+    save_buffer_content_inner,
 };
 use jotra_tauri_lib::commands::file::open_file_from_path;
 use jotra_tauri_lib::commands::note_history::{
     restore_note_version_for_tab, restore_note_version_inner,
 };
+use jotra_tauri_lib::commands::notes::rename_note_inner;
 use jotra_tauri_lib::security::canonicalize_for_authorization;
 use jotra_tauri_lib::state::AppState;
 use tempfile::TempDir;
@@ -117,6 +119,36 @@ fn opening_a_note_keeps_what_the_file_holds() {
         app.versions_of(&path),
         vec![b"what the file holds\n".to_vec()]
     );
+}
+
+#[test]
+fn a_renamed_file_keeps_its_earlier_versions_through_the_next_save() {
+    let app = App::new();
+    let (id, _) = app.open("Plan.md", "the plan\n");
+
+    let renamed = rename_note_inner(&app.state, &id, "Plan B").expect("rename");
+    save_buffer_content_inner(&app.state, &id, "the plan, edited\n").expect("save");
+
+    let path = PathBuf::from(renamed.source_path.expect("the file it is in"));
+    assert_eq!(
+        app.versions_of(&path),
+        [b"the plan, edited\n".to_vec(), b"the plan\n".to_vec()]
+    );
+}
+
+#[test]
+fn a_rename_to_the_name_of_a_deleted_file_lists_the_versions_of_the_renamed_one() {
+    let app = App::new();
+    let (closed, gone) = app.open("Plan B.md", "another plan\n");
+    close_buffer_inner(&app.state, &closed).expect("close");
+    std::fs::remove_file(&gone).expect("delete");
+    let (id, _) = app.open("Plan.md", "the plan\n");
+
+    let renamed = rename_note_inner(&app.state, &id, "Plan B").expect("rename");
+
+    let path = PathBuf::from(renamed.source_path.expect("the file it is in"));
+    assert_eq!(path, gone);
+    assert_eq!(app.versions_of(&path), [b"the plan\n".to_vec()]);
 }
 
 #[test]

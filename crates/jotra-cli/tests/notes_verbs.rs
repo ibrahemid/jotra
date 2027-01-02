@@ -15,6 +15,10 @@ use jotra_storage::notes_index;
 use serde_json::Value;
 use tempfile::TempDir;
 
+#[cfg(target_os = "macos")]
+#[path = "../../jotra-storage/tests/support/disk_image.rs"]
+mod disk_image;
+
 /// A fixture instance: a data folder holding `jotra.db`, and a notes folder.
 struct Fixture {
     _dir: TempDir,
@@ -26,7 +30,11 @@ impl Fixture {
     /// A notes folder with a resolved link, an unresolved one, an ambiguous
     /// one, an alias, frontmatter and tags. No database yet.
     fn new() -> Self {
-        let dir = TempDir::new().expect("tempdir");
+        Self::in_folder(TempDir::new().expect("tempdir"))
+    }
+
+    /// [`Fixture::new`] in a folder that is already there.
+    fn in_folder(dir: TempDir) -> Self {
         let data = dir.path().join("data");
         let notes = dir.path().join("notes");
         std::fs::create_dir_all(&data).expect("create data dir");
@@ -989,6 +997,26 @@ fn rename_moves_the_note_inside_its_folder() {
 }
 
 #[test]
+fn rename_keeps_a_notes_own_name_and_a_dotfiles_dot() {
+    let fixture = Fixture::new();
+    for (from, typed) in [
+        ("C# notes.md", "C# notes.md"),
+        (".gitignore", ".gitignore"),
+        (".gitignore", ".gitignore_global"),
+    ] {
+        let path = fixture.notes.join(from);
+        std::fs::write(&path, "kept\n").expect("write the note");
+        let output = fixture.run(&["rename", path.to_str().expect("utf-8"), typed]);
+        assert_eq!(code(&output), 0, "{from} to {typed}: {}", stderr(&output));
+        assert_eq!(
+            std::fs::read_to_string(fixture.notes.join(typed)).ok(),
+            Some("kept\n".to_string()),
+            "{from} to {typed}"
+        );
+    }
+}
+
+#[test]
 fn the_rename_document_carries_both_paths() {
     let fixture = Fixture::new();
     let output = fixture.run(&["rename", "One", "Renamed", "--json"]);
@@ -1106,6 +1134,12 @@ fn renaming_a_note_that_is_not_there_is_refused() {
 
 #[test]
 fn trash_takes_the_note_off_disk_and_prints_where_it_was() {
+    // A disk of its own has a Trash of its own, which leaves the user's alone.
+    #[cfg(target_os = "macos")]
+    let disk = disk_image::DiskImage::mounted();
+    #[cfg(target_os = "macos")]
+    let fixture = Fixture::in_folder(TempDir::new_in(disk.root()).expect("tempdir"));
+    #[cfg(not(target_os = "macos"))]
     let fixture = Fixture::new();
     let output = fixture.run(&["trash", "Two"]);
 

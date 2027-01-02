@@ -1,4 +1,5 @@
 use std::ffi::OsString;
+use std::fmt::Display;
 use std::io;
 use std::path::PathBuf;
 use std::process;
@@ -6,6 +7,7 @@ use std::process;
 use jotra_cli::args::{self, Invocation};
 use jotra_cli::handoff::{self, Delivered};
 use jotra_cli::mcp;
+use jotra_cli::output::{system_words, write_stderr, write_stdout};
 use jotra_cli::verbs::{self, OpenPlan};
 use jotra_cli::{
     is_empty_payload, no_path_action, piped_note_stem, piped_text, read_files_config,
@@ -60,17 +62,16 @@ fn open_paths(paths: Vec<OsString>, title: Option<String>, wait: bool, no_open: 
     let stdin = stdin_kind();
     let dash_given = paths.len() == 1 && paths[0] == "-";
     if no_open && !(paths.is_empty() || dash_given) {
-        eprintln!("jotra: --no-open is for piped text; a file given by path is already saved");
-        process::exit(verbs::EXIT_USAGE);
+        exit_with(
+            verbs::EXIT_USAGE,
+            "--no-open is for piped text; a file given by path is already saved",
+        );
     }
 
     let (paths, lines) = split_line_targets(&paths, &cwd);
     let target = match resolve_targets(&paths, &cwd, title) {
         Ok(t) => t,
-        Err(e) => {
-            eprintln!("jotra: {e}");
-            process::exit(verbs::EXIT_USAGE);
-        }
+        Err(error) => exit_with(verbs::EXIT_USAGE, error),
     };
 
     match target {
@@ -79,29 +80,29 @@ fn open_paths(paths: Vec<OsString>, title: Option<String>, wait: bool, no_open: 
         }
         OpenTarget::Workspace(dir) => {
             if wait {
-                eprintln!(
-                    "jotra: --wait waits for files, and {} is a folder",
-                    dir.display()
+                exit_with(
+                    verbs::EXIT_USAGE,
+                    format_args!("--wait waits for files, and {} is a folder", dir.display()),
                 );
-                process::exit(verbs::EXIT_USAGE);
             }
-            launch_jotra(std::slice::from_ref(&dir));
+            open_plan(&OpenPlan {
+                paths: vec![dir],
+                ..OpenPlan::default()
+            });
         }
         OpenTarget::Stdin { title } => match no_path_action(stdin, dash_given) {
-            NoPathAction::LaunchApp => {
-                launch_jotra(&[]);
-            }
-            NoPathAction::NothingPiped => {
-                eprintln!("jotra: `-` was given but nothing is piped to stdin");
-                eprintln!("Usage: jotra [PATH...]  or pipe content via stdin");
-                process::exit(verbs::EXIT_USAGE);
-            }
+            NoPathAction::LaunchApp => open_plan(&OpenPlan::default()),
+            NoPathAction::NothingPiped => exit_with(
+                verbs::EXIT_USAGE,
+                "`-` was given but nothing is piped to stdin\n\
+                 Usage: jotra [PATH...]  or pipe content via stdin",
+            ),
             NoPathAction::ReadStdin => {
                 let content = read_piped_stdin(true).unwrap_or_default();
 
                 if is_empty_payload(&content) {
                     if no_open {
-                        eprintln!("jotra: nothing was piped, so nothing was saved");
+                        write_stderr("jotra: nothing was piped, so nothing was saved\n");
                     }
                     return;
                 }
@@ -113,18 +114,18 @@ fn open_paths(paths: Vec<OsString>, title: Option<String>, wait: bool, no_open: 
                 let dest =
                     match write_piped_note(&notes_dir, &jotra_dir, &stem, extension, &content) {
                         Ok(dest) => dest,
-                        Err(error) => {
-                            eprintln!(
-                                "jotra: cannot write to {}: {}",
+                        Err(error) => exit_with(
+                            verbs::EXIT_FAILED,
+                            format_args!(
+                                "cannot write to {}: {}",
                                 notes_dir.display(),
                                 verbs::plain_storage_reason(&error)
-                            );
-                            process::exit(verbs::EXIT_FAILED);
-                        }
+                            ),
+                        ),
                     };
 
                 if no_open {
-                    println!("{}", dest.display());
+                    print_or_exit(&format!("{}\n", dest.display()));
                     return;
                 }
                 open_plan(&OpenPlan {
@@ -141,17 +142,18 @@ fn open_paths(paths: Vec<OsString>, title: Option<String>, wait: bool, no_open: 
 /// requests from when it runs ([`handoff::deliver`]), and exits 1 when it was
 /// not opened.
 fn open_plan(plan: &OpenPlan) {
+    // `open` names the app and not a copy of it. Elsewhere the started binary
+    // inherits the variable and hands over to the copy on that folder itself.
+    let names_folder = cfg!(target_os = "macos") && data_dir_variable().is_some();
     match handoff::deliver(
         &data_folder().folder,
         plan,
+        names_folder,
         launch_jotra,
         handoff::Timings::default(),
     ) {
         Ok(Delivered::Opened | Delivered::Closed | Delivered::AppEnded) => {}
-        Err(error) => {
-            eprintln!("jotra: {error}");
-            process::exit(verbs::EXIT_FAILED);
-        }
+        Err(error) => exit_with(verbs::EXIT_FAILED, error),
     }
 }
 
@@ -176,10 +178,7 @@ fn jotra_paths() -> (DataFolder, PathBuf) {
         home.as_deref(),
     ) {
         Ok(notes) => (data_folder, notes),
-        Err(error) => {
-            eprintln!("jotra: {error}");
-            process::exit(verbs::EXIT_FAILED);
-        }
+        Err(error) => exit_with(verbs::EXIT_FAILED, error),
     }
 }
 
@@ -194,10 +193,7 @@ fn data_folder() -> DataFolder {
     };
     match jotra_storage::data_folder::locate_data_folder(sources) {
         Ok(folder) => folder,
-        Err(error) => {
-            eprintln!("jotra: {error}");
-            process::exit(verbs::EXIT_FAILED);
-        }
+        Err(error) => exit_with(verbs::EXIT_FAILED, error),
     }
 }
 
@@ -250,10 +246,7 @@ fn run_mcp() -> ! {
             .with_review_source(Box::new(mcp::ReviewHandoff {
                 jotra_dir: jotra_dir.clone(),
             })),
-        Err(error) => {
-            eprintln!("jotra: {error}");
-            process::exit(verbs::EXIT_FAILED);
-        }
+        Err(error) => exit_with(verbs::EXIT_FAILED, error),
     };
 
     let runtime = match tokio::runtime::Builder::new_current_thread()
@@ -261,10 +254,10 @@ fn run_mcp() -> ! {
         .build()
     {
         Ok(runtime) => runtime,
-        Err(error) => {
-            eprintln!("jotra: the server could not start: {error}");
-            process::exit(verbs::EXIT_FAILED);
-        }
+        Err(error) => exit_with(
+            verbs::EXIT_FAILED,
+            format_args!("the server could not start: {error}"),
+        ),
     };
     let dialect = select_dialect(
         std::env::var_os(COMMAND_NAME_VAR).as_deref(),
@@ -272,10 +265,7 @@ fn run_mcp() -> ! {
     );
     match runtime.block_on(jotra_mcp::server::serve_stdio(host, dialect)) {
         Ok(()) => process::exit(verbs::EXIT_OK),
-        Err(error) => {
-            eprintln!("jotra: {error}");
-            process::exit(verbs::EXIT_FAILED);
-        }
+        Err(error) => exit_with(verbs::EXIT_FAILED, error),
     }
 }
 
@@ -310,9 +300,26 @@ fn run_verb(verb: verbs::Verb) -> ! {
             open_plan(plan);
         }
     }
-    print!("{}", outcome.stdout);
-    eprint!("{}", outcome.stderr);
+    print_or_exit(&outcome.stdout);
+    write_stderr(&outcome.stderr);
     process::exit(outcome.code);
+}
+
+/// Prints `text` on stdout, and exits 1 with the reason on stderr when not all
+/// of it could be written.
+fn print_or_exit(text: &str) {
+    if let Err(error) = write_stdout(text) {
+        exit_with(
+            verbs::EXIT_FAILED,
+            format_args!("the output could not be written: {}", system_words(&error)),
+        );
+    }
+}
+
+/// Says `message` on stderr and ends the command with `code`.
+fn exit_with(code: i32, message: impl Display) -> ! {
+    write_stderr(&format!("jotra: {message}\n"));
+    process::exit(code);
 }
 
 /// The text piped to stdin, or `None` when stdin is a terminal or nothing a
@@ -328,26 +335,20 @@ fn read_piped_stdin(dash_given: bool) -> Option<String> {
     let wait = match verb_stdin(stdin_kind(), dash_given) {
         VerbStdin::Read(wait) => wait,
         VerbStdin::Nothing => return None,
-        VerbStdin::NothingPiped => {
-            eprintln!("jotra: `-` was given but nothing is piped to stdin");
-            process::exit(verbs::EXIT_USAGE);
-        }
+        VerbStdin::NothingPiped => exit_with(
+            verbs::EXIT_USAGE,
+            "`-` was given but nothing is piped to stdin",
+        ),
     };
     let piped = match read_pipe(io::stdin(), wait, || {
-        eprintln!("jotra: waiting for stdin to close")
+        write_stderr("jotra: waiting for stdin to close\n")
     }) {
         Ok(bytes) => bytes,
-        Err(error) => {
-            eprintln!("jotra: {error}");
-            process::exit(verbs::EXIT_FAILED);
-        }
+        Err(error) => exit_with(verbs::EXIT_FAILED, error),
     };
     match piped_text(&piped) {
         Some(text) => Some(text),
-        None => {
-            eprintln!("jotra: stdin is not text");
-            process::exit(verbs::EXIT_FAILED);
-        }
+        None => exit_with(verbs::EXIT_FAILED, "stdin is not text"),
     }
 }
 
@@ -359,14 +360,8 @@ fn macos_open(paths: &[PathBuf]) -> process::Command {
         let folder = data_folder().folder;
         std::path::absolute(&folder).unwrap_or(folder)
     });
-    let held = named.as_deref().is_some_and(handoff::is_app_running);
     let mut command = process::Command::new("open");
-    command.args(macos_open_args(
-        MACOS_BUNDLE_ID,
-        named.as_deref(),
-        held,
-        paths,
-    ));
+    command.args(macos_open_args(MACOS_BUNDLE_ID, named.as_deref(), paths));
     command
 }
 
@@ -422,10 +417,10 @@ fn launch_jotra(paths: &[PathBuf]) {
         Ok(status) if status.success() => {}
         // `open` has already written its own diagnostic to stderr.
         Ok(_) => process::exit(1),
-        Err(e) => {
-            eprintln!("jotra: could not open the Jotra app: {e}");
-            process::exit(1);
-        }
+        Err(error) => exit_with(
+            verbs::EXIT_FAILED,
+            format_args!("could not open the Jotra app: {error}"),
+        ),
     }
 }
 
@@ -448,13 +443,17 @@ fn launch_jotra(paths: &[PathBuf]) {
         GuiLaunch::Binary(bin) => spawn_gui(&bin, paths),
         GuiLaunch::OsDefault => {
             if paths.is_empty() {
-                eprintln!("jotra: could not locate the Jotra app");
-                eprintln!(
-                    "Set {GUI_BIN_ENV} to the Jotra app binary so the jotra command can launch it."
+                exit_with(
+                    verbs::EXIT_FAILED,
+                    format_args!(
+                        "could not locate the Jotra app\n\
+                         Set {GUI_BIN_ENV} to the Jotra app binary so the jotra command can launch it."
+                    ),
                 );
-                process::exit(1);
             }
-            eprintln!("jotra: could not locate the Jotra app, opening with the desktop default");
+            write_stderr(
+                "jotra: could not locate the Jotra app, opening with the desktop default\n",
+            );
             for path in paths {
                 open_with_os_default(path);
             }
@@ -513,36 +512,42 @@ fn spawn_gui(bin: &Path, paths: &[PathBuf]) {
 
     let mut child = match command.spawn() {
         Ok(child) => child,
-        Err(e) => {
-            eprintln!("jotra: could not launch {}: {e}", bin.display());
-            process::exit(1);
-        }
+        Err(error) => exit_with(
+            verbs::EXIT_FAILED,
+            format_args!("could not launch {}: {error}", bin.display()),
+        ),
     };
 
     thread::sleep(STARTUP_WINDOW);
     if let Ok(Some(status)) = child.try_wait() {
         if is_failed_startup(Some(status.success())) {
-            eprintln!(
-                "jotra: {} exited without opening anything ({status})",
-                bin.display()
+            exit_with(
+                verbs::EXIT_FAILED,
+                format_args!(
+                    "{} exited without opening anything ({status})",
+                    bin.display()
+                ),
             );
-            process::exit(1);
         }
     }
 }
 
 #[cfg(all(unix, not(target_os = "macos")))]
 fn open_with_os_default(path: &Path) {
-    if let Err(e) = process::Command::new("xdg-open").arg(path).status() {
-        eprintln!("jotra: failed to open {}: {e}", path.display());
-        process::exit(1);
+    if let Err(error) = process::Command::new("xdg-open").arg(path).status() {
+        exit_with(
+            verbs::EXIT_FAILED,
+            format_args!("failed to open {}: {error}", path.display()),
+        );
     }
 }
 
 #[cfg(windows)]
 fn open_with_os_default(path: &Path) {
     if let Err(code) = jotra_cli::shell_open(path) {
-        eprintln!("jotra: failed to open {} (error {code})", path.display());
-        process::exit(verbs::EXIT_FAILED);
+        exit_with(
+            verbs::EXIT_FAILED,
+            format_args!("failed to open {} (error {code})", path.display()),
+        );
     }
 }

@@ -17,6 +17,7 @@ export type JotraEvent =
   | { kind: "link:new"; payload: { name: string | null } }
   | { kind: "context:asked"; payload: { token: string } }
   | { kind: "review:asked"; payload: HeldWrite }
+  | { kind: "review:withdrawn"; payload: { token: string } }
   | { kind: "window:shown"; payload: { rust_elapsed_us: number } }
   | { kind: "config:changed"; payload: { keys: string[] } }
   | {
@@ -25,6 +26,9 @@ export type JotraEvent =
         bufferId: string;
         path: string;
         change: "modified" | "removed" | "moved";
+        /** For a move, where the file went, or `path` itself when it holds
+         * again what the tab last read. For a removal, the path of the open tab
+         * that has the file now. */
         newPath: string | null;
         diskHash: string | null;
         writer?: VersionWriter | null;
@@ -36,6 +40,13 @@ export type JotraEvent =
       kind: "hotkey:capture-status";
       payload: { chord: string; registered: boolean; unsupported: boolean };
     }
+  | {
+      kind: "workspace:root-changed";
+      /** The folder open now, or `null` for none, by whatever route it was
+       * opened or closed. Sent once more when the window reports ready after
+       * one it was not there to hear. */
+      payload: { root: string | null };
+    }
   | { kind: "workspace:changed"; payload: { path: string; removed: boolean } }
   | { kind: "workspace:swept"; payload: { root: string } }
   | { kind: "notes:changed"; payload: { path: string; removed: boolean } }
@@ -43,8 +54,9 @@ export type JotraEvent =
   | {
       kind: "notes:indexed";
       /** Jotra wrote index rows itself: the files whose rows changed, each once,
-       * or the notes folder for a walk or a move (ADR-036 section 4). */
-      payload: { paths: string[] };
+       * or the notes folder for a walk or a move (ADR-036 section 4).
+       * `is_save` when only the text of these files changed. */
+      payload: { paths: string[]; is_save: boolean };
     }
   | { kind: "inbox:file-arrived"; payload: { path: string } }
   | { kind: "update:status"; payload: UpdatePhase }

@@ -4,7 +4,9 @@
 //! Commands are dispatched through Tauri's mock runtime the way the webview
 //! dispatches them (`Webview::on_message`), so a command that runs inline is
 //! measured as running inline. The always-on tests block each command's work
-//! and require the dispatch to return regardless. The timed tests are skipped
+//! and require the dispatch to return regardless. The commands that ask the key
+//! store also have to leave the async workers free: this file runs on one, so a
+//! command that holds it holds every other answer. The timed tests are skipped
 //! unless `JOTRA_PERF_GATE` is set; `scripts/perf-gate.sh` runs them in release,
 //! one at a time.
 
@@ -12,12 +14,22 @@
 mod app_state;
 
 use app_state::AppStateBuilder;
+use std::net::TcpStream;
 use std::path::Path;
-use std::sync::mpsc::{self, Receiver};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+use jotra_core::ai::providers::PROVIDERS;
+use jotra_core::dictation::key::own_account;
+use jotra_core::dictation::{DictationConfig, DictationEngine, DictationProvider};
+use jotra_storage::chat_store::ChatStore;
+use jotra_storage::database::connection::{open_database_for_maintenance, yielding_to_writes};
+use jotra_tauri_lib::commands::ai::{AiState, KeyStore};
 use jotra_tauri_lib::commands::buffer::NOTE_ID_HEADER;
+use jotra_tauri_lib::commands::chat::ChatState;
 use jotra_tauri_lib::commands::file::open_file_from_path;
+use jotra_tauri_lib::dictation::DictationState;
 use jotra_tauri_lib::security::canonicalize_for_authorization;
 use jotra_tauri_lib::state::AppState;
 use serde_json::{json, Value};
@@ -25,7 +37,7 @@ use tauri::http::{HeaderMap, HeaderValue};
 use tauri::ipc::{CallbackFn, InvokeBody, InvokeResponse, InvokeResponseBody};
 use tauri::test::{mock_builder, mock_context, noop_assets, MockRuntime, INVOKE_KEY};
 use tauri::webview::InvokeRequest;
-use tauri::{Manager, WebviewWindow};
+use tauri::{Listener, Manager, WebviewWindow};
 use tempfile::TempDir;
 
 const MB: usize = 1024 * 1024;
@@ -38,11 +50,30 @@ const SHELL_BUDGET_MS: u128 = 16;
 /// calls it inline.
 const DISPATCH_PATIENCE: Duration = Duration::from_secs(5);
 
+/// How long a command with little to do is given to answer before the test
+/// takes the worker to be held.
+const ANSWER_PATIENCE: Duration = Duration::from_secs(10);
+
 fn perf_gate() -> bool {
     std::env::var("JOTRA_PERF_GATE").is_ok()
 }
 
+/// Gives Tauri a runtime with one worker, before anything else starts its own.
+fn use_one_worker() {
+    static RUNTIME: OnceLock<tauri::async_runtime::TokioRuntime> = OnceLock::new();
+    RUNTIME.get_or_init(|| {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .expect("a runtime");
+        tauri::async_runtime::set(runtime.handle().clone());
+        runtime
+    });
+}
+
 fn make_state(dir: &TempDir) -> AppState {
+    use_one_worker();
     AppStateBuilder::new(&dir.path().join("data"))
         .notes_dir(dir.path().join("Jotra"))
         .builtin_renderers()
@@ -56,6 +87,8 @@ fn mock_app(state: AppState) -> (tauri::App<MockRuntime>, WebviewWindow<MockRunt
         .manage(state)
         .manage(jotra_tauri_lib::open_context::ContextAsks::default())
         .manage(jotra_tauri_lib::write_review::ReviewAsks::default())
+        .manage(ChatState::default())
+        .manage(DictationState::default())
         .invoke_handler(tauri::generate_handler![
             jotra_tauri_lib::commands::file::open_file_confirmed,
             jotra_tauri_lib::commands::buffer::read_buffer_content,
@@ -68,6 +101,27 @@ fn mock_app(state: AppState) -> (tauri::App<MockRuntime>, WebviewWindow<MockRunt
             jotra_tauri_lib::commands::workspace::list_workspace_dir,
             jotra_tauri_lib::commands::open_context::context_answer,
             jotra_tauri_lib::commands::write_review::review_answer,
+            jotra_tauri_lib::commands::pane_layout::get_pane_layout,
+            jotra_tauri_lib::commands::pane_layout::set_pane_layout,
+            jotra_tauri_lib::commands::command_usage::record_command_uses,
+            jotra_tauri_lib::commands::command_usage::get_command_usage,
+            jotra_tauri_lib::commands::ai::ai_has_api_key,
+            jotra_tauri_lib::commands::ai::ai_set_api_key,
+            jotra_tauri_lib::commands::ai::ai_clear_api_key,
+            jotra_tauri_lib::commands::ai::ai_endpoint_state,
+            jotra_tauri_lib::commands::ai::ai_consent_host,
+            jotra_tauri_lib::commands::ai::ai_check_connection,
+            jotra_tauri_lib::commands::ai::ai_list_models,
+            jotra_tauri_lib::commands::ai::ai_rewrite,
+            jotra_tauri_lib::commands::notes::move_archived_notes,
+            jotra_tauri_lib::commands::chat::chat_state,
+            jotra_tauri_lib::commands::chat::chat_attached_sizes,
+            jotra_tauri_lib::commands::chat::chat_send,
+            jotra_tauri_lib::commands::dictation::dictation_endpoint_state,
+            jotra_tauri_lib::commands::dictation::dictation_consent_host,
+            jotra_tauri_lib::commands::dictation::dictation_set_key,
+            jotra_tauri_lib::commands::dictation::dictation_clear_key,
+            jotra_tauri_lib::commands::dictation::dictation_start,
         ])
         .build(mock_context(noop_assets()))
         .expect("mock app");
@@ -92,13 +146,15 @@ impl Dispatched {
     }
 
     fn answer(&self) -> Result<InvokeResponseBody, Value> {
-        match self
-            .answer
-            .recv_timeout(Duration::from_secs(600))
+        self.answer_within(Duration::from_secs(600))
             .expect("the command answered")
-        {
-            InvokeResponse::Ok(body) => Ok(body),
-            InvokeResponse::Err(error) => Err(error.0),
+    }
+
+    /// The answer, or `None` when there is none after `patience`.
+    fn answer_within(&self, patience: Duration) -> Option<Result<InvokeResponseBody, Value>> {
+        match self.answer.recv_timeout(patience).ok()? {
+            InvokeResponse::Ok(body) => Some(Ok(body)),
+            InvokeResponse::Err(error) => Some(Err(error.0)),
         }
     }
 }
@@ -416,6 +472,15 @@ fn review_answer_returns_its_thread_while_its_work_waits() {
         );
 
     let state = app.state::<AppState>();
+    let proposal = jotra_core::write_review::WriteProposal {
+        program: "Claude Code".to_string(),
+        path: "/notes/Plan.md".to_string(),
+        change: jotra_core::write_review::ProposedChange::Create {
+            after: "one\n".to_string(),
+        },
+    };
+    jotra_storage::write_review::write_proposal(&state.jotra_dir, "r-1", &proposal)
+        .expect("proposal");
     let config = state.config.lock().expect("config");
     let sent = dispatch(
         &window,
@@ -430,6 +495,411 @@ fn review_answer_returns_its_thread_while_its_work_waits() {
         Some(jotra_core::write_review::ReviewAnswer::Discard),
         "a program the settings do not hold is never applied"
     );
+}
+
+#[test]
+fn move_archived_notes_returns_its_thread_while_its_work_waits() {
+    let dir = TempDir::new().unwrap();
+    let state = make_state(&dir);
+    let archive = state.jotra_dir.join("archive");
+    std::fs::create_dir_all(&archive).unwrap();
+    std::fs::write(archive.join("Old.md"), "old\n").unwrap();
+    let (app, window) = mock_app(state);
+
+    let state = app.state::<AppState>();
+    let store = state.store.lock().expect("store");
+    let sent = dispatch(&window, "move_archived_notes", json!({}));
+    sent.held();
+    drop(store);
+    assert!(sent.answer().is_ok());
+}
+
+/// Whether a file outside the notes folder may be read is asked of the open
+/// tabs, which the store holds.
+#[test]
+fn chat_attached_sizes_returns_its_thread_while_its_work_waits() {
+    let dir = TempDir::new().unwrap();
+    let (app, window) = mock_app(make_state(&dir));
+    let path = dir.path().join("a.md");
+    std::fs::write(&path, "text\n").unwrap();
+    open(&app, &path);
+
+    let state = app.state::<AppState>();
+    let store = state.store.lock().expect("store");
+    let sent = dispatch(&window, "chat_attached_sizes", json!({ "paths": [path] }));
+    sent.held();
+    drop(store);
+    assert!(sent.answer().is_ok());
+}
+
+/// The editor panes as the window sends them.
+fn split_panes() -> Value {
+    json!({
+        "v": 1,
+        "ratio": 0.25,
+        "focused": "right",
+        "right": ["c"],
+        "both": ["b"],
+        "active": { "left": "a", "right": "c" },
+    })
+}
+
+/// Requires the dispatch to have returned before the command answered. Work
+/// that waits for jotra.db gives up by itself, after as long as
+/// [`Dispatched::held`] waits.
+fn returned_before_the_answer(sent: &Dispatched) {
+    sent.held();
+    assert!(
+        sent.answer_within(Duration::ZERO).is_none(),
+        "the dispatch held its thread until the command's work gave up"
+    );
+}
+
+#[test]
+fn set_pane_layout_returns_its_thread_while_its_work_waits() {
+    let dir = TempDir::new().unwrap();
+    let (app, window) = mock_app(make_state(&dir));
+    let state = app.state::<AppState>();
+
+    let writer = open_database_for_maintenance(&state.jotra_dir.join("jotra.db"))
+        .expect("a second connection");
+    writer
+        .execute_batch("BEGIN IMMEDIATE")
+        .expect("the write lock");
+    let sent = dispatch(
+        &window,
+        "set_pane_layout",
+        json!({ "layout": split_panes() }),
+    );
+    returned_before_the_answer(&sent);
+    writer.execute_batch("ROLLBACK").expect("the lock let go");
+    assert!(sent.answer().is_ok());
+    let kept = state.pane_layout.get().expect("a read");
+    assert_eq!(serde_json::to_value(kept).expect("json"), split_panes());
+}
+
+/// The palette reads the counts while the write behind the last command can
+/// still be waiting, on the connection both use.
+#[test]
+fn the_command_usage_commands_return_their_thread_while_a_write_waits() {
+    let dir = TempDir::new().unwrap();
+    let (app, window) = mock_app(make_state(&dir));
+    let database = app.state::<AppState>().jotra_dir.join("jotra.db");
+
+    let writer = open_database_for_maintenance(&database).expect("a second connection");
+    writer
+        .execute_batch("BEGIN IMMEDIATE")
+        .expect("the write lock");
+    let write = dispatch(
+        &window,
+        "record_command_uses",
+        json!({ "uses": [{ "id": "palette.open", "count": 2, "last_used_ms": 10 }] }),
+    );
+    returned_before_the_answer(&write);
+    yielding_to_writes(&writer, || writer.execute_batch(LONG_READ))
+        .expect_err("the write never met the lock");
+    let read = dispatch(&window, "get_command_usage", json!({}));
+    returned_before_the_answer(&read);
+    writer.execute_batch("ROLLBACK").expect("the lock let go");
+    assert!(write.answer().is_ok());
+    let Ok(InvokeResponseBody::Json(usage)) = read.answer() else {
+        panic!("the read failed");
+    };
+    assert_eq!(
+        serde_json::from_str::<Value>(&usage).expect("json")["palette.open"]["count"],
+        2
+    );
+}
+
+/// A statement that runs for seconds unless it is cut short.
+const LONG_READ: &str = "WITH RECURSIVE n(i) AS
+         (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 30000000)
+     SELECT count(*) FROM n";
+
+/// A page loaded again reads the panes while a write of the page before it can
+/// still be waiting, on the connection both use.
+#[test]
+fn get_pane_layout_returns_its_thread_while_a_write_waits() {
+    let dir = TempDir::new().unwrap();
+    let (app, window) = mock_app(make_state(&dir));
+    let database = app.state::<AppState>().jotra_dir.join("jotra.db");
+
+    let writer = open_database_for_maintenance(&database).expect("a second connection");
+    writer
+        .execute_batch("BEGIN IMMEDIATE")
+        .expect("the write lock");
+    let write = dispatch(
+        &window,
+        "set_pane_layout",
+        json!({ "layout": split_panes() }),
+    );
+    returned_before_the_answer(&write);
+    // A refused write is what cuts this short, and it has the connection by then.
+    yielding_to_writes(&writer, || writer.execute_batch(LONG_READ))
+        .expect_err("the write never met the lock");
+    let read = dispatch(&window, "get_pane_layout", json!({}));
+    returned_before_the_answer(&read);
+    writer.execute_batch("ROLLBACK").expect("the lock let go");
+    assert!(write.answer().is_ok());
+    let Ok(InvokeResponseBody::Json(panes)) = read.answer() else {
+        panic!("the read failed");
+    };
+    assert_eq!(
+        serde_json::from_str::<Value>(&panes).expect("json"),
+        split_panes()
+    );
+}
+
+/// What a key store answers: the key it holds, or why it was not opened.
+type KeyAnswer = Result<Option<String>, String>;
+
+fn a_key() -> KeyAnswer {
+    Ok(Some("k".to_string()))
+}
+
+/// A key store that answers when the test does, as a locked keyring answers
+/// once its password prompt is closed.
+struct WaitingStore {
+    asked: Sender<String>,
+    answers: Mutex<Receiver<KeyAnswer>>,
+}
+
+impl WaitingStore {
+    fn wait(&self, account: &str) -> KeyAnswer {
+        let _ = self.asked.send(account.to_string());
+        let answers = self.answers.lock().expect("answers");
+        answers.recv().map_err(|error| error.to_string())?
+    }
+}
+
+impl KeyStore for WaitingStore {
+    fn get(&self, account: &str) -> KeyAnswer {
+        self.wait(account)
+    }
+
+    fn set(&self, account: &str, _key: &str) -> Result<(), String> {
+        self.wait(account).map(drop)
+    }
+
+    fn delete(&self, account: &str) -> Result<(), String> {
+        self.wait(account).map(drop)
+    }
+
+    fn is_persistent(&self) -> bool {
+        true
+    }
+}
+
+/// An app whose keys are in a [`WaitingStore`], with the accounts the store was
+/// asked for and the sender of its next answer.
+///
+/// Rewrite, Chat and Dictation are on, over two services the person allowed
+/// that need a key, so a command that gets none sends nothing. Every provider on
+/// this machine has a key saved.
+fn app_with_a_locked_key(
+    dir: &TempDir,
+) -> (
+    tauri::App<MockRuntime>,
+    WebviewWindow<MockRuntime>,
+    Receiver<String>,
+    Sender<KeyAnswer>,
+) {
+    let state = make_state(dir);
+    let mut config = state.config.lock().expect("config");
+    for provider in PROVIDERS {
+        config.ai.set_local_key(provider.id, true);
+    }
+    config.ai.provider = "groq".to_string();
+    config.ai.model = "a-model".to_string();
+    config.ai.consented_hosts = vec!["api.groq.com".to_string()];
+    config.ai.rewrite.enabled = true;
+    config.ai.chat.enabled = true;
+    config.dictation = DictationConfig {
+        enabled: true,
+        engine: Some(DictationEngine::Api),
+        provider: DictationProvider::OpenAi,
+        consented_hosts: vec!["api.openai.com".to_string()],
+        ..DictationConfig::default()
+    };
+    drop(config);
+    let (app, window) = mock_app(state);
+    let (asked, was_asked) = mpsc::channel();
+    let (answer, answers) = mpsc::channel();
+    app.manage(AiState::with_store(Box::new(WaitingStore {
+        asked,
+        answers: Mutex::new(answers),
+    })));
+    (app, window, was_asked, answer)
+}
+
+#[test]
+fn ai_has_api_key_returns_its_thread_while_its_work_waits() {
+    let dir = TempDir::new().unwrap();
+    let (_app, window, was_asked, unlock) = app_with_a_locked_key(&dir);
+
+    let sent = dispatch(&window, "ai_has_api_key", json!({ "provider": "jan" }));
+    sent.held();
+    assert_eq!(
+        was_asked.recv_timeout(DISPATCH_PATIENCE).as_deref(),
+        Ok("jan")
+    );
+    unlock.send(a_key()).expect("the read still waits");
+    let Ok(InvokeResponseBody::Json(answer)) = sent.answer() else {
+        panic!("the read failed");
+    };
+    assert_eq!(
+        serde_json::from_str::<Value>(&answer).expect("json"),
+        json!({ "is_set": true, "memory_only": false })
+    );
+}
+
+/// Dictation keeps its keys in the same store, under names the provider table
+/// does not list and config.toml can give as the provider.
+#[test]
+fn ai_has_api_key_asks_the_store_about_listed_providers_only() {
+    let dir = TempDir::new().unwrap();
+    let (app, window, was_asked, _unlock) = app_with_a_locked_key(&dir);
+    let account = {
+        let state = app.state::<AppState>();
+        let config = state.config.lock().expect("config");
+        own_account(&config.dictation).expect("the account of Dictation's key")
+    };
+
+    let sent = dispatch(&window, "ai_has_api_key", json!({ "provider": account }));
+    let answer = sent.answer_within(ANSWER_PATIENCE);
+    assert_eq!(was_asked.try_recv().ok(), None, "the store was asked");
+    let Some(Ok(InvokeResponseBody::Json(answer))) = answer else {
+        panic!("the read failed");
+    };
+    assert_eq!(
+        serde_json::from_str::<Value>(&answer).expect("json"),
+        json!({ "is_set": false, "memory_only": false })
+    );
+}
+
+/// A provider on this machine that is not running, so what is sent to it is
+/// refused at once and reaches nobody.
+fn a_provider_that_is_not_running() -> &'static str {
+    let is_closed = |port| TcpStream::connect(("127.0.0.1", port)).is_err();
+    PROVIDERS
+        .iter()
+        .find(|provider| provider.probe_port.is_some_and(is_closed))
+        .expect("a provider on this machine that is not running")
+        .id
+}
+
+fn rewrite_of(request_id: &str) -> Value {
+    json!({
+        "requestId": request_id,
+        "action": "proofread",
+        "text": "words",
+        "customInstruction": null,
+    })
+}
+
+/// Every command that asks the key store, turned down each time, so none finds
+/// a key and nothing leaves this machine. The two that save a key come last: one
+/// the store does not take is kept in memory.
+#[test]
+fn a_command_waiting_for_the_key_store_leaves_the_worker_free() {
+    let dir = TempDir::new().unwrap();
+    let (app, window, was_asked, unlock) = app_with_a_locked_key(&dir);
+    let state = app.state::<AppState>();
+    let path = dir.path().join("a.md");
+    std::fs::write(&path, "text\n").unwrap();
+    let id = open(&app, &path);
+    let conversation = ChatStore::new(&state.jotra_dir)
+        .create("groq", "a-model")
+        .expect("a conversation");
+    let message = json!({
+        "conversationId": conversation.id,
+        "text": "words",
+        "contextPaths": [],
+        "truncateTo": null,
+        "requestId": "r-2",
+    });
+
+    let local = a_provider_that_is_not_running();
+    let mut held = Vec::new();
+    for (command, args) in [
+        ("ai_has_api_key", json!({ "provider": "groq" })),
+        ("ai_endpoint_state", json!({})),
+        ("ai_consent_host", json!({})),
+        ("ai_check_connection", json!({})),
+        ("ai_list_models", json!({})),
+        ("ai_rewrite", rewrite_of("r-1")),
+        ("chat_state", json!({})),
+        ("chat_send", message),
+        ("dictation_endpoint_state", json!({})),
+        ("dictation_consent_host", json!({})),
+        ("dictation_start", json!({ "onEvent": "__CHANNEL__:1" })),
+        ("ai_clear_api_key", json!({ "provider": "groq" })),
+        (
+            "dictation_clear_key",
+            json!({ "provider": "openai", "baseUrl": "" }),
+        ),
+        ("ai_set_api_key", json!({ "provider": "groq", "key": "k" })),
+        (
+            "dictation_set_key",
+            json!({ "provider": "openai", "baseUrl": "", "key": "k" }),
+        ),
+    ] {
+        // A list is asked for without a key too, so that one stays on this machine.
+        let provider = match command {
+            "ai_list_models" => local,
+            _ => "groq",
+        };
+        state.config.lock().expect("config").ai.provider = provider.to_string();
+        let waiting = dispatch(&window, command, args);
+        waiting.held();
+        assert!(
+            was_asked.recv_timeout(DISPATCH_PATIENCE).is_ok(),
+            "{command} did not ask the key store"
+        );
+        let other = dispatch(&window, "read_buffer_content", json!({ "id": id }));
+        if other.answer_within(ANSWER_PATIENCE).is_none() {
+            held.push(command);
+        }
+        unlock
+            .send(Err("the keyring is locked".to_string()))
+            .expect("the store still waits");
+        let _ = waiting.answer();
+    }
+    assert!(
+        held.is_empty(),
+        "held the only worker while waiting for the key store: {held:?}"
+    );
+}
+
+#[test]
+fn a_rewrite_cancelled_while_the_key_store_waits_is_not_sent() {
+    let dir = TempDir::new().unwrap();
+    let (app, window, was_asked, unlock) = app_with_a_locked_key(&dir);
+    let local = a_provider_that_is_not_running();
+    let state = app.state::<AppState>();
+    state.config.lock().expect("config").ai.provider = local.to_string();
+    let (frame, frames) = mpsc::channel();
+    app.listen("jotra://ai-rewrite", move |event| {
+        let _ = frame.send(event.payload().to_string());
+    });
+
+    let cancelled = dispatch(&window, "ai_rewrite", rewrite_of("cancelled"));
+    assert_eq!(
+        was_asked.recv_timeout(DISPATCH_PATIENCE).as_deref(),
+        Ok(local)
+    );
+    app.state::<AiState>().cancel_rewrite("cancelled");
+    unlock.send(a_key()).expect("the read still waits");
+    assert!(cancelled.answer().is_ok());
+
+    // A rewrite that is sent always ends with a frame, here of its refusal, and
+    // the cancelled one's would come first.
+    let sent = dispatch(&window, "ai_rewrite", rewrite_of("sent"));
+    assert!(sent.answer().is_ok());
+    let first = frames
+        .recv_timeout(Duration::from_secs(60))
+        .expect("a frame of the rewrite that was sent");
+    assert!(first.contains("\"sent\""), "{first}");
 }
 
 /// Saves of one note land in the order they took their places, even when all
@@ -670,6 +1140,31 @@ fn shell_budget_of_prompt_context_pack_of_a_hundred_files() {
     let work = start.elapsed();
     eprintln!(
         "shell budget: prompt_context_pack of 100 files (held / work) {} / {} ms",
+        millis(held),
+        millis(work)
+    );
+    assert!(millis(held) <= SHELL_BUDGET_MS);
+}
+
+#[test]
+fn shell_budget_of_ai_has_api_key_behind_a_locked_key_store() {
+    if !perf_gate() {
+        return;
+    }
+    let dir = TempDir::new().unwrap();
+    let (_app, window, _was_asked, unlock) = app_with_a_locked_key(&dir);
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(500));
+        let _ = unlock.send(a_key());
+    });
+
+    let start = Instant::now();
+    let sent = dispatch(&window, "ai_has_api_key", json!({ "provider": "jan" }));
+    let held = sent.held();
+    sent.answer().expect("key state");
+    let work = start.elapsed();
+    eprintln!(
+        "shell budget: ai_has_api_key behind a key store locked for 500 ms (held / work) {} / {} ms",
         millis(held),
         millis(work)
     );

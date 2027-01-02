@@ -2,18 +2,21 @@
 //!
 //! The name comes from `jotra_core::notes::image_import`; this module finds
 //! the first form of it that is free, reuses a file already holding the same
-//! bytes, and writes a new one without ever replacing what is there.
+//! bytes, and writes a new one without ever replacing what is there. It also
+//! removes again what was saved for a tab that closed meanwhile.
 
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 use jotra_core::notes::image_import::numbered_file_name;
 pub use jotra_core::notes::image_import::MAX_NUMBERED_NAMES;
 use thiserror::Error;
+use tracing::warn;
 
 use crate::atomic::{write_new, AtomicWriteError};
-use crate::paths::strip_verbatim_prefix;
+use crate::paths::{file_name_only, strip_verbatim_prefix};
 
 /// An image on disk after a save.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -48,6 +51,32 @@ impl SavedImage {
             Self::Written { path, .. } | Self::Reused { path, .. } => path,
         }
     }
+
+    /// The file this save wrote, as it is now, or `None` when it reused one.
+    pub fn written(&self) -> Option<WrittenImage> {
+        match self {
+            Self::Written { path, .. } => Some(WrittenImage {
+                path: path.clone(),
+                mark: file_mark(path),
+            }),
+            Self::Reused { .. } => None,
+        }
+    }
+}
+
+/// A file a save wrote, and what it was like then.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WrittenImage {
+    path: PathBuf,
+    mark: Option<FileMark>,
+}
+
+/// How long a file is and when it was last written.
+type FileMark = (u64, SystemTime);
+
+fn file_mark(path: &Path) -> Option<FileMark> {
+    let file = fs::symlink_metadata(path).ok()?;
+    Some((file.len(), file.modified().ok()?))
 }
 
 /// Why an image was not saved.
@@ -199,6 +228,45 @@ pub fn make_folder_within(root: &Path, folder: &Path) -> Result<PathBuf, ImageSa
         current = resolved;
     }
     Ok(current)
+}
+
+/// The folders from `folder` up to `root` that are not there, innermost first.
+pub fn missing_folders(root: &Path, folder: &Path) -> Vec<PathBuf> {
+    folder
+        .ancestors()
+        .take_while(|each| *each != root && !each.exists())
+        .map(Path::to_path_buf)
+        .collect()
+}
+
+/// Removes the files in `written`, then the `folders` made for them that are
+/// left empty, innermost first.
+///
+/// A file something else has written to since stays. `unstamp` runs with each
+/// file removed, so the caller can take its mark for the file watcher back.
+pub fn take_back_images(
+    written: &[WrittenImage],
+    folders: &[PathBuf],
+    mut unstamp: impl FnMut(&Path),
+) {
+    for WrittenImage { path, mark } in written {
+        if mark.is_none() || file_mark(path) != *mark {
+            continue;
+        }
+        match fs::remove_file(path) {
+            Ok(()) => unstamp(path),
+            Err(error) => warn!(
+                file = %file_name_only(&path.to_string_lossy()),
+                %error,
+                "an image no tab took is still in its folder"
+            ),
+        }
+    }
+    for folder in folders {
+        if fs::remove_dir(folder).is_err() {
+            break;
+        }
+    }
 }
 
 fn make_folder(folder: &Path) -> Result<(), ImageSaveError> {

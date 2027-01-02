@@ -1,7 +1,9 @@
 # Words the dictionary of Harper (harper-core 2.11.0, dictionary.dict;
 # Apache-2.0, see licences/harper.txt) accepts that the SCOWL dictionary
 # of a variant rejects. A line in brackets names the variants the words
-# after it are added to; every other line is one word.
+# after it are added to; every other line is one word. The /! after some
+# is not Harper's: it is the NOSUGGEST flag of the SCOWL dictionaries, put
+# on the words built on one they flag.
 [US GB CA AU]
 Abarth
 Abarth's
@@ -2207,7 +2209,7 @@ apathy's
 apatite's
 aperitif's
 aperture's
-apeshit
+apeshit/!
 apex's
 aphasia's
 aphelion's
@@ -2933,8 +2935,8 @@ bathysphere's
 batik's
 batiste's
 baton's
-batshit
-batshit's
+batshit/!
+batshit's/!
 batten's
 batting's
 battledore's
@@ -3197,7 +3199,7 @@ birdhouse's
 birdie's
 birdlime's
 birdseed's
-birdshit
+birdshit/!
 birdsong's
 birdwatcher's
 birdying
@@ -3784,10 +3786,10 @@ bullion's
 bullishness's
 bullpen's
 bullring's
-bullshit's
-bullshitter's
-bullshittery
-bullshittery's
+bullshit's/!
+bullshitter's/!
+bullshittery/!
+bullshittery's/!
 bulrush's
 bulwark's
 bump's
@@ -6640,9 +6642,9 @@ diphtheria's
 diphthong's
 diploma's
 dipole's
-dipshit
-dipshit's
-dipshits
+dipshit/!
+dipshit's/!
+dipshits/!
 dipsomania's
 dipstick's
 diptych's
@@ -7215,7 +7217,7 @@ dukedom's
 dulcimer's
 dumbass's
 dumbasses
-dumbfuck
+dumbfuck/!
 dumbness's
 dumbo's
 dumbwaiter's
@@ -7602,12 +7604,12 @@ enormity's
 enormousness's
 enough's
 enrichment's
-enshittification
-enshittification's
-enshittified
-enshittifies
-enshittify
-enshittifying
+enshittification/!
+enshittification's/!
+enshittified/!
+enshittifies/!
+enshittify/!
+enshittifying/!
 enshrinement's
 ensilage's
 enslavement's
@@ -8866,10 +8868,10 @@ frunks
 frustration's
 frustum's
 fuchsia's
-fuckhead's
-fuckwit
-fuckwit's
-fuckwits
+fuckhead's/!
+fuckwit/!
+fuckwit's/!
+fuckwits/!
 fuddle's
 fudge's
 fugue's
@@ -12987,9 +12989,9 @@ mince's
 mincemeat's
 mincer's
 mindedness's
-mindfuck
-mindfuck's
-mindfucks
+mindfuck/!
+mindfuck's/!
+mindfucks/!
 mindfulness's
 mindlessness's
 mindset's
@@ -13775,7 +13777,7 @@ nick's
 nickelodeon's
 nicker's
 nickname's
-nigga's
+nigga's/!
 niggardliness's
 niggle's
 nightcap's
@@ -18602,22 +18604,22 @@ shirting's
 shirtsleeve's
 shirttail's
 shirtwaist's
-shitcoin
-shitcoin's
-shitcoins
-shitfest
-shitfest's
-shitfests
-shitless
-shitloads
-shitpost
-shitpost's
-shitposted
-shitposting
-shitposts
-shitshow
-shitshow's
-shitshows
+shitcoin/!
+shitcoin's/!
+shitcoins/!
+shitfest/!
+shitfest's/!
+shitfests/!
+shitless/!
+shitloads/!
+shitpost/!
+shitpost's/!
+shitposted/!
+shitposting/!
+shitposts/!
+shitshow/!
+shitshow's/!
+shitshows/!
 shiv's
 shiver's
 shoddiness's
@@ -24213,7 +24215,7 @@ judgments
 kindergartner
 kindergartner's
 kindergartners
-kraut's
+kraut's/!
 learned
 legalization
 legalization's
@@ -25772,9 +25774,9 @@ armors
 armory
 armory's
 asses
-asshole
-asshole's
-assholes
+asshole/!
+asshole's/!
+assholes/!
 backpedaled
 backpedaling
 barreled
@@ -26572,11 +26574,11 @@ licorice's
 licorices
 livable
 resizeable
-shite
-shite's
-shited
-shites
-shiting
+shite/!
+shite's/!
+shited/!
+shites/!
+shiting/!
 [US GB CA]
 Albury
 Albury's

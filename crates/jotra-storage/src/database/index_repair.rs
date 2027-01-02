@@ -74,6 +74,12 @@ const FOLDED_DDL: &str = include_str!("../../migrations/051_files_folded.sql");
 /// The object [`FOLDED_DDL`] creates.
 pub const FOLDED_OBJECT: &str = "files_folded";
 
+/// The short search index, the DDL migration 53 applies.
+const SHORT_DDL: &str = include_str!("../../migrations/053_files_short.sql");
+
+/// The object [`SHORT_DDL`] creates.
+pub const SHORT_OBJECT: &str = "files_short";
+
 /// The object [`SCHEMA_META_DDL`] creates, which the repair writes the cleared
 /// census to.
 pub const SCHEMA_META_OBJECT: &str = "schema_meta";
@@ -117,8 +123,9 @@ pub enum IndexRepairOutcome {
 /// walk that follows writes them back. `files_fts` is created when it is
 /// missing and never dropped when it is there: it shadows `files`, whose rows
 /// this repair does not touch, and dropping it would take the folder's
-/// searchable text out for the length of a walk. `files_folded` is created
-/// when it is missing and filled from the text `files_fts` holds.
+/// searchable text out for the length of a walk. `files_folded` and
+/// `files_short` are created when they are missing and filled from the text
+/// `files_fts` holds.
 /// `schema_meta` is a hole like
 /// any of them: the census the repair clears is written there, and every
 /// reconcile reads it, so a database that lost it is recreated and refilled by
@@ -154,9 +161,15 @@ pub fn repair_notes_index(conn: &Connection) -> StorageResult<IndexRepairOutcome
     }
     let missing_fts = !object_exists(conn, FTS_OBJECT)?;
     let missing_folded = !object_exists(conn, FOLDED_OBJECT)?;
+    let missing_short = !object_exists(conn, SHORT_OBJECT)?;
     let missing_meta = !object_exists(conn, SCHEMA_META_OBJECT)?;
 
-    if missing_derived.is_empty() && !missing_fts && !missing_folded && !missing_meta {
+    if missing_derived.is_empty()
+        && !missing_fts
+        && !missing_folded
+        && !missing_short
+        && !missing_meta
+    {
         return Ok(IndexRepairOutcome::Intact);
     }
 
@@ -203,14 +216,22 @@ pub fn repair_notes_index(conn: &Connection) -> StorageResult<IndexRepairOutcome
             })?;
     }
 
+    // Filled from `files_fts` rather than by the walk, which reads only what
+    // changed: the text they need is already in the index.
     if missing_folded {
-        // Filled from `files_fts` rather than by the walk, which reads only
-        // what changed: the text it needs is already in the index.
         tx.execute_batch(FOLDED_DDL)
             .map_err(StorageError::from)
             .and_then(|()| crate::notes_index::backfill_folded(&tx))
             .map_err(|e| StorageError::IndexRepair {
                 message: format!("recreating {} failed: {}", FOLDED_OBJECT, e),
+            })?;
+    }
+    if missing_short {
+        tx.execute_batch(SHORT_DDL)
+            .map_err(StorageError::from)
+            .and_then(|()| crate::notes_index::backfill_short(&tx))
+            .map_err(|e| StorageError::IndexRepair {
+                message: format!("recreating {} failed: {}", SHORT_OBJECT, e),
             })?;
     }
 
@@ -226,10 +247,31 @@ pub fn repair_notes_index(conn: &Connection) -> StorageResult<IndexRepairOutcome
         derived = missing_derived.join(", "),
         files_fts = missing_fts,
         files_folded = missing_folded,
+        files_short = missing_short,
         schema_meta = missing_meta,
         "recreated missing notes index tables"
     );
     Ok(IndexRepairOutcome::Repaired)
+}
+
+/// Leaves the notes index holding no file, inside the caller's transaction.
+///
+/// The derived tables are dropped and made again rather than emptied. Deleting
+/// a folder's rows from the search tables takes the text apart word by word,
+/// which holds the write lock longer than a save waits for it.
+pub(crate) fn empty_notes_index(conn: &Connection) -> StorageResult<()> {
+    for table in DERIVED_TABLES
+        .iter()
+        .copied()
+        .chain([FTS_OBJECT, FOLDED_OBJECT, SHORT_OBJECT])
+    {
+        conn.execute_batch(&format!("DROP TABLE IF EXISTS {table};"))?;
+    }
+    conn.execute("DELETE FROM files", [])?;
+    for ddl in [DERIVED_DDL, FTS_DDL, FOLDED_DDL, SHORT_DDL] {
+        conn.execute_batch(ddl)?;
+    }
+    schema_meta::clear(conn, schema_meta::KEY_NOTES_FACTS_CENSUS)
 }
 
 /// Whether `name` is a table, virtual table or index the database holds.

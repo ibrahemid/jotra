@@ -2,17 +2,19 @@
 mod app_state;
 
 use app_state::AppStateBuilder;
+use std::collections::HashSet;
 use std::path::PathBuf;
-use std::sync::mpsc;
+use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
-use jotra_core::events::bus::JotraEvent;
+use jotra_core::events::bus::{EventBus, JotraEvent};
+use jotra_core::watcher::ignore::source_key;
 use jotra_tauri_lib::commands::buffer::save_buffer_content_inner;
 use jotra_tauri_lib::commands::file::open_file_from_path;
 use jotra_tauri_lib::commands::inbox::{clear_inbox_inner, set_inbox_path_from_path};
 use jotra_tauri_lib::security::{canonicalize_for_authorization, canonicalize_root};
 use jotra_tauri_lib::state::AppState;
-use jotra_tauri_lib::watcher::handler::{create_ignore_set, InboxEvents};
+use jotra_tauri_lib::watcher::handler::{create_ignore_set, start_inbox_watcher, InboxEvents};
 use tempfile::TempDir;
 
 fn make_state(dir: &TempDir) -> AppState {
@@ -186,6 +188,90 @@ fn lost_changes_open_only_the_files_not_announced_yet() {
 
     let seen = arrivals_through(&rx, "missed.md").expect("the missed file arrived");
     assert_eq!(seen.len(), 1, "{seen:?}");
+}
+
+/// The stamp of a save is gone seconds after it, and a rescan can come hours
+/// later.
+#[test]
+fn lost_changes_open_no_file_jotra_made() {
+    let inbox = TempDir::new().unwrap();
+    let root = canonicalize_root(inbox.path()).unwrap();
+    let saved = create_ignore_set();
+    let mut events = InboxEvents::new(root.clone(), saved.clone());
+    let own = root.join("mine.md");
+    saved
+        .lock()
+        .unwrap()
+        .record(source_key(&own), b"mine", Instant::now());
+    std::fs::write(&own, "mine").unwrap();
+    assert!(events.report(&own, Instant::now()).is_none());
+
+    std::fs::write(root.join("missed.md"), "theirs").unwrap();
+
+    assert_eq!(events.unreported(), [root.join("missed.md")]);
+}
+
+fn files(names: &[&str]) -> HashSet<PathBuf> {
+    names.iter().map(PathBuf::from).collect()
+}
+
+#[test]
+fn a_watch_settles_what_it_has_judged_and_nothing_else() {
+    let inbox = TempDir::new().unwrap();
+    let root = canonicalize_root(inbox.path()).unwrap();
+    for folder in ["known", "came"] {
+        std::fs::create_dir(root.join(folder)).unwrap();
+    }
+    let away = TempDir::new_in(inbox.path().parent().unwrap()).unwrap();
+    std::fs::rename(root.join("came"), away.path().join("came")).unwrap();
+    std::fs::write(away.path().join("came").join("inside.md"), "theirs").unwrap();
+    std::fs::write(root.join("old.md"), "old").unwrap();
+    let mut events = InboxEvents::new(root.clone(), create_ignore_set());
+    let hear_of = |events: &mut InboxEvents, names: &[&str]| {
+        for name in names {
+            events.report(&root.join(name), Instant::now());
+        }
+        events.settled()
+    };
+
+    std::fs::write(root.join("new.md"), "new").unwrap();
+    std::fs::write(root.join("photo.bin"), [0u8, 159, 146, 150]).unwrap();
+    std::fs::write(root.join("known").join("later.md"), "new").unwrap();
+    std::fs::rename(away.path().join("came"), root.join("came")).unwrap();
+    // The platform names a folder that came and none of its files, and Windows
+    // names one for a file in it that has an event of its own.
+    let named = ["new.md", "photo.bin", "came", "known"];
+    assert_eq!(
+        hear_of(&mut events, &named),
+        files(&["old.md", "new.md", "photo.bin", "came/inside.md"])
+    );
+
+    std::fs::remove_file(root.join("new.md")).unwrap();
+    std::fs::remove_dir_all(root.join("came")).unwrap();
+    assert_eq!(
+        hear_of(&mut events, &["new.md", "came"]),
+        files(&["old.md", "photo.bin"]),
+        "what is put there next is new"
+    );
+}
+
+#[test]
+fn a_watch_that_stops_judges_what_it_was_handed_first() {
+    let inbox = TempDir::new().unwrap();
+    let root = canonicalize_root(inbox.path()).unwrap();
+    let bus = Arc::new(EventBus::new());
+    let watch = start_inbox_watcher(bus, root.clone(), create_ignore_set()).expect("watch");
+    let handed: Vec<PathBuf> = (0..20)
+        .map(|at| root.join(format!("report-{at}.md")))
+        .collect();
+    for file in &handed {
+        std::fs::write(file, "# finished").unwrap();
+        watch.deliver(std::slice::from_ref(file)).expect("it runs");
+    }
+
+    let judged = watch.stop().expect("its thread ended").settled();
+
+    assert_eq!(judged.len(), handed.len(), "{judged:?}");
 }
 
 #[test]

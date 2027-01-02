@@ -51,6 +51,12 @@ pub enum DictationError {
         /// The configured model.
         model: String,
     },
+    /// `host` answered 404 without naming the model, so nothing at the base URL
+    /// transcribes.
+    EndpointNotFound {
+        /// The endpoint host.
+        host: String,
+    },
     /// `host` answered 429 after the retry.
     RateLimited {
         /// The endpoint host.
@@ -64,7 +70,7 @@ pub enum DictationError {
         /// The HTTP status.
         status: u16,
     },
-    /// `host` answered 400 or 422.
+    /// `host` answered 400 or 422, or 429 for an account out of credit.
     Refused {
         /// The endpoint host.
         host: String,
@@ -128,6 +134,8 @@ pub enum DictationErrorCode {
     Unauthorized,
     /// [`DictationError::ModelNotFound`].
     ModelNotFound,
+    /// [`DictationError::EndpointNotFound`].
+    EndpointNotFound,
     /// [`DictationError::RateLimited`].
     RateLimited,
     /// [`DictationError::Server`].
@@ -186,6 +194,7 @@ impl DictationError {
             Self::KeyShared => DictationErrorCode::KeyShared,
             Self::Unauthorized { .. } => DictationErrorCode::Unauthorized,
             Self::ModelNotFound { .. } => DictationErrorCode::ModelNotFound,
+            Self::EndpointNotFound { .. } => DictationErrorCode::EndpointNotFound,
             Self::RateLimited { .. } => DictationErrorCode::RateLimited,
             Self::Server { .. } => DictationErrorCode::Server,
             Self::Refused { .. } => DictationErrorCode::Refused,
@@ -226,6 +235,9 @@ impl DictationError {
             Self::KeyShared => "This key belongs to the AI connection. Change it on the Chat or Rewrite page.".to_string(),
             Self::Unauthorized { host } => format!("{host} rejected the API key."),
             Self::ModelNotFound { host, model } => format!("{host} has no model named {model}."),
+            Self::EndpointNotFound { host } => {
+                format!("{host} has no transcription service at this base URL.")
+            }
             Self::RateLimited { host } => {
                 format!("{host} is limiting requests. Try again in a minute.")
             }
@@ -257,6 +269,7 @@ impl DictationError {
             | Self::ConsentRequired { .. }
             | Self::Unauthorized { .. }
             | Self::ModelNotFound { .. }
+            | Self::EndpointNotFound { .. }
             | Self::EndpointNotAllowed
             | Self::ModelRequired
             | Self::UnsupportedOs
@@ -295,6 +308,7 @@ impl DictationError {
             | Self::KeyRequired { host }
             | Self::Unauthorized { host }
             | Self::ModelNotFound { host, .. }
+            | Self::EndpointNotFound { host }
             | Self::RateLimited { host }
             | Self::Server { host, .. }
             | Self::Refused { host, .. }

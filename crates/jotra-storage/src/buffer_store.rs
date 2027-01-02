@@ -1,18 +1,23 @@
 use std::borrow::Cow;
-use std::collections::HashSet;
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::SystemTime;
 
 use jotra_core::file_ops::{FileOpenMode, THRESHOLD_NORMAL_BYTES};
 
 use chrono::{DateTime, Utc};
 use jotra_core::buffer::document::{BufferDocument, BufferStatus, ViewFeature};
 use jotra_core::hash::{digest_from_hex, digest_hex, Sha256Digest};
+use jotra_core::notes::containment::lookup;
 use jotra_core::notes::guard::{is_not_downloaded, DiskState};
 use jotra_core::notes::line_ending::LineEnding;
+use jotra_core::notes::links::name_key;
 use jotra_core::notes::WriteOrigin;
 use jotra_core::preview::scripts::{opt_in_carries_over_write, opt_in_standing, OptInStanding};
-use jotra_core::text_encoding::{OwnedText, TextEncoding};
+use jotra_core::recovery::UnsavedText;
+use jotra_core::text_encoding::{KnownEncoding, OwnedText, TextEncoding};
 use rusqlite::Connection;
 use tracing::{info, warn};
 
@@ -24,7 +29,7 @@ use crate::guarded::{
 };
 use crate::maintenance::{self, DatabaseStats, MaintenanceOutcome};
 use crate::note_history::NoteHistoryStore;
-use crate::notes_index;
+use crate::notes_index::{self, NoteToIndex};
 use crate::paths::file_name_only;
 use crate::recovery::dirty_shutdown::check_dirty_shutdown;
 use crate::recovery::journal::{text_hash, JournalRead, UnsavedJournal};
@@ -82,6 +87,15 @@ impl RecoveredText {
     }
 }
 
+/// Why a tab was handed the text it is not known to hold yet.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Handed {
+    /// The text is back in the tab that typed it.
+    Back,
+    /// The text is offered to the person ([`UnsavedText::offered`]).
+    AsAnOffer,
+}
+
 /// Persistence facade over note metadata and the files the notes live in.
 ///
 /// The store owns a SQLite connection plus the retired mirror directory.
@@ -128,6 +142,21 @@ pub struct BufferStore {
     /// Each note's text this session wrote beside the note as a dated copy,
     /// as `(note id, text hash)` ([`Self::remember_text_written_beside`]).
     texts_written_beside: HashSet<(String, String)>,
+    /// The hash of the text of each note the person last had copied to another
+    /// file this session ([`Self::remember_copied_text`]).
+    copied_texts: HashMap<String, String>,
+    /// How often the editor handed over or dropped the text of each note's tab
+    /// this session ([`Self::handovers`]).
+    handovers: HashMap<String, u64>,
+    /// The notes whose tab was handed text it is not known to hold yet
+    /// ([`Self::hand_back_unsaved_text`], [`Self::offer_unsaved_text`]).
+    handed_back: RefCell<HashMap<String, Handed>>,
+    /// The digest of the bytes each note's tab was last read from or written
+    /// as this session, which its unsaved text is typed over.
+    tab_bytes: RefCell<HashMap<String, Sha256Digest>>,
+    /// What tells each note's encoding beside its row
+    /// ([`Self::encoding_evidence`]).
+    encoding_record: Arc<EncodingRecord>,
     /// Whether a thread panicked while it held this store
     /// ([`Self::mark_held_through_a_panic`]).
     held_through_a_panic: bool,
@@ -145,6 +174,11 @@ impl BufferStore {
             notes_index: None,
             session_marked_running: false,
             texts_written_beside: HashSet::new(),
+            copied_texts: HashMap::new(),
+            handovers: HashMap::new(),
+            handed_back: RefCell::default(),
+            tab_bytes: RefCell::default(),
+            encoding_record: Arc::default(),
             held_through_a_panic: false,
         }
     }
@@ -171,6 +205,12 @@ impl BufferStore {
     /// folder. Set once, at startup, from the resolved notes folder.
     pub fn set_notes_root(&mut self, root: PathBuf) {
         self.notes_root = Some(root);
+    }
+
+    /// The folder whose files this store keeps in the notes index, `None` for
+    /// a store that was named none.
+    pub fn notes_root(&self) -> Option<&Path> {
+        self.notes_root.as_deref()
     }
 
     /// Names the store that keeps what a note used to hold (spec H1).
@@ -281,6 +321,7 @@ impl BufferStore {
     pub fn restore(&self, id: &str) -> StorageResult<()> {
         if queries::get_buffer(&self.conn, id)?.status == BufferStatus::History {
             UnsavedJournal::new(&self.conn).release(id)?;
+            self.handed_back.borrow_mut().remove(id);
             queries::restore_buffer(&self.conn, id)?;
             return queries::place_tab_last(&self.conn, id);
         }
@@ -305,7 +346,10 @@ impl BufferStore {
         if mirror.exists() {
             let _ = std::fs::remove_file(&mirror);
         }
-        queries::delete_buffer(&self.conn, id)
+        queries::delete_buffer(&self.conn, id)?;
+        self.encoding_record.notes().remove(id);
+        self.tab_bytes.borrow_mut().remove(id);
+        Ok(())
     }
 
     /// Deletes every buffer listed in `ids` as a single all-or-nothing
@@ -333,6 +377,12 @@ impl BufferStore {
             queries::delete_buffer(&tx, id)?;
         }
         tx.commit()?;
+        self.encoding_record
+            .notes()
+            .retain(|id, _| !ids.contains(id));
+        self.tab_bytes
+            .borrow_mut()
+            .retain(|id, _| !ids.contains(id));
         for file_path in &files {
             if file_path.exists() {
                 let _ = std::fs::remove_file(file_path);
@@ -341,7 +391,8 @@ impl BufferStore {
         Ok(())
     }
 
-    /// Returns every buffer in the given status, ordered by tab position.
+    /// Returns every buffer in the given status: open ones as their tabs stand,
+    /// closed ones starting at the one closed last.
     pub fn list_by_status(&self, status: BufferStatus) -> StorageResult<Vec<BufferDocument>> {
         let status_str = match status {
             BufferStatus::Active => "active",
@@ -366,8 +417,13 @@ impl BufferStore {
     /// A read-only row indexes nothing: search is over what the user wrote, and
     /// neither a hex view nor a document Jotra generated is that. Neither file
     /// is read ([`Self::reindex_target`]).
+    ///
+    /// Asks the disk and reads the file, so this is for a caller nobody waits
+    /// for the store behind. The app takes the steps apart
+    /// ([`Self::reindex_with`]).
     pub fn reindex_buffer(&self, id: &str) -> StorageResult<()> {
-        self.reindex_buffer_reading(id, read_indexable_text)
+        let evidence = self.encoding_evidence(id);
+        self.reindex_buffer_reading(id, |doc| read_indexable_text(doc, evidence))
     }
 
     /// [`Self::reindex_buffer`], reading the file with `read`.
@@ -379,93 +435,77 @@ impl BufferStore {
         let Some(doc) = self.reindex_target(id)? else {
             return Ok(());
         };
-        let content = read(&doc);
-        self.reindex_with(&doc, &content)
-    }
-
-    /// The row a reindex of `id` reads the file of, or `None` when the index
-    /// takes nothing from that file: a read-only row, one over
-    /// [`THRESHOLD_NORMAL_BYTES`], one with no file, and one outside the notes
-    /// folder. The caller reads nothing for `None`, so a 300 MB log is never
-    /// read to find out it is not indexed.
-    ///
-    /// The split lets a caller read the file without holding the store
-    /// (ADR-047): the row here, [`read_indexable_text`] outside, and
-    /// [`Self::reindex_with`] back under the store.
-    pub fn reindex_target(&self, id: &str) -> StorageResult<Option<BufferDocument>> {
-        let doc = queries::get_buffer(&self.conn, id)?;
-        Ok(self.takes_text_of(&doc).then_some(doc))
-    }
-
-    /// Records `content`, read from `doc`'s file, in the notes index
-    /// ([`Self::reindex_target`]).
-    pub fn reindex_with(&self, doc: &BufferDocument, content: &str) -> StorageResult<()> {
-        self.index_note(doc, content)
-    }
-
-    /// Whether the notes index holds the text of `doc`'s file.
-    fn takes_text_of(&self, doc: &BufferDocument) -> bool {
-        holds_text(doc)
-            && doc
-                .source_path
-                .as_deref()
-                .is_some_and(|path| self.holds_as_note(Path::new(path)))
-    }
-
-    /// Records `doc`'s file in the notes index, when the row is one the index
-    /// holds.
-    ///
-    /// A row is indexed when it has a file, that file is inside the notes
-    /// folder under no name the walk of that folder skips
-    /// ([`notes_index::notes_walk_skips`]), it is not read-only, and it opens
-    /// with the full feature set. A read-only row is a hex view or a document
-    /// Jotra generated; a large or binary file is not text to search. Nothing
-    /// here is fatal to a save: the bytes are already durable, and a file whose
-    /// metadata cannot be read is picked up by the next reconcile.
-    ///
-    /// The store is held, so this never waits for the index's writer: when it
-    /// is busy, the write is left for it
-    /// ([`notes_index::NotesIndexStore::upsert_or_defer`]).
-    fn index_note(&self, doc: &BufferDocument, content: &str) -> StorageResult<()> {
-        if doc.read_only || doc.size_bytes > THRESHOLD_NORMAL_BYTES {
-            return Ok(());
-        }
-        let Some(source_path) = doc.source_path.as_deref() else {
+        let Some(file) = self.note_to_index(&doc) else {
             return Ok(());
         };
-        let path = Path::new(source_path);
-        if !self.holds_as_note(path) {
+        let content = read(&doc);
+        self.reindex_with(&doc, &file, &content)
+    }
+
+    /// The row a reindex of `id` reads the file of, or `None` when the row
+    /// says by itself that the index takes nothing from that file: a read-only
+    /// row, one over [`THRESHOLD_NORMAL_BYTES`], one with no file, and any row
+    /// of a store with no notes folder. The caller reads nothing for `None`,
+    /// so a 300 MB log is never read to find out it is not indexed.
+    ///
+    /// Nothing is asked of the disk, so a caller lets the store go for the
+    /// rest (ADR-047): the row here, [`notes_index::note_to_index`] and
+    /// [`read_indexable_text`] outside, and [`Self::reindex_with`] back under
+    /// the store.
+    pub fn reindex_target(&self, id: &str) -> StorageResult<Option<BufferDocument>> {
+        let doc = queries::get_buffer(&self.conn, id)?;
+        Ok(self.may_index(&doc).then_some(doc))
+    }
+
+    /// Records `content`, the text of `doc`'s file, in the notes index under
+    /// what `file` says of it ([`notes_index::note_to_index`]).
+    ///
+    /// Records nothing for a row the index takes no text of
+    /// ([`Self::reindex_target`]), nor for a file looked up in a folder that is
+    /// not the notes folder any more. The store is held, so this asks the disk
+    /// nothing and never waits for the index's writer: when that is busy, the
+    /// write is left for it ([`notes_index::NotesIndexStore::upsert_or_defer`]).
+    pub fn reindex_with(
+        &self,
+        doc: &BufferDocument,
+        file: &NoteToIndex,
+        content: &str,
+    ) -> StorageResult<()> {
+        if !self.may_index(doc) {
             return Ok(());
         }
-        let Some(note) = notes_index::IndexedNote::from_file(path) else {
+        let Some(note) = self.notes_root().and_then(|root| file.note_in(root)) else {
             return Ok(());
         };
         match &self.notes_index {
-            Some(index) => index.upsert_or_defer(&note, content),
-            None => notes_index::NotesIndex::new(&self.conn).upsert(&note, content),
+            Some(index) => index.upsert_or_defer(note, content),
+            None => notes_index::NotesIndex::new(&self.conn).upsert(note, content),
         }
     }
 
-    fn holds_as_note(&self, path: &Path) -> bool {
-        self.is_within_notes(path)
-            && self
-                .notes_root
-                .as_deref()
-                .is_some_and(|root| !notes_index::notes_walk_skips(root, path))
+    /// Whether the index can take the text of `doc`'s file, as far as the row
+    /// says.
+    fn may_index(&self, doc: &BufferDocument) -> bool {
+        self.notes_root.is_some() && doc.source_path.is_some() && holds_text(doc)
     }
 
-    /// Whether `path` is inside the folder the notes index holds. Both sides
-    /// go through [`notes_index::index_key`], so one file has one spelling on
-    /// either side of the comparison.
-    fn is_within_notes(&self, path: &Path) -> bool {
-        let Some(root) = self.notes_root.as_deref() else {
-            return false;
-        };
-        let root_key = notes_index::index_key(root);
-        let path_key = notes_index::index_key(path);
-        path_key
-            .strip_prefix(&root_key)
-            .is_some_and(|rest| rest.starts_with(['/', '\\']))
+    /// Records `doc`'s file in the notes index with `content` as its text, when
+    /// the index takes it: the two steps of [`Self::reindex_with`] in one, for
+    /// a caller nobody waits for the store behind. A file the disk does not
+    /// describe is left for the next walk.
+    fn index_note(&self, doc: &BufferDocument, content: &str) -> StorageResult<()> {
+        if !self.may_index(doc) {
+            return Ok(());
+        }
+        match self.note_to_index(doc) {
+            Some(file) => self.reindex_with(doc, &file, content),
+            None => Ok(()),
+        }
+    }
+
+    /// [`notes_index::note_to_index`] of `doc`'s file in this store's folder.
+    fn note_to_index(&self, doc: &BufferDocument) -> Option<NoteToIndex> {
+        notes_index::note_to_index(self.notes_root()?, Path::new(doc.source_path.as_deref()?))
     }
 
     /// Reads a note's text from its file ([`Self::read_text`] without the
@@ -536,10 +576,8 @@ impl BufferStore {
     /// file is indexed under the new one. Jotra's own rename is stamped into the
     /// watcher's ignore set, so the notes watcher will not do this for it.
     ///
-    /// `text` is what the index records for the file, read before the store
-    /// was taken ([`indexable_text_of`], [`indexable_text_at`]); nothing is
-    /// read here. It is unused for a row the index holds no text of, and for a
-    /// file that keeps its path, whose entry the index already holds.
+    /// Asks the disk about both paths, so this is for a caller nobody waits for
+    /// the store behind. [`Self::move_to_file`] is handed the answers.
     pub fn rename_to_file(
         &self,
         id: &str,
@@ -547,36 +585,58 @@ impl BufferStore {
         title: &str,
         text: &str,
     ) -> StorageResult<()> {
+        let old_path = queries::get_buffer(&self.conn, id)?.source_path;
+        let moved = match self.notes_root() {
+            Some(root) => MovedFile::between(
+                root,
+                old_path.as_deref().map(Path::new),
+                Path::new(source_path),
+            ),
+            None => MovedFile::default(),
+        };
+        self.move_to_file(id, source_path, title, &moved, text)
+    }
+
+    /// [`Self::rename_to_file`] with what the index needs to know of the two
+    /// paths in `moved`, so nothing is asked of the disk here.
+    ///
+    /// `text` is what the index records for the file, read before the store
+    /// was taken too ([`indexable_text_of`], [`indexable_text_at`]). Neither is
+    /// used for a file that keeps its path, whose entry the index already
+    /// holds.
+    pub fn move_to_file(
+        &self,
+        id: &str,
+        source_path: &str,
+        title: &str,
+        moved: &MovedFile,
+        text: &str,
+    ) -> StorageResult<()> {
         let doc = queries::get_buffer(&self.conn, id)?;
-        let old_path = doc.source_path.clone();
-        let renamed = BufferDocument {
-            source_path: Some(source_path.to_string()),
-            ..doc
-        };
-        let content = match self.takes_text_of(&renamed) {
-            true => text,
-            false => "",
-        };
+        let stays = doc.source_path.as_deref() == Some(source_path);
 
         let tx = self.conn.unchecked_transaction()?;
         queries::update_source_path(&tx, id, source_path)?;
         queries::rename_buffer(&tx, id, title)?;
         tx.commit()?;
-        if old_path.as_deref() == Some(source_path) {
+        if stays {
             return Ok(());
         }
 
-        if let Some(old_path) = old_path {
-            let old = Path::new(&old_path);
-            if self.is_within_notes(old) {
-                match &self.notes_index {
-                    Some(index) => index.forget_path_or_defer(old)?,
-                    None => notes_index::NotesIndex::new(&self.conn)
-                        .remove(&notes_index::index_key(old))?,
-                }
+        if let Some(key) = moved.left.as_deref() {
+            match &self.notes_index {
+                Some(index) => index.forget_key_or_defer(key)?,
+                None => notes_index::NotesIndex::new(&self.conn).remove(key)?,
             }
         }
-        self.index_note(&renamed, content)
+        let renamed = BufferDocument {
+            source_path: Some(source_path.to_string()),
+            ..doc
+        };
+        match &moved.now {
+            Some(file) => self.reindex_with(&renamed, file, text),
+            None => Ok(()),
+        }
     }
 
     /// Keeps the open tabs in the order `ids` gives, all or none.
@@ -613,34 +673,71 @@ impl BufferStore {
     /// Finds an active note that has not reached a file yet, suitable for
     /// reuse instead of minting a second one.
     ///
-    /// A note acquires its file on the first keystroke (ADR-028 §2), so
-    /// "has no file" is exactly "holds nothing the user typed" and needs no
-    /// disk read. Callers must still flush any pending frontend autosave
-    /// first: the file is attached by that save, so an unflushed keystroke
-    /// leaves the row looking reusable.
+    /// A note acquires its file on the first keystroke (ADR-028 §2), so a note
+    /// with none holds nothing the user typed, apart from text kept elsewhere
+    /// ([`Self::empty_scratch`]). Callers must still flush any pending frontend
+    /// autosave first: the file is attached by that save, so an unflushed
+    /// keystroke leaves the row looking reusable.
     pub fn find_empty_scratch_active(&self) -> StorageResult<Option<BufferDocument>> {
-        Ok(queries::list_unsaved_notes(&self.conn)?
+        Ok(self
+            .empty_scratch()?
             .into_iter()
             .find(|doc| doc.status == BufferStatus::Active))
     }
 
-    /// Deletes every note that never reached a file, regardless of status,
-    /// removing its row and its FTS entry. Returns the number reclaimed.
+    /// The notes that hold no text, whatever their status: they have no file,
+    /// the journal has nothing of theirs ([`queries::list_unsaved_notes`]), and
+    /// neither has a copy the notes migration could not write anywhere else. A
+    /// copy the system will not describe may hold some.
+    fn empty_scratch(&self) -> StorageResult<Vec<BufferDocument>> {
+        let has_text_in_a_copy = |doc: &BufferDocument| {
+            let copy = std::fs::metadata(self.buffers_dir.join(&doc.filename));
+            match copy {
+                Ok(copy) => copy.is_file() && copy.len() > 0,
+                Err(error) => error.kind() != std::io::ErrorKind::NotFound,
+            }
+        };
+        let mut notes = queries::list_unsaved_notes(&self.conn)?;
+        notes.retain(|doc| !has_text_in_a_copy(doc));
+        Ok(notes)
+    }
+
+    /// Deletes every note that never reached a file and holds no text
+    /// ([`Self::empty_scratch`]), regardless of status, removing its row and
+    /// its FTS entry. Returns the number reclaimed.
     ///
     /// Run once at startup to clear accumulated empty rows. Safe only when no
     /// note has unflushed content (true at launch), and only after the notes
     /// migration has run: a row it wrote into the archive keeps a `NULL`
-    /// `source_path` and is excluded by its `migrated_path`. A note whose text
-    /// is in the unsaved-text journal is not empty and is kept
-    /// ([`queries::list_unsaved_notes`]).
+    /// `source_path` and is excluded by its `migrated_path`, and one it could
+    /// not write keeps its text in its copy, which a later launch writes.
     pub fn reclaim_empty_scratch(&self) -> StorageResult<usize> {
-        let candidates = queries::list_unsaved_notes(&self.conn)?;
+        let candidates = self.empty_scratch()?;
         let mut reclaimed = 0;
         for doc in candidates {
             self.delete(&doc.id)?;
             reclaimed += 1;
         }
         Ok(reclaimed)
+    }
+
+    /// The names of the files the rows put in `folder`, open and closed, as
+    /// they are written: whether anything is at them is not asked. A first save
+    /// takes its name here before its file is made, so this is what keeps a
+    /// second one from taking it too.
+    pub fn file_names_in(&self, folder: &Path) -> StorageResult<HashSet<String>> {
+        let folder = name_key(&folder.to_string_lossy());
+        let paths = queries::list_source_paths(&self.conn)?;
+        Ok(paths
+            .iter()
+            .map(|(_, path)| Path::new(path))
+            .filter(|path| {
+                path.parent()
+                    .is_some_and(|parent| name_key(&parent.to_string_lossy()) == folder)
+            })
+            .filter_map(Path::file_name)
+            .map(|name| name.to_string_lossy().into_owned())
+            .collect())
     }
 
     /// Attaches a file to a note that had none, and stamps `updated_at`.
@@ -672,13 +769,14 @@ impl BufferStore {
     ///
     /// Nothing changes when something is at the path or the row names another
     /// one. A path the filesystem will not describe counts as having nothing
-    /// at it, which is how the relaunch reads a row's path too.
+    /// at it, which is how the relaunch reads a row's path too. That is asked
+    /// here, so this is for a caller nobody waits for the store behind.
     pub fn detach_source_path_with_no_file(
         &self,
         id: &str,
         source_path: &str,
     ) -> StorageResult<bool> {
-        if std::fs::symlink_metadata(source_path).is_ok() {
+        if lookup::symlink_metadata(Path::new(source_path)).is_ok() {
             return Ok(false);
         }
         queries::clear_source_path(&self.conn, id, source_path)
@@ -687,10 +785,11 @@ impl BufferStore {
     /// Takes back a file [`Self::attach_source_path`] gave a note, whether or
     /// not something is at it, and answers whether it did.
     ///
-    /// For a write to a place the person chose for a note with no file: the
-    /// note had none before, so a write that did not land leaves it with none,
-    /// even when a file the person meant to replace is still at the path.
-    /// Nothing changes when the row names another path.
+    /// For a caller that knows the path is not the note's: a write to a place
+    /// the person chose for a note with no file, which leaves it with none when
+    /// it does not land, even with a file the person meant to replace still
+    /// there, and a first save whose path another file took. Nothing changes
+    /// when the row names another path.
     pub fn detach_source_path(&self, id: &str, source_path: &str) -> StorageResult<bool> {
         queries::clear_source_path(&self.conn, id, source_path)
     }
@@ -707,6 +806,11 @@ impl BufferStore {
     /// `content`, and it is the only copy of it (ADR-028 section 1). A file
     /// outside the notes folder, over [`THRESHOLD_NORMAL_BYTES`], or read-only
     /// is not indexed.
+    ///
+    /// Asks the disk about the file, so this is for a caller nobody waits for
+    /// the store behind. An open of the app's inserts the row
+    /// ([`Self::open_from_path_unindexed`]) and records what it looked up
+    /// before ([`Self::reindex_with`]).
     pub fn open_from_path(&self, doc: &BufferDocument, content: &str) -> StorageResult<()> {
         self.insert(doc)?;
         self.index_note(doc, content)
@@ -871,11 +975,8 @@ impl BufferStore {
         // change. Text the encoding cannot hold is refused here, before the
         // guard reads anything (ADR-049).
         let content = doc.line_ending.apply(content);
-        let bytes = match encoding
-            .or(doc.encoding)
-            .unwrap_or_else(TextEncoding::utf8)
-            .encode(&content)?
-        {
+        let encoding = encoding.or(doc.encoding).unwrap_or_else(TextEncoding::utf8);
+        let bytes = match encoding.encode(&content)? {
             Cow::Owned(bytes) => Cow::Owned(bytes),
             // Text that is already its file's bytes is written as it is, so a
             // file in the large tiers is not held twice.
@@ -887,7 +988,9 @@ impl BufferStore {
         Ok(SourceWrite {
             target: PathBuf::from(source_path),
             bytes,
+            encoding,
             doc,
+            only_a_new_file: false,
             history: self.history.clone(),
             write_lock: self.write_lock.clone(),
         })
@@ -899,6 +1002,7 @@ impl BufferStore {
     /// and the editor's tiers read, so a note that grew past the normal tier
     /// stops being indexed whole at its next save.
     pub fn settle_source_write(&self, id: &str, outcome: &WriteOutcome) -> StorageResult<()> {
+        self.remember_tab_bytes(id, outcome.disk_state.hash);
         self.settle_preview_scripts(id, outcome);
         queries::update_size_and_timestamp(&self.conn, id, outcome.disk_state.size)
     }
@@ -943,6 +1047,9 @@ impl BufferStore {
     /// reindexes what it restored through the ordinary path, and a note whose
     /// text was set aside has not changed.
     ///
+    /// The launch takes the steps apart, so a file that does not answer keeps a
+    /// thread of its own and not the launch ([`Self::plan_recovered_write`]).
+    ///
     /// # Errors
     ///
     /// [`StorageError::Consistency`] for a read-only row or one with no file,
@@ -954,128 +1061,47 @@ impl BufferStore {
         before_write: BeforeWrite<'_>,
         dataless: DatalessProbe<'_>,
     ) -> StorageResult<RecoveredText> {
+        let landed = self
+            .plan_recovered_write(id, content)?
+            .land(before_write, dataless)?;
+        self.settle_recovered_write(id, &landed);
+        Ok(landed.text)
+    }
+
+    /// [`Self::restore_recovered_content`] up to the file: which one it is and
+    /// how its text is written, read off the row. Asks the disk nothing;
+    /// [`RecoveredWrite::land`] does the rest without the store, and
+    /// [`Self::settle_recovered_write`] follows it.
+    ///
+    /// # Errors
+    ///
+    /// [`StorageError::Consistency`] for a read-only row or one with no file.
+    pub fn plan_recovered_write(&self, id: &str, content: &str) -> StorageResult<RecoveredWrite> {
         let doc = queries::get_buffer(&self.conn, id)?;
         if doc.read_only {
             return Err(StorageError::Consistency {
                 message: format!("file {id} is read-only and cannot be saved"),
             });
         }
-        let source_path = doc
-            .source_path
-            .as_ref()
-            .ok_or_else(|| StorageError::Consistency {
-                message: format!("file {id} has no file to save into"),
-            })?
-            .clone();
-        let path = Path::new(&source_path);
+        let source_path = doc.source_path.ok_or_else(|| StorageError::Consistency {
+            message: format!("file {id} has no file to save into"),
+        })?;
+        Ok(RecoveredWrite {
+            target: PathBuf::from(source_path),
+            kept: content.to_string(),
+            line_ending: doc.line_ending,
+            encoding: doc.encoding.unwrap_or_else(TextEncoding::utf8),
+            history: self.history.clone(),
+            write_lock: self.write_lock.clone(),
+        })
+    }
 
-        // The journal holds the editor's text, so the note's own ending goes
-        // back on before it is compared or written. An entry carried over
-        // from a 0.5 snapshot can instead hold the file's bytes as they were
-        // read, mixed endings and all, which re-encoding would settle onto
-        // their majority; so the text as kept is compared too, and a file
-        // holding either is one nothing happened to.
-        let encoded = doc.line_ending.apply(content);
-
-        let flags = match dataless {
-            Some(probe) => probe(path),
-            None => dataless_flags(path),
-        };
-        if is_not_downloaded(flags) {
-            let copy = write_recovered_copy(path, &encoded, chrono::Utc::now(), before_write)?;
-            warn!(
-                note = %file_name_only(&path.to_string_lossy()),
-                recovered = %file_name_only(&copy.to_string_lossy()),
-                "the file has not finished downloading; the recovered text was written beside it"
-            );
-            return Ok(RecoveredText::SetAside {
-                on_disk: None,
-                copy,
-            });
+    /// What follows a [`RecoveredWrite`] that landed: the preview-scripts
+    /// opt-in follows the bytes written or lapses.
+    pub fn settle_recovered_write(&self, id: &str, landed: &RecoveredLanding) {
+        if let Some(outcome) = &landed.written {
+            self.settle_preview_scripts(id, outcome);
         }
-
-        let measured = std::fs::metadata(path)
-            .ok()
-            .filter(|meta| meta.is_file())
-            .map(|meta| meta.len());
-        if measured.is_some_and(|size| !jotra_core::recovery::reads_file_to_restore(size)) {
-            let copy = write_recovered_copy(path, &encoded, chrono::Utc::now(), before_write)?;
-            warn!(
-                note = %file_name_only(&path.to_string_lossy()),
-                recovered = %file_name_only(&copy.to_string_lossy()),
-                "the file is over the size Jotra opens without asking; the recovered text was written beside it"
-            );
-            return Ok(RecoveredText::SetAside {
-                on_disk: None,
-                copy,
-            });
-        }
-
-        // The file's encoding cannot hold the text: it goes beside the note,
-        // as UTF-8 like every file Jotra creates, and the note is left as it
-        // is (ADR-049).
-        let file_bytes = match doc
-            .encoding
-            .unwrap_or_else(TextEncoding::utf8)
-            .encode(&encoded)
-        {
-            Ok(file_bytes) => file_bytes,
-            Err(lossy) => {
-                let on_disk = read_disk_state(path)?;
-                let copy = write_recovered_copy(path, &encoded, chrono::Utc::now(), before_write)?;
-                warn!(
-                    note = %path.display(),
-                    recovered = %copy.display(),
-                    error = %lossy,
-                    "the file's encoding cannot hold the recovered text; it was written beside it"
-                );
-                return Ok(RecoveredText::SetAside { on_disk, copy });
-            }
-        };
-        let incoming = jotra_core::hash::sha256_bytes(&file_bytes);
-        let as_kept = jotra_core::hash::sha256_bytes(content.as_bytes());
-        let on_disk = read_disk_state(path)?;
-
-        if let Some(state) = on_disk {
-            if state.hash != incoming && state.hash != as_kept {
-                let copy = write_recovered_copy(path, &encoded, chrono::Utc::now(), before_write)?;
-                warn!(
-                    note = %file_name_only(&path.to_string_lossy()),
-                    recovered = %file_name_only(&copy.to_string_lossy()),
-                    "the file moved on while Jotra was down; the recovered text was written beside it"
-                );
-                return Ok(RecoveredText::SetAside {
-                    on_disk: Some(state),
-                    copy,
-                });
-            }
-            // The file already holds the recovered text, so there is nothing
-            // to restore. Writing it anyway would move the modification time
-            // and swap the inode for bytes that did not change, which a sync
-            // client reads as an edit and uploads. Same answer the save path
-            // gives.
-            return Ok(RecoveredText::Restored(state));
-        }
-
-        let keep = self.history.as_deref().map(crate::guarded::keep_versions);
-        let outcome = write_note_guarded(
-            GuardedWrite {
-                target: path,
-                bytes: &file_bytes,
-                last_known: None,
-                // The read above found no file at the path, so there is
-                // nothing for the guard to weigh the write against.
-                on_disk: DiskRead::Read(None),
-                dataless,
-                origin: WriteOrigin::Restore,
-                on_conflict: ConflictPolicy::RefuseOnly,
-                history: keep.as_ref().map(|hook| hook as &dyn Fn(WriteCapture<'_>)),
-                lock: self.write_lock.as_ref(),
-            },
-            before_write,
-        )?;
-        self.settle_preview_scripts(id, &outcome);
-        Ok(RecoveredText::Restored(outcome.disk_state))
     }
 
     /// Records the line ending read off the note's file.
@@ -1089,10 +1115,50 @@ impl BufferStore {
     }
 
     /// Records the text encoding the note's file is read and written in: the
-    /// one the open detected, the one Reopen with Encoding chose, or the byte
-    /// order mark another program added or took away (ADR-049).
+    /// one the open detected, the one Reopen with Encoding chose, or the one
+    /// another program saved it in since, its byte order mark included
+    /// (ADR-049).
     pub fn set_encoding(&self, id: &str, encoding: Option<TextEncoding>) -> StorageResult<()> {
         queries::update_encoding(&self.conn, id, encoding)
+    }
+
+    /// Remembers that the bytes whose SHA-256 is `digest`, which this session
+    /// read from note `id`'s file or wrote to it, are in `encoding`.
+    ///
+    /// The row's encoding gives way to a file that says it is in another
+    /// ([`TextEncoding::following`]), and the bytes the person chose an
+    /// encoding for, or a save wrote in one, can say so by chance. Told apart
+    /// by this, they are read in the one they are in. A caller that still holds
+    /// the bytes hands them over ([`Self::remember_known_encoding`]), and an
+    /// edit beside their characters is told apart too.
+    pub fn remember_encoding(&self, id: &str, digest: Sha256Digest, encoding: TextEncoding) {
+        self.remember_tab_bytes(id, digest);
+        self.remember_known_encoding(id, KnownEncoding::of_digest(digest, encoding));
+    }
+
+    /// Remembers that note `id`'s tab shows the bytes whose SHA-256 is
+    /// `digest`, which the text typed in it is typed over
+    /// ([`UnsavedText::typed_over`]).
+    fn remember_tab_bytes(&self, id: &str, digest: Sha256Digest) {
+        self.tab_bytes.borrow_mut().insert(id.to_string(), digest);
+    }
+
+    /// [`Self::remember_encoding`], for what is known of the bytes themselves.
+    pub fn remember_known_encoding(&self, id: &str, known: KnownEncoding) {
+        self.encoding_record
+            .notes()
+            .insert(id.to_string(), EncodingEvidence::Bytes(known));
+    }
+
+    /// What tells which encoding note `id`'s file is in, beside its row.
+    pub fn encoding_evidence(&self, id: &str) -> EncodingEvidence {
+        self.encoding_record.evidence(id)
+    }
+
+    /// The record [`Self::encoding_evidence`] answers from, for a reader that
+    /// cannot wait for whoever holds this store.
+    pub fn encoding_record(&self) -> Arc<EncodingRecord> {
+        Arc::clone(&self.encoding_record)
     }
 
     /// Records whether the note's file may be written back.
@@ -1222,8 +1288,21 @@ impl BufferStore {
     /// Records the size a stat measured for a buffer's file, so everything
     /// that reads its tier off the row (the editor, the index) sees the file
     /// as it is now. Leaves `updated_at` alone.
+    ///
+    /// The size the row had was the file's as Jotra last read or wrote it, so
+    /// another one says the file has changed since, which the row no longer
+    /// does ([`EncodingEvidence::Resized`]).
     pub fn record_size(&self, id: &str, size_bytes: u64) -> StorageResult<()> {
-        queries::update_size(&self.conn, id, size_bytes)
+        let resized =
+            queries::get_buffer(&self.conn, id).is_ok_and(|doc| doc.size_bytes != size_bytes);
+        queries::update_size(&self.conn, id, size_bytes)?;
+        if resized {
+            self.encoding_record
+                .notes()
+                .entry(id.to_string())
+                .or_insert(EncodingEvidence::Resized);
+        }
+        Ok(())
     }
 
     /// Records the language chosen for a buffer, or clears the choice with
@@ -1244,8 +1323,14 @@ impl BufferStore {
         queries::update_view_position(&self.conn, id, cursor_pos, scroll_pos)
     }
 
-    /// Keeps whether `feature` is on for a buffer's file (ADR-022).
-    pub fn set_view_choice(&self, id: &str, feature: ViewFeature, on: bool) -> StorageResult<()> {
+    /// Keeps whether `feature` is on for a buffer's file, or clears the choice
+    /// with `None` (ADR-022).
+    pub fn set_view_choice(
+        &self,
+        id: &str,
+        feature: ViewFeature,
+        on: Option<bool>,
+    ) -> StorageResult<()> {
         queries::update_view_choice(&self.conn, id, feature, on)
     }
 
@@ -1331,10 +1416,13 @@ impl BufferStore {
     /// until a save of that tab lands (ADR-044). It replaces the tab's earlier
     /// text and leaves released entries alone ([`UnsavedJournal`]).
     ///
-    /// The entry names the note's file as the row has it now. A read-only
-    /// note is skipped and `false` comes back: what its tab shows is not text
-    /// anybody typed, and the launch could not write it back anyway
-    /// ([`Self::restore_recovered_content`] refuses the row).
+    /// The entry names the note's file as the row has it now, and the bytes the
+    /// tab was last read from or written as. A read-only note is skipped and
+    /// `false` comes back: what its tab shows is not text anybody typed, and
+    /// the launch could not write it back anyway
+    /// ([`Self::restore_recovered_content`] refuses the row). Text handed back
+    /// to the tab is released first when `text` is not it
+    /// ([`Self::hand_back_unsaved_text`]).
     ///
     /// # Errors
     ///
@@ -1350,13 +1438,93 @@ impl BufferStore {
         if doc.read_only {
             return Ok(false);
         }
-        UnsavedJournal::new(&self.conn).record(
-            id,
-            doc.source_path.as_deref(),
-            text,
-            recorded_at,
-        )?;
+        self.settle_hand_back(id, Some(text))?;
+        let typed_over = match doc.source_path {
+            Some(_) => self.tab_bytes.borrow().get(id).copied(),
+            None => None,
+        };
+        let journal = UnsavedJournal::new(&self.conn);
+        let path = doc.source_path.as_deref();
+        journal.record_over(id, path, typed_over, text, recorded_at)?;
+        if let Some(copied) = self.copied_texts.get(id) {
+            if *copied == text_hash(text) {
+                journal.mark_offered(id, text)?;
+            }
+        }
         Ok(true)
+    }
+
+    /// [`Self::record_unsaved_text`] for text the editor hands over, which is
+    /// counted ([`Self::handovers`]).
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::record_unsaved_text`].
+    pub fn hand_over_unsaved_text(
+        &mut self,
+        id: &str,
+        text: &str,
+        recorded_at: DateTime<Utc>,
+    ) -> StorageResult<bool> {
+        let recorded = self.record_unsaved_text(id, text, recorded_at)?;
+        if recorded {
+            self.count_handover(id);
+        }
+        Ok(recorded)
+    }
+
+    /// Keeps `text` under `id`, an id of its own: what was typed in the tab of
+    /// note `note_id` before its file opened. The rest of that note's text is not
+    /// known yet, so it never stands for the note ([`UnsavedJournal::record_apart`]).
+    /// The tab of a new file has no row at first, and its text then names no file.
+    ///
+    /// # Errors
+    ///
+    /// [`StorageError::Consistency`] when a note has `id`, and
+    /// [`StorageError::Database`] when the entry cannot be written.
+    pub fn record_typed_ahead(
+        &self,
+        id: &str,
+        note_id: &str,
+        text: &str,
+        recorded_at: DateTime<Utc>,
+    ) -> StorageResult<()> {
+        let path = self.find(note_id)?.and_then(|doc| doc.source_path);
+        UnsavedJournal::new(&self.conn).record_apart(id, path.as_deref(), text, recorded_at)
+    }
+
+    /// [`Self::clear_unsaved_text`] for text the person chose to lose, which is
+    /// counted ([`Self::handovers`]).
+    pub fn discard_unsaved_text(&mut self, id: &str) -> StorageResult<bool> {
+        let cleared = self.clear_unsaved_text(id)?;
+        self.count_handover(id);
+        Ok(cleared)
+    }
+
+    /// How many times the editor handed over or dropped the text of note `id`'s
+    /// tab this session.
+    ///
+    /// A write reads it when it is asked for. One that ends to find it moved
+    /// carried text older than what the editor did since, so the journal is
+    /// not its to replace or to clear ([`Self::clear_unsaved_text_holding`],
+    /// ADR-044 §3).
+    pub fn handovers(&self, id: &str) -> u64 {
+        self.handovers.get(id).copied().unwrap_or(0)
+    }
+
+    fn count_handover(&mut self, id: &str) {
+        *self.handovers.entry(id.to_string()).or_insert(0) += 1;
+    }
+
+    /// Drops the entry of note `id`'s tab when it holds `text`, which is in a
+    /// file now, returning whether it did. An entry holding any other text
+    /// stays.
+    pub fn clear_unsaved_text_holding(&self, id: &str, text: &str) -> StorageResult<bool> {
+        let cleared = queries::clear_unsaved_text_holding(&self.conn, id, &text_hash(text))?;
+        if cleared {
+            self.handed_back.borrow_mut().remove(id);
+        }
+        Ok(cleared)
     }
 
     /// Remembers that a dated copy beside note `id` holds `text`, the text its
@@ -1378,9 +1546,25 @@ impl BufferStore {
             .contains(&(id.to_string(), text_hash(text)))
     }
 
+    /// Remembers that the person had `text`, which note `id`'s tab holds, copied to
+    /// another file. The note's own file can still lack it, so what the journal
+    /// keeps of it stays, now or when it is handed over later, and no launch opens
+    /// the closed tab again for it ([`UnsavedText::offered`]).
+    ///
+    /// # Errors
+    ///
+    /// [`StorageError::Database`] when the entry cannot be marked.
+    pub fn remember_copied_text(&mut self, id: &str, text: &str) -> StorageResult<()> {
+        self.copied_texts.insert(id.to_string(), text_hash(text));
+        UnsavedJournal::new(&self.conn).mark_offered(id, text)?;
+        Ok(())
+    }
+
     /// Drops the journal entry of note `id`'s tab, returning whether there was
-    /// one. Released entries stay for the launch.
+    /// one. Released entries stay for the launch, and so does text handed back
+    /// to the tab that it never held ([`Self::hand_back_unsaved_text`]).
     pub fn clear_unsaved_text(&self, id: &str) -> StorageResult<bool> {
+        self.settle_hand_back(id, None)?;
         UnsavedJournal::new(&self.conn).clear(id)
     }
 
@@ -1388,6 +1572,7 @@ impl BufferStore {
     /// launch's tabs come up showing their files, so no save of theirs
     /// carries any journaled text.
     pub fn release_unsaved_text(&self) -> StorageResult<usize> {
+        self.handed_back.borrow_mut().clear();
         UnsavedJournal::new(&self.conn).release_all()
     }
 
@@ -1403,6 +1588,98 @@ impl BufferStore {
         UnsavedJournal::new(&self.conn).give_to_tab(entry_id)
     }
 
+    /// [`Self::give_unsaved_text_to_tab`] for text a window is asked to put into
+    /// the tab, which has not shown it: that of a page loaded again, or of a tab
+    /// the person reopens.
+    ///
+    /// The tab holds the text once the window hands the same text over, or a
+    /// save carries it. Until then a save of the tab, and other text kept for
+    /// it, come from a tab that shows the file, so they release the entry
+    /// instead of clearing or replacing it, and the next launch has the text
+    /// (ADR-044 §3).
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::give_unsaved_text_to_tab`].
+    pub fn hand_back_unsaved_text(&self, entry: &UnsavedText) -> StorageResult<bool> {
+        self.hand_unsaved_text(entry, Handed::Back)
+    }
+
+    /// [`Self::hand_back_unsaved_text`] for text a launch hands to the tab. Once
+    /// the tab holds it, the person has been offered it
+    /// ([`UnsavedText::offered`]): a tab that never showed it is no offer.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::give_unsaved_text_to_tab`].
+    pub fn offer_unsaved_text(&self, entry: &UnsavedText) -> StorageResult<bool> {
+        self.hand_unsaved_text(entry, Handed::AsAnOffer)
+    }
+
+    fn hand_unsaved_text(&self, entry: &UnsavedText, handed: Handed) -> StorageResult<bool> {
+        let given = self.give_unsaved_text_to_tab(entry.entry_id)?;
+        if given {
+            // An offer no window has shown yet is still one when the next page
+            // is handed the same text.
+            self.handed_back
+                .borrow_mut()
+                .entry(entry.buffer_id.clone())
+                .or_insert(handed);
+        }
+        Ok(given)
+    }
+
+    /// Opens `tab`, a new note with no file, for the text of `entry`, which has no
+    /// note to go back to, and offers it there ([`Self::offer_unsaved_text`]).
+    /// Answers the note's row, or `None` when the entry is not in the journal any
+    /// more, and then opens nothing.
+    ///
+    /// The row and the text are the note's in one transaction, so no launch finds
+    /// an empty tab, or the text without one.
+    ///
+    /// # Errors
+    ///
+    /// [`StorageError::Database`] when a write fails, which leaves the entry as
+    /// it was.
+    pub fn open_tab_for_unsaved_text(
+        &self,
+        entry: &UnsavedText,
+        tab: &BufferDocument,
+    ) -> StorageResult<Option<BufferDocument>> {
+        let tx = self.conn.unchecked_transaction()?;
+        if !UnsavedJournal::new(&tx).give_to_new_note(entry.entry_id, &tab.id)? {
+            return Ok(None);
+        }
+        queries::insert_buffer(&tx, tab)?;
+        queries::place_tab_last(&tx, &tab.id)?;
+        let opened = queries::get_buffer(&tx, &tab.id)?;
+        tx.commit()?;
+        self.handed_back
+            .borrow_mut()
+            .insert(tab.id.clone(), Handed::AsAnOffer);
+        Ok(Some(opened))
+    }
+
+    /// Settles text handed to note `id`'s tab, now that the tab was seen to carry
+    /// `carried`: it is the tab's when that is the same text, and released when it
+    /// is not.
+    fn settle_hand_back(&self, id: &str, carried: Option<&str>) -> StorageResult<()> {
+        let Some(handed) = self.handed_back.borrow().get(id).copied() else {
+            return Ok(());
+        };
+        let journal = UnsavedJournal::new(&self.conn);
+        let is_held = match (carried, handed) {
+            (Some(text), Handed::AsAnOffer) => journal.mark_offered(id, text)?,
+            (Some(text), Handed::Back) => journal.tab_entry_holds(id, text)?,
+            (None, _) => false,
+        };
+        if !is_held {
+            journal.release(id)?;
+        }
+        self.handed_back.borrow_mut().remove(id);
+        Ok(())
+    }
+
     /// Drops journal entry `entry_id`, whose text the launch has put on disk,
     /// returning whether it was there.
     pub fn remove_unsaved_text_entry(&self, entry_id: i64) -> StorageResult<bool> {
@@ -1413,6 +1690,11 @@ impl BufferStore {
     /// left in the table and reported apart from the rest.
     pub fn unsaved_text(&self) -> StorageResult<JournalRead> {
         UnsavedJournal::new(&self.conn).read()
+    }
+
+    /// The newest text the journal holds for note `id`, of those that decode.
+    pub fn newest_unsaved_text(&self, id: &str) -> StorageResult<Option<UnsavedText>> {
+        UnsavedJournal::new(&self.conn).newest_of(id)
     }
 
     /// How many notes have an entry in the journal.
@@ -1457,9 +1739,11 @@ impl BufferStore {
     /// the stamp. The one comparison left that reads it is the carry-over of a
     /// 0.5 snapshot ([`jotra_core::recovery::resolve_recovery`]).
     ///
-    /// Hands back the state the file is now known to be in, which the caller
-    /// records for the write guard rather than hashing the same bytes twice.
-    /// `None` for a note with no file, which has nothing to be in sync with.
+    /// `read` is what the bytes say of the file, with the modification time
+    /// asked before them ([`ReadText::modified`]), and comes back as the state
+    /// the file is now known to be in, which the caller records for the write
+    /// guard. `None` for a note with no file, which has nothing to be in sync
+    /// with.
     ///
     /// # Errors
     ///
@@ -1467,21 +1751,12 @@ impl BufferStore {
     pub fn note_synced_from_disk(
         &self,
         id: &str,
-        hash: jotra_core::hash::Sha256Digest,
-        len: u64,
+        read: DiskState,
     ) -> StorageResult<Option<DiskState>> {
         let doc = queries::get_buffer(&self.conn, id)?;
-        queries::update_size_and_timestamp(&self.conn, id, len)?;
-        let Some(path) = doc.source_path.as_deref() else {
-            return Ok(None);
-        };
-        Ok(Some(DiskState {
-            hash,
-            size: len,
-            mtime: std::fs::metadata(path)
-                .ok()
-                .and_then(|meta| meta.modified().ok()),
-        }))
+        self.remember_tab_bytes(id, read.hash);
+        queries::update_size_and_timestamp(&self.conn, id, read.size)?;
+        Ok(doc.source_path.map(|_| read))
     }
 }
 
@@ -1499,7 +1774,7 @@ impl BufferStore {
 #[cfg(target_os = "macos")]
 pub fn dataless_flags(path: &Path) -> Option<u32> {
     use std::os::macos::fs::MetadataExt;
-    std::fs::metadata(path).ok().map(|m| m.st_flags())
+    lookup::metadata(path).ok().map(|m| m.st_flags())
 }
 
 /// [`dataless_flags`] on a platform with no such flag.
@@ -1513,7 +1788,9 @@ pub fn dataless_flags(_path: &Path) -> Option<u32> {
 pub struct SourceWrite<'a> {
     target: PathBuf,
     bytes: Cow<'a, [u8]>,
+    encoding: TextEncoding,
     doc: BufferDocument,
+    only_a_new_file: bool,
     history: Option<Arc<NoteHistoryStore>>,
     write_lock: Option<WriteLock>,
 }
@@ -1524,6 +1801,26 @@ impl SourceWrite<'_> {
         &self.doc
     }
 
+    /// The encoding the planned bytes are in.
+    pub fn encoding(&self) -> TextEncoding {
+        self.encoding
+    }
+
+    /// The bytes the file holds once the write has landed.
+    pub fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    /// The same write for a path Jotra named for the file it makes there, so
+    /// one that is there already belongs to somebody else: it is left alone,
+    /// and no copy is set beside it, since the caller names the file again.
+    pub fn into_new_file(self) -> Self {
+        Self {
+            only_a_new_file: true,
+            ..self
+        }
+    }
+
     /// Writes the planned bytes unless that would lose a change Jotra never
     /// read: [`write_note_guarded`] with the version store and the data
     /// folder's write lock, which `jotra mcp` holds across the same compare
@@ -1532,7 +1829,8 @@ impl SourceWrite<'_> {
     /// # Errors
     ///
     /// [`StorageError::SourceChangedOnDisk`] when the file changed under Jotra
-    /// and holds something other than what is being written;
+    /// and holds something other than what is being written, or when a write
+    /// that makes its file ([`Self::into_new_file`]) finds one there;
     /// [`StorageError::SourceNotDownloaded`] when the file has not finished
     /// downloading; [`StorageError::Io`] when the file cannot be read or
     /// written.
@@ -1541,21 +1839,228 @@ impl SourceWrite<'_> {
         last_known: Option<DiskState>,
         before_write: BeforeWrite<'_>,
     ) -> StorageResult<WriteOutcome> {
-        let keep = self.history.as_deref().map(crate::guarded::keep_versions);
+        let keep = self
+            .history
+            .as_deref()
+            .map(|store| crate::guarded::keep_versions(store, &self.target));
+        let (on_disk, on_conflict) = match self.only_a_new_file {
+            true => (DiskRead::Read(None), ConflictPolicy::RefuseOnly),
+            false => (DiskRead::Fresh, ConflictPolicy::RefuseWithCopy),
+        };
         write_note_guarded(
             GuardedWrite {
                 target: &self.target,
                 bytes: &self.bytes,
                 last_known,
-                on_disk: DiskRead::Fresh,
+                on_disk,
                 dataless: None,
                 origin: WriteOrigin::Editor,
-                on_conflict: ConflictPolicy::RefuseWithCopy,
+                on_conflict,
                 history: keep.as_ref().map(|hook| hook as &dyn Fn(WriteCapture<'_>)),
                 lock: self.write_lock.as_ref(),
             },
             before_write,
         )
+    }
+}
+
+/// What the index needs to know of a file a row is taken to, asked of the disk
+/// before the store is taken ([`BufferStore::move_to_file`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MovedFile {
+    /// The key the index keeps the file under at its old path, for one the
+    /// notes folder held.
+    left: Option<String>,
+    /// The file at its new path, for one the index takes.
+    now: Option<NoteToIndex>,
+}
+
+impl MovedFile {
+    /// What the index of the notes folder `notes_root` needs to know of a file
+    /// that went from `from`, when it had a path, to `to`.
+    pub fn between(notes_root: &Path, from: Option<&Path>, to: &Path) -> Self {
+        Self {
+            left: from.and_then(|from| notes_index::key_in_folder(notes_root, from)),
+            now: notes_index::note_to_index(notes_root, to),
+        }
+    }
+}
+
+/// Text the unsaved-text journal kept, planned onto its note's file
+/// ([`BufferStore::plan_recovered_write`]) and landed without the store.
+pub struct RecoveredWrite {
+    target: PathBuf,
+    /// The text as the journal kept it.
+    kept: String,
+    line_ending: LineEnding,
+    encoding: TextEncoding,
+    history: Option<Arc<NoteHistoryStore>>,
+    write_lock: Option<WriteLock>,
+}
+
+/// What [`RecoveredWrite::land`] did.
+pub struct RecoveredLanding {
+    /// Where the text is now.
+    pub text: RecoveredText,
+    /// The write that made the note's file, when one did.
+    written: Option<WriteOutcome>,
+}
+
+impl RecoveredWrite {
+    /// The file the note's row names.
+    pub fn target(&self) -> &Path {
+        &self.target
+    }
+
+    /// Writes the text into the note's file, or beside it when the file moved
+    /// on ([`BufferStore::restore_recovered_content`]).
+    ///
+    /// # Errors
+    ///
+    /// [`StorageError::Io`] when the file cannot be read or written.
+    pub fn land(
+        &self,
+        before_write: BeforeWrite<'_>,
+        dataless: DatalessProbe<'_>,
+    ) -> StorageResult<RecoveredLanding> {
+        self.land_while(&|| true, before_write, dataless)
+    }
+
+    /// [`Self::land`] for a caller that gives up on a file that does not
+    /// answer, with `is_awaited` saying whether it still waits. Nothing is
+    /// written once it does not: the text is still in the journal, and the next
+    /// launch would write it a second time.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::land`], and for a write that was not made.
+    pub fn land_while(
+        &self,
+        is_awaited: &dyn Fn() -> bool,
+        before_write: BeforeWrite<'_>,
+        dataless: DatalessProbe<'_>,
+    ) -> StorageResult<RecoveredLanding> {
+        let path = self.target.as_path();
+        let still_awaited = || match is_awaited() {
+            true => Ok(()),
+            false => Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "nobody waits for the file any more",
+            )),
+        };
+
+        // The journal holds the editor's text, so the note's own ending goes
+        // back on before it is compared or written. An entry carried over
+        // from a 0.5 snapshot can instead hold the file's bytes as they were
+        // read, mixed endings and all, which re-encoding would settle onto
+        // their majority; so the text as kept is compared too, and a file
+        // holding either is one nothing happened to.
+        let encoded = self.line_ending.apply(&self.kept);
+        let set_aside = |on_disk: Option<DiskState>| -> StorageResult<(RecoveredLanding, PathBuf)> {
+            still_awaited()?;
+            let copy =
+                write_recovered_copy(path, encoded.as_bytes(), chrono::Utc::now(), before_write)?;
+            let text = RecoveredText::SetAside {
+                on_disk,
+                copy: copy.clone(),
+            };
+            let written = None;
+            Ok((RecoveredLanding { text, written }, copy))
+        };
+
+        let flags = match dataless {
+            Some(probe) => probe(path),
+            None => dataless_flags(path),
+        };
+        if is_not_downloaded(flags) {
+            let (landing, copy) = set_aside(None)?;
+            warn!(
+                note = %file_name_only(&path.to_string_lossy()),
+                recovered = %file_name_only(&copy.to_string_lossy()),
+                "the file has not finished downloading; the recovered text was written beside it"
+            );
+            return Ok(landing);
+        }
+
+        let measured = lookup::metadata(path)
+            .ok()
+            .filter(|meta| meta.is_file())
+            .map(|meta| meta.len());
+        if measured.is_some_and(|size| !jotra_core::recovery::reads_file_to_restore(size)) {
+            let (landing, copy) = set_aside(None)?;
+            warn!(
+                note = %file_name_only(&path.to_string_lossy()),
+                recovered = %file_name_only(&copy.to_string_lossy()),
+                "the file is over the size Jotra opens without asking; the recovered text was written beside it"
+            );
+            return Ok(landing);
+        }
+
+        // The file's encoding cannot hold the text: it goes beside the note,
+        // as UTF-8 like every file Jotra creates, and the note is left as it
+        // is (ADR-049).
+        let file_bytes = match self.encoding.encode(&encoded) {
+            Ok(file_bytes) => file_bytes,
+            Err(lossy) => {
+                let (landing, copy) = set_aside(read_disk_state(path)?)?;
+                warn!(
+                    note = %file_name_only(&path.to_string_lossy()),
+                    recovered = %file_name_only(&copy.to_string_lossy()),
+                    error = %lossy,
+                    "the file's encoding cannot hold the recovered text; it was written beside it"
+                );
+                return Ok(landing);
+            }
+        };
+        let incoming = jotra_core::hash::sha256_bytes(&file_bytes);
+        let as_kept = jotra_core::hash::sha256_bytes(self.kept.as_bytes());
+
+        if let Some(state) = read_disk_state(path)? {
+            if state.hash != incoming && state.hash != as_kept {
+                let (landing, copy) = set_aside(Some(state))?;
+                warn!(
+                    note = %file_name_only(&path.to_string_lossy()),
+                    recovered = %file_name_only(&copy.to_string_lossy()),
+                    "the file moved on while Jotra was down; the recovered text was written beside it"
+                );
+                return Ok(landing);
+            }
+            // The file already holds the recovered text, so there is nothing
+            // to restore. Writing it anyway would move the modification time
+            // and swap the inode for bytes that did not change, which a sync
+            // client reads as an edit and uploads. Same answer the save path
+            // gives.
+            return Ok(RecoveredLanding {
+                text: RecoveredText::Restored(state),
+                written: None,
+            });
+        }
+
+        still_awaited()?;
+        let keep = self
+            .history
+            .as_deref()
+            .map(|store| crate::guarded::keep_versions(store, path));
+        let outcome = write_note_guarded(
+            GuardedWrite {
+                target: path,
+                bytes: &file_bytes,
+                last_known: None,
+                // The read above found no file at the path, so there is
+                // nothing for the guard to weigh the write against.
+                on_disk: DiskRead::Read(None),
+                dataless,
+                origin: WriteOrigin::Restore,
+                on_conflict: ConflictPolicy::RefuseOnly,
+                history: keep.as_ref().map(|hook| hook as &dyn Fn(WriteCapture<'_>)),
+                lock: self.write_lock.as_ref(),
+            },
+            before_write,
+        )?;
+        Ok(RecoveredLanding {
+            text: RecoveredText::Restored(outcome.disk_state),
+            written: Some(outcome),
+        })
     }
 }
 
@@ -1580,20 +2085,22 @@ pub fn read_note_file_state(
     path: &Path,
     encoding: TextEncoding,
 ) -> StorageResult<Option<NoteFileState>> {
-    Ok(read_note_file(path, encoding)?.map(|(state, _)| state))
+    Ok(read_note_file(path, |_| encoding)?.map(|(state, _)| state))
 }
 
 /// [`read_note_file_state`] with the bytes it was read from, for a caller that
-/// keeps them as well, so the file is read once.
+/// keeps them as well, so the file is read once. `encoding_of` answers the
+/// encoding the note reads the bytes found in, which they can have a say in
+/// ([`EncodingEvidence`]).
 pub fn read_note_file(
     path: &Path,
-    encoding: TextEncoding,
+    encoding_of: impl FnOnce(&[u8]) -> TextEncoding,
 ) -> StorageResult<Option<(NoteFileState, Vec<u8>)>> {
     let Some(bytes) = read_if_there(path)? else {
         return Ok(None);
     };
     let state = NoteFileState {
-        comparison_hash: encoding.comparison_digest_hex(&bytes),
+        comparison_hash: encoding_of(&bytes).comparison_digest_hex(&bytes),
         disk: disk_state_of(path, &bytes),
     };
     Ok(Some((state, bytes)))
@@ -1621,7 +2128,7 @@ fn read_if_there(path: &Path) -> StorageResult<Option<Vec<u8>>> {
 
 /// The guard's description of `bytes`, just read from `path`.
 fn disk_state_of(path: &Path, bytes: &[u8]) -> DiskState {
-    let metadata = std::fs::metadata(path).ok();
+    let metadata = lookup::metadata(path).ok();
     DiskState {
         hash: jotra_core::hash::sha256_bytes(bytes),
         size: metadata
@@ -1643,19 +2150,130 @@ pub(crate) fn taken_names(dir: &Path) -> std::collections::HashSet<String> {
         .collect()
 }
 
+/// What tells each note's encoding beside its row, for one session.
+///
+/// It has a lock of its own, held for one look or one entry at a time, so the
+/// watchers read it while a command holds the store.
+#[derive(Debug, Default)]
+pub struct EncodingRecord(Mutex<HashMap<String, EncodingEvidence>>);
+
+impl EncodingRecord {
+    /// What is known of note `id`'s file: nothing for a note with no entry.
+    pub fn evidence(&self, id: &str) -> EncodingEvidence {
+        self.notes().get(id).copied().unwrap_or_default()
+    }
+
+    fn notes(&self) -> MutexGuard<'_, HashMap<String, EncodingEvidence>> {
+        self.0.lock().unwrap_or_else(|poisoned| {
+            tracing::error!(location = "encoding_record", "recovered poisoned mutex");
+            poisoned.into_inner()
+        })
+    }
+}
+
+/// What tells which encoding a note's file is in, beside the row that records
+/// one ([`BufferStore::encoding_evidence`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum EncodingEvidence {
+    /// Nothing this session. The file as the row's size and stamp describe it
+    /// was last read or written in the row's encoding.
+    #[default]
+    Row,
+    /// A stat found the file at another size than that, so the row describes
+    /// another text.
+    Resized,
+    /// What this session last read or wrote, and its encoding.
+    Bytes(KnownEncoding),
+}
+
+impl EncodingEvidence {
+    /// The encoding `doc`'s file is read in now that it holds `bytes`.
+    /// `changed` is when the file says it was last written, asked before the
+    /// bytes were read.
+    pub fn encoding_of(
+        self,
+        doc: &BufferDocument,
+        changed: Option<SystemTime>,
+        bytes: &[u8],
+    ) -> TextEncoding {
+        let recorded = doc.encoding.unwrap_or_else(TextEncoding::utf8);
+        let on_record = || {
+            bytes.len() as u64 == doc.size_bytes
+                && changed.is_some_and(|changed| changed <= SystemTime::from(doc.updated_at))
+        };
+        match self {
+            Self::Row if on_record() => recorded.with_bom_of(bytes),
+            _ => self.encoding_since(recorded, bytes),
+        }
+    }
+
+    /// The encoding a file recorded in `recorded` is read in, for `bytes` the
+    /// row does not describe.
+    pub fn encoding_since(self, recorded: TextEncoding, bytes: &[u8]) -> TextEncoding {
+        match self {
+            Self::Row | Self::Resized => recorded.following(bytes),
+            Self::Bytes(known) => recorded.following_known(bytes, Some(known)),
+        }
+    }
+}
+
+/// The encodings the open tabs read their files in, for what reads and writes
+/// those files beside them (ADR-049).
+///
+/// A file is named by its resolved path without the prefix Windows puts on one
+/// ([`crate::paths::strip_verbatim_prefix`]), as the app spells an open file.
+pub trait OpenFileEncodings: Sync {
+    /// The encoding the tab holding `file` reads it in now that it holds
+    /// `bytes`. `None` for a file no tab holds and for one whose tab shows a
+    /// view of it.
+    fn encoding_of(&self, file: &Path, bytes: &[u8]) -> Option<TextEncoding>;
+
+    /// Hears that a write left `file` holding `bytes`, in `encoding`, so the
+    /// tab holding it reads them in the encoding they were written in
+    /// ([`BufferStore::remember_encoding`]).
+    fn wrote(&self, file: &Path, bytes: &[u8], encoding: TextEncoding);
+}
+
 /// Reads the text of `doc`'s file with the bytes it was read from
-/// ([`BufferStore::read_text`] for a row already in hand).
+/// ([`BufferStore::read_text`] for a row already in hand), in the encoding the
+/// row records and no other.
 ///
 /// Reads no row, so a caller holding the store can let it go for the read
 /// (ADR-047).
 pub fn read_doc_text(doc: &BufferDocument) -> StorageResult<ReadText> {
+    let recorded = doc.encoding.unwrap_or_else(TextEncoding::utf8);
+    read_doc_text_in(doc, |_, bytes| recorded.with_bom_of(bytes))
+}
+
+/// [`read_doc_text`] in the encoding the file is in now, which another program
+/// can have changed since the row recorded one ([`EncodingEvidence`]). The
+/// answer names it ([`ReadText::encoding`]).
+pub fn read_doc_text_as_it_is(
+    doc: &BufferDocument,
+    evidence: EncodingEvidence,
+) -> StorageResult<ReadText> {
+    read_doc_text_in(doc, |changed, bytes| {
+        evidence.encoding_of(doc, changed, bytes)
+    })
+}
+
+/// The read both make, in the encoding `encoding_of` answers for the file's
+/// modification time and its bytes.
+fn read_doc_text_in(
+    doc: &BufferDocument,
+    encoding_of: impl FnOnce(Option<SystemTime>, &[u8]) -> TextEncoding,
+) -> StorageResult<ReadText> {
     let Some(source_path) = doc.source_path.as_deref() else {
         return Ok(ReadText {
             text: String::new(),
+            encoding: None,
+            modified: None,
             bytes: ReadBytes::NoFile,
         });
     };
-    let size_bytes = std::fs::metadata(source_path)?.len();
+    let metadata = lookup::metadata(Path::new(source_path))?;
+    let modified = metadata.modified().ok();
+    let size_bytes = metadata.len();
     if let FileOpenMode::Refused { .. } =
         jotra_core::file_ops::classify_size(size_bytes, doc.read_only)
     {
@@ -1674,56 +2292,62 @@ pub fn read_doc_text(doc: &BufferDocument) -> StorageResult<ReadText> {
         };
         return Ok(ReadText {
             text,
+            encoding: None,
+            modified,
             bytes: ReadBytes::Raw(bytes),
         });
     }
-    let encoding = doc.encoding.unwrap_or_else(TextEncoding::utf8);
+    let encoding = encoding_of(modified, &bytes);
     // Bytes that are already the text are handed over as the text rather
     // than copied, so a file in the large tiers is held once.
     Ok(match encoding.decode_owned(bytes)? {
         OwnedText::Bytes(text) => ReadText {
             text,
+            encoding: Some(encoding),
+            modified,
             bytes: ReadBytes::Text,
         },
         OwnedText::Decoded { text, bytes } => ReadText {
             text,
+            encoding: Some(encoding),
+            modified,
             bytes: ReadBytes::Raw(bytes),
         },
     })
 }
 
-/// A note's text for the index, read in its encoding; empty for a note with
-/// no file and for bytes that are not text in it.
+/// A note's text for the index, read in the encoding its file is in now, which
+/// another program can have changed since the row recorded one
+/// ([`EncodingEvidence`]); empty for a note with no file and for bytes that are
+/// not text in it.
 ///
 /// Reads whatever file `doc` names: [`BufferStore::reindex_target`] is what
 /// says whether the index takes it.
-pub fn read_indexable_text(doc: &BufferDocument) -> String {
-    doc.source_path
-        .as_deref()
-        .and_then(|path| std::fs::read(path).ok())
-        .map(|bytes| decode_indexable(doc, &bytes))
-        .unwrap_or_default()
+pub fn read_indexable_text(doc: &BufferDocument, evidence: EncodingEvidence) -> String {
+    match doc.source_path.as_deref() {
+        Some(path) => read_text_for_index(doc, evidence, Path::new(path)),
+        None => String::new(),
+    }
 }
 
-/// The text the index records for `doc` from `bytes`, its file's bytes: empty
-/// for a read-only row, one over [`THRESHOLD_NORMAL_BYTES`], and bytes that
-/// are not text in its encoding.
-pub fn indexable_text_of(doc: &BufferDocument, bytes: &[u8]) -> String {
+/// The text the index records for `doc` from `bytes`, its file's bytes, in
+/// `encoding`: empty for a read-only row, one over [`THRESHOLD_NORMAL_BYTES`],
+/// and bytes that are not text in it.
+pub fn indexable_text_of(doc: &BufferDocument, encoding: TextEncoding, bytes: &[u8]) -> String {
     match holds_text(doc) {
-        true => decode_indexable(doc, bytes),
+        true => decode_indexable(encoding, bytes),
         false => String::new(),
     }
 }
 
-/// [`indexable_text_of`] the file at `path`, read only for a row whose text
-/// the index can hold.
+/// [`indexable_text_of`] the file at `path`, where it is before its row names
+/// it, in the encoding the row and the bytes say it is in; read only for a row
+/// whose text the index can hold.
 pub fn indexable_text_at(doc: &BufferDocument, path: &Path) -> String {
-    if !holds_text(doc) {
-        return String::new();
+    match holds_text(doc) {
+        true => read_text_for_index(doc, EncodingEvidence::Row, path),
+        false => String::new(),
     }
-    std::fs::read(path)
-        .map(|bytes| decode_indexable(doc, &bytes))
-        .unwrap_or_default()
 }
 
 /// Whether the index can hold `doc`'s text, wherever its file is.
@@ -1731,12 +2355,19 @@ fn holds_text(doc: &BufferDocument) -> bool {
     !doc.read_only && doc.size_bytes <= THRESHOLD_NORMAL_BYTES
 }
 
-fn decode_indexable(doc: &BufferDocument, bytes: &[u8]) -> String {
-    doc.encoding
-        .unwrap_or_else(TextEncoding::utf8)
-        .decode(bytes)
+fn read_text_for_index(doc: &BufferDocument, evidence: EncodingEvidence, path: &Path) -> String {
+    let changed = lookup::metadata(path)
         .ok()
-        .map(|text| text.into_owned())
+        .and_then(|metadata| metadata.modified().ok());
+    std::fs::read(path)
+        .map(|bytes| decode_indexable(evidence.encoding_of(doc, changed, &bytes), &bytes))
+        .unwrap_or_default()
+}
+
+fn decode_indexable(encoding: TextEncoding, bytes: &[u8]) -> String {
+    encoding
+        .decode(bytes)
+        .map(Cow::into_owned)
         .unwrap_or_default()
 }
 
@@ -1749,6 +2380,14 @@ fn decode_indexable(doc: &BufferDocument, bytes: &[u8]) -> String {
 pub struct ReadText {
     /// The text as the editor shows it.
     pub text: String,
+    /// The encoding the text was read in. `None` for a note with no file yet
+    /// and for a read-only row, whose text is a view of its file.
+    pub encoding: Option<TextEncoding>,
+    /// When the file said it was last written, asked before its bytes were
+    /// read: a file written in between is on record as older than it is, and
+    /// is read again. `None` for a note with no file yet and for a file that
+    /// does not say.
+    pub modified: Option<SystemTime>,
     bytes: ReadBytes,
 }
 

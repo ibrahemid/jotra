@@ -1,13 +1,18 @@
-use crate::commands::buffer::ERR_READ_FAILED;
-use crate::commands::file::{FileOpenResult, ERR_OPEN_FILE_MISSING};
+use crate::commands::buffer::{take_name_on_disk, TabFile, ERR_READ_FAILED};
+use crate::commands::file::{opens_read_only, FileOpenResult, ERR_OPEN_FILE_MISSING};
 use crate::commands::offload::{run_blocking, ERR_COMMAND_STOPPED};
+use crate::commands::pending_reindex::{reindex_pending_within, PENDING_REINDEX_LIMIT};
 use crate::state::AppState;
 use jotra_core::buffer::document::{BufferDocument, BufferStatus};
 use jotra_core::file_ops::{self, FileOpenMode};
+use jotra_core::notes::containment::lookup;
+use jotra_core::recovery::last_seen_before;
 use jotra_core::search::SearchHit;
 use jotra_core::workspace::file_search::FileHit;
 use jotra_storage::buffer_store::BufferStore;
+use jotra_storage::notes_index::{is_dataless, SearchPage};
 use serde::Serialize;
+use std::path::Path;
 use tauri::{AppHandle, Runtime, State};
 
 /// Caps the number of ranked hits returned to the UI; `total` still reports the
@@ -34,14 +39,14 @@ pub fn list_history(state: State<'_, AppState>) -> Result<Vec<BufferDocument>, S
         .map_err(|e| e.to_string())
 }
 
-/// IPC: [`restore_buffer_inner`].
+/// IPC: [`reopen_with_its_text`].
 #[tauri::command]
 pub async fn restore_buffer<R: Runtime>(
     app: AppHandle<R>,
     id: String,
-) -> Result<FileOpenResult, String> {
+) -> Result<ReopenedFile, String> {
     run_blocking(app, ERR_READ_FAILED, move |state| {
-        restore_buffer_inner(state, &id)
+        reopen_with_its_text(state, &id)
     })
     .await
 }
@@ -87,6 +92,81 @@ pub fn restore_buffer_inner(state: &AppState, id: &str) -> Result<FileOpenResult
     reopen_closed(state, id, false)
 }
 
+/// A reopened tab, with the text the tab it had before held, when that is not
+/// in a file the new one can show.
+#[derive(Debug, Clone, Serialize)]
+pub struct ReopenedFile {
+    /// What [`restore_buffer_inner`] answered.
+    #[serde(flatten)]
+    pub opened: FileOpenResult,
+    /// The text of the closed tab, for a note whose file is not there or that
+    /// never had one.
+    pub unsaved_text: Option<String>,
+    /// The same for a note whose file is there without it, when no launch opens
+    /// the tab again for it. The tab shows it and saves it to that file.
+    pub unsaved_over_file: Option<String>,
+}
+
+/// [`restore_buffer_inner`], with the text the closed tab left in the
+/// unsaved-text journal when nothing else shows it.
+///
+/// The text is the tab's again, as at a launch
+/// ([`BufferStore::hand_back_unsaved_text`]): a tab that came up empty would
+/// offer to put back a file with nothing in it. A note whose file is there
+/// shows it, and its text waits for the next launch (ADR-044 §3). Once the
+/// person has been offered the text
+/// ([`jotra_core::recovery::UnsavedText::offered`]) no launch shows it again,
+/// so the tab does.
+pub fn reopen_with_its_text(state: &AppState, id: &str) -> Result<ReopenedFile, String> {
+    let was_closed = {
+        let closed = state.lock_store().get(id).map_err(|e| e.to_string())?;
+        closed.status == BufferStatus::History
+    };
+    let mut reopened = ReopenedFile {
+        opened: restore_buffer_inner(state, id)?,
+        unsaved_text: None,
+        unsaved_over_file: None,
+    };
+    let doc = reopened.opened.doc.as_ref();
+    let Some(doc) = doc.filter(|doc| was_closed && doc.id == id) else {
+        return Ok(reopened);
+    };
+    let has_file = doc
+        .source_path
+        .as_deref()
+        .is_some_and(|path| lookup::symlink_metadata(Path::new(path)).is_ok());
+    let takes_text = !doc.read_only;
+    if !has_file {
+        reopened.unsaved_text = hand_back_newest_text(state, id, false);
+    } else if takes_text {
+        reopened.unsaved_over_file = hand_back_newest_text(state, id, true);
+    }
+    Ok(reopened)
+}
+
+/// Makes the newest text the journal holds for note `id` its tab's again, and
+/// answers it. `over_file` is for a tab whose file is there: the text has then to
+/// be one the person has been offered, and its save is guarded with the bytes it
+/// was typed over, since the tab reads no file first ([`last_seen_before`]).
+fn hand_back_newest_text(state: &AppState, id: &str, over_file: bool) -> Option<String> {
+    let store = state.lock_store();
+    let newest = match store.newest_unsaved_text(id) {
+        Ok(newest) => newest.filter(|newest| newest.offered || !over_file)?,
+        Err(e) => {
+            tracing::warn!(buffer_id = %id, error = %e, "the unsaved-text journal could not be read");
+            return None;
+        }
+    };
+    if let Err(e) = store.hand_back_unsaved_text(&newest) {
+        tracing::warn!(buffer_id = %id, error = %e, "a reopened tab's text could not be handed back to it");
+    }
+    drop(store);
+    if over_file {
+        state.set_disk_state(id, last_seen_before(newest.typed_over));
+    }
+    Some(newest.text)
+}
+
 /// [`restore_buffer_inner`] once the person said Open. The size is asked
 /// again, since the file can grow while the question is up.
 pub fn restore_buffer_confirmed_inner(
@@ -96,49 +176,111 @@ pub fn restore_buffer_confirmed_inner(
     reopen_closed(state, id, true)
 }
 
-/// Whether the row names a file with nothing at its path.
-fn is_missing(doc: &BufferDocument) -> bool {
-    doc.source_path.as_deref().is_some_and(|path| {
-        matches!(std::fs::metadata(path), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+/// The file is looked at with the store let go (ADR-047): the row in one hold,
+/// its file outside, and the reopen in a second hold that still finds the row
+/// on that file. A row that left it in between is looked at again.
+fn reopen_closed(state: &AppState, id: &str, confirmed: bool) -> Result<FileOpenResult, String> {
+    loop {
+        let seen = state.lock_store().get(id).map_err(|e| e.to_string())?;
+        let file = seen.source_path.as_deref().map(TabFile::at);
+        let now = file_now(state, &seen);
+        if let Some(reopened) = reopen_over(state, &seen, file.as_ref(), now, confirmed)? {
+            return Ok(reopened);
+        }
+    }
+}
+
+/// What the file of a closed tab is by now.
+#[derive(Clone, Copy)]
+struct FileNow {
+    holds_bytes: bool,
+    opens_read_only: bool,
+}
+
+/// Looks at the file of a closed tab, which its program can have written anew
+/// since. `None` when it was not looked at: for a tab that is open, for a file
+/// that is not there, and for one whose bytes are not on this machine, which
+/// looking would download.
+fn file_now(state: &AppState, closed: &BufferDocument) -> Option<FileNow> {
+    let path = closed.source_path.as_deref()?;
+    if closed.status != BufferStatus::History || is_dataless(Path::new(path)) {
+        return None;
+    }
+    let found = file_ops::classify_path(Path::new(path)).ok()?;
+    let holds_bytes = matches!(found.mode, FileOpenMode::Binary);
+    Some(FileNow {
+        holds_bytes,
+        opens_read_only: opens_read_only(state, path, holds_bytes),
     })
 }
 
-fn reopen_closed(state: &AppState, id: &str, confirmed: bool) -> Result<FileOpenResult, String> {
+/// [`reopen_closed`] from `file` and `now`, what was found at the path of `seen`
+/// ([`file_now`]). `None` when the row has another path by now.
+fn reopen_over(
+    state: &AppState,
+    seen: &BufferDocument,
+    file: Option<&TabFile>,
+    now: Option<FileNow>,
+    confirmed: bool,
+) -> Result<Option<FileOpenResult>, String> {
+    let id = seen.id.as_str();
     let (doc, mode, size_bytes, reopened) = {
         let store = state.lock_store();
-        let closed = store.get(id).map_err(|e| e.to_string())?;
+        let mut closed = store.get(id).map_err(|e| e.to_string())?;
+        if closed.source_path != seen.source_path {
+            return Ok(None);
+        }
+        // Its file may have been renamed in case alone since it closed, and a
+        // tab can be open under the new name.
+        if let Some(path) = file.and_then(|file| file.name_on_disk(&closed)) {
+            let taken = store
+                .find_active_by_source_path(&path)
+                .map_err(|e| e.to_string())?;
+            if taken.is_some() {
+                closed.source_path = Some(path);
+            } else {
+                take_name_on_disk(&store, &mut closed, path).map_err(|e| e.to_string())?;
+            }
+        }
         if let Some(open) = open_elsewhere(&store, &closed)? {
             let mode = file_ops::classify_file(open.size_bytes, open.read_only).once_open();
-            return Ok(FileOpenResult {
+            return Ok(Some(FileOpenResult {
                 mode,
                 size_bytes: open.size_bytes,
                 doc: Some(open),
-            });
+            }));
         }
-        let size_now = crate::commands::buffer::measured_size(&closed);
-        if size_now.is_none() && closed.status == BufferStatus::Active && is_missing(&closed) {
+        let size_now = file.and_then(|file| file.size);
+        let is_missing = file.is_some_and(|file| file.is_missing);
+        if is_missing && closed.status == BufferStatus::Active {
             return Err(format!(
                 "{ERR_OPEN_FILE_MISSING}: the tab's file is not there"
             ));
         }
+        let shows_bytes = now.map_or(closed.read_only, |now| now.holds_bytes);
         let (mode, size_bytes) = match size_now {
-            Some(size) => (file_ops::classify_size(size, closed.read_only), size),
+            Some(size) => (file_ops::classify_size(size, shows_bytes), size),
             None => (
-                file_ops::classify_file(closed.size_bytes, closed.read_only).once_open(),
+                file_ops::classify_file(closed.size_bytes, shows_bytes).once_open(),
                 closed.size_bytes,
             ),
         };
         let asks = mode == FileOpenMode::LargeFileConfirm && !confirmed;
         if asks || matches!(mode, FileOpenMode::Refused { .. }) {
-            return Ok(FileOpenResult {
+            return Ok(Some(FileOpenResult {
                 mode,
                 size_bytes,
                 doc: None,
-            });
+            }));
         }
         let reopened = closed.status == BufferStatus::History;
         if reopened {
             store.restore(id).map_err(|e| e.to_string())?;
+            if let Some(now) = now {
+                store
+                    .set_read_only(id, now.opens_read_only)
+                    .map_err(|e| e.to_string())?;
+            }
         }
         // The editor reads the tier off the row, so the row carries the size
         // the file has now rather than the size it had when it was closed.
@@ -157,11 +299,11 @@ fn reopen_closed(state: &AppState, id: &str, confirmed: bool) -> Result<FileOpen
             state.authorized_paths.bless_source_path(path);
         }
     }
-    Ok(FileOpenResult {
+    Ok(Some(FileOpenResult {
         mode,
         size_bytes,
         doc: Some(doc),
-    })
+    }))
 }
 
 /// The open tab on the file a closed row names, when one other than the row
@@ -209,34 +351,36 @@ pub fn clear_history_inner(state: &AppState) -> Result<(), String> {
 
 /// Searches note names and content for the user's query.
 ///
-/// Raw input is planned by [`jotra_core::search::plan_search`]: a sanitized
-/// prefix-match expression over the word index, so typing `tok` finds `token`
-/// (search-as-you-type) and FTS5 operators in the input can never reach the
-/// `MATCH` parser, or, for a query in Han, kana, Hangul or Arabic script,
-/// folded runs over the folded index. A query with no usable token (empty,
-/// punctuation, or only single characters) returns no results without
-/// touching the index.
+/// Raw input is planned by [`jotra_core::search::plan_search`], which says what
+/// each table of the notes index is asked: typing `tok` finds `token`
+/// (search-as-you-type), and FTS5 operators in the input can never reach the
+/// `MATCH` parser. A query with nothing to look for (empty, or one letter or
+/// digit alone) returns no results without touching the index.
 ///
 /// The command name and payload are unchanged; what moved underneath is the
 /// index, which is keyed by file path now (ADR-028 section 7). A hit carries
 /// the note's path, plus the id of the tab already showing it when there is
 /// one, so the sidebar can focus an open tab and open everything else by path.
+///
+/// Notes saved in the last debounce window are reindexed first, so the text
+/// typed a moment ago is found ([`reindex_pending_within`]). One whose file is
+/// slow to answer holds the search up for [`PENDING_REINDEX_LIMIT`] and no
+/// longer.
 #[tauri::command]
 pub async fn search_buffers<R: Runtime>(
     app: AppHandle<R>,
     query: String,
 ) -> Result<SearchResults, String> {
+    if jotra_core::search::plan_search(&query).is_some() {
+        reindex_pending_within(&app, PENDING_REINDEX_LIMIT).await;
+    }
     run_blocking(app, ERR_COMMAND_STOPPED, move |state| {
         search_buffers_inner(state, &query)
     })
     .await
 }
 
-/// [`search_buffers`] as everything but the IPC boundary sees it.
-///
-/// Notes saved in the last debounce window are reindexed first
-/// ([`crate::commands::buffer::reindex_pending_now`]), so the text typed a
-/// moment ago is found.
+/// [`search_buffers`] of the index as it stands.
 pub fn search_buffers_inner(state: &AppState, query: &str) -> Result<SearchResults, String> {
     let Some(planned) = jotra_core::search::plan_search(query) else {
         return Ok(SearchResults {
@@ -244,14 +388,9 @@ pub fn search_buffers_inner(state: &AppState, query: &str) -> Result<SearchResul
             total: 0,
         });
     };
-    crate::commands::buffer::reindex_pending_now(state);
-    let mut hits = state
+    let SearchPage { mut hits, total } = state
         .notes_index
-        .search(&planned, 0, SEARCH_RESULT_LIMIT)
-        .map_err(|e| e.to_string())?;
-    let total = state
-        .notes_index
-        .search_count(&planned)
+        .search_page(&planned, 0, SEARCH_RESULT_LIMIT)
         .map_err(|e| e.to_string())?;
 
     let store = state.lock_store();

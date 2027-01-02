@@ -511,6 +511,32 @@ mod tests {
     }
 
     #[test]
+    fn a_lone_dash_asks_rewrite_for_stdin_however_long_it_takes() {
+        let verb = |args: &[&str]| match parse(args).unwrap() {
+            Invocation::Verb(verb) => verb,
+            other => panic!("{args:?} is not a verb: {other:?}"),
+        };
+        let rewrite = |note: Option<&str>, wait_for_stdin| Verb::Rewrite {
+            note: note.map(str::to_string),
+            instruction: "shorten".to_string(),
+            json: false,
+            wait_for_stdin,
+        };
+
+        let dash = verb(&["rewrite", "--instruction", "shorten", "-"]);
+        assert_eq!(dash, rewrite(None, true));
+        assert!(dash.reads_stdin() && dash.waits_for_stdin());
+
+        let bare = verb(&["rewrite", "--instruction", "shorten"]);
+        assert_eq!(bare, rewrite(None, false));
+        assert!(bare.reads_stdin() && !bare.waits_for_stdin());
+
+        let file = verb(&["rewrite", "--instruction", "shorten", "Plan"]);
+        assert_eq!(file, rewrite(Some("Plan"), false));
+        assert!(!file.reads_stdin() && !file.waits_for_stdin());
+    }
+
+    #[test]
     fn wait_and_no_open_belong_to_the_file_opening_path() {
         assert_eq!(
             parse(&["--wait", "msg.txt"]).unwrap(),

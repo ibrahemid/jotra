@@ -19,18 +19,23 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
 use jotra_core::activity::{Actor, Decision};
-use jotra_core::diff::LineKind;
+use jotra_core::diff::{Hunk, LineKind};
 use jotra_core::events::bus::JotraEvent;
 use jotra_core::note_history::NoVersionsReason;
 use jotra_core::notes::guard::DiskState;
 use jotra_core::notes::{WriteOrigin, Writer};
+use jotra_core::text_encoding::TextEncoding;
 use jotra_core::watcher::change_event::{modification_is_news, ExternalChange};
 use jotra_storage::note_history::NoteHistoryStore;
-use jotra_tauri_lib::commands::buffer::{read_buffer_content_inner, save_buffer_content_inner};
+use jotra_tauri_lib::commands::buffer::{
+    close_buffer_inner, read_buffer_content_inner, reopen_with_encoding_inner,
+    save_buffer_content_inner,
+};
 use jotra_tauri_lib::commands::file::open_file_from_path;
 use jotra_tauri_lib::commands::note_history::{
-    compare_note_version_inner, copy_note_version_inner, note_version_content_inner,
-    note_versions_inner, restore_note_version_for_tab, restore_note_version_inner, NoteVersion,
+    compare_note_version_for_tab, compare_note_version_inner, copy_note_version_inner,
+    note_version_content_for_tab, note_version_content_inner, note_versions_inner,
+    restore_note_version_for_tab, restore_note_version_inner, NoteVersion,
 };
 use jotra_tauri_lib::commands::preview::{preview_get_scripts_inner, preview_set_scripts_inner};
 use jotra_tauri_lib::preview::handler::RenderedDoc;
@@ -48,6 +53,11 @@ const COMMANDS: &[&str] = &[
     "commands::note_history::copy_note_version",
     "commands::note_history::compare_note_version",
 ];
+
+/// The answer for a note no tab has open.
+fn no_tab(_: &[u8]) -> Option<TextEncoding> {
+    None
+}
 
 /// A notes folder and the store that keeps its versions, wired the way the app
 /// wires them.
@@ -103,7 +113,7 @@ impl Folder {
     }
 
     fn text_of(&self, version: &NoteVersion) -> String {
-        note_version_content_inner(&self.store, version.id).expect("the text of an entry")
+        note_version_content_inner(&self.store, version.id, &no_tab).expect("the text of an entry")
     }
 
     /// What Jotra would have recorded for a tab holding these bytes.
@@ -159,9 +169,9 @@ impl Running {
     }
 
     /// Opens a note in the notes folder the way the frontend reaches one.
-    fn open(&self, name: &str, text: &str) -> (String, PathBuf) {
+    fn open(&self, name: &str, bytes: impl AsRef<[u8]>) -> (String, PathBuf) {
         let path = self.notes.join(name);
-        std::fs::write(&path, text).expect("write");
+        std::fs::write(&path, bytes).expect("write");
         let canonical = canonicalize_for_authorization(&path).expect("canonical");
         self.state
             .authorized_paths
@@ -173,6 +183,12 @@ impl Running {
         // read this seam hangs on.
         read_buffer_content_inner(&self.state, &id).expect("read");
         (id, PathBuf::from(canonical))
+    }
+
+    /// The encoding the tab's row names.
+    fn encoding_of(&self, id: &str) -> Option<TextEncoding> {
+        let store = self.state.store.lock().expect("store");
+        store.get(id).expect("row").encoding
     }
 
     /// The entry holding `text`, which is what a restore is asked for by id.
@@ -367,6 +383,16 @@ fn a_restore_names_the_version_that_undoes_it() {
     assert_eq!(std::fs::read(&path).expect("read"), b"the second\n");
 }
 
+/// The lines a comparison removes and adds.
+fn changed_lines(hunks: &[Hunk]) -> Vec<(LineKind, &str)> {
+    hunks
+        .iter()
+        .flat_map(|hunk| hunk.lines.iter())
+        .filter(|line| line.kind != LineKind::Context)
+        .map(|line| (line.kind, line.text.as_str()))
+        .collect()
+}
+
 #[test]
 fn a_comparison_shows_what_restoring_a_version_would_change() {
     let folder = Folder::new();
@@ -374,16 +400,11 @@ fn a_comparison_shows_what_restoring_a_version_would_change() {
     std::fs::write(&path, b"title\nnew line\nend\n").expect("overwrite");
     let old = folder.versions(&path)[0].id;
 
-    let hunks = compare_note_version_inner(&folder.notes, &folder.store, old).expect("compare");
+    let hunks =
+        compare_note_version_inner(&folder.notes, &folder.store, old, &no_tab).expect("compare");
 
-    let changed: Vec<(LineKind, &str)> = hunks
-        .iter()
-        .flat_map(|hunk| hunk.lines.iter())
-        .filter(|line| line.kind != LineKind::Context)
-        .map(|line| (line.kind, line.text.as_str()))
-        .collect();
     assert_eq!(
-        changed,
+        changed_lines(&hunks),
         vec![
             (LineKind::Removed, "new line"),
             (LineKind::Added, "old line")
@@ -407,7 +428,7 @@ fn a_damaged_version_reads_as_damaged() {
     std::fs::write(&blob, b"changed\n").expect("damage");
 
     assert_eq!(
-        note_version_content_inner(&folder.store, id),
+        note_version_content_inner(&folder.store, id, &no_tab),
         Err("That version is damaged and cannot be restored.".to_string())
     );
 }
@@ -426,7 +447,8 @@ fn note_version_content_reads_the_text_an_entry_holds() {
 fn an_entry_that_is_gone_reads_as_gone_rather_than_as_a_failure_of_the_store() {
     let folder = Folder::new();
 
-    let error = note_version_content_inner(&folder.store, 4_242).expect_err("no such entry");
+    let error =
+        note_version_content_inner(&folder.store, 4_242, &no_tab).expect_err("no such entry");
 
     assert_eq!(error, "That version is not here any more.");
 }
@@ -513,7 +535,7 @@ fn a_note_changed_underneath_is_refused_and_the_version_is_written_beside_it() {
     .expect_err("refused");
 
     assert!(
-        error.starts_with("Launch.md changed on disk."),
+        error.starts_with("\"Launch.md\" changed on disk."),
         "got: {error}"
     );
     assert_eq!(
@@ -531,6 +553,79 @@ fn a_note_changed_underneath_is_refused_and_the_version_is_written_beside_it() {
         std::fs::read(folder.notes.join(&copy)).expect("read the copy"),
         b"the first\n"
     );
+}
+
+/// The window shows a refusal only when it reads as a sentence, which a name in
+/// lower case, or in a script without cases, does not begin.
+#[test]
+fn a_refusal_is_a_sentence_whatever_the_file_is_called() {
+    let folder = Folder::new();
+    for name in ["plan.md", "خطة.md"] {
+        let path = folder.note(name, b"the first\n", 60);
+        let version = folder.versions(&path)[0].id;
+        std::fs::write(&path, b"what somebody else wrote\n").expect("overwrite");
+        let before = folder.names();
+
+        let error = restore_note_version_inner(
+            &folder.notes,
+            &folder.jotra_dir,
+            &folder.store,
+            version,
+            Some(Folder::last_known(b"the first\n")),
+        )
+        .expect_err("refused");
+
+        let copy = folder
+            .names()
+            .into_iter()
+            .find(|name| !before.contains(name))
+            .expect("a copy beside the note");
+        assert_eq!(
+            error,
+            format!(
+                "\"{name}\" changed on disk. The version you asked for is beside it in \"{copy}\"."
+            )
+        );
+
+        std::fs::remove_file(&path).expect("delete");
+        std::fs::create_dir(&path).expect("a folder in the file's place");
+        assert_eq!(
+            compare_note_version_inner(&folder.notes, &folder.store, version, &no_tab)
+                .expect_err("a folder holds no text"),
+            format!("\"{name}\" could not be read.")
+        );
+        assert_eq!(
+            restore_note_version_inner(
+                &folder.notes,
+                &folder.jotra_dir,
+                &folder.store,
+                version,
+                None,
+            )
+            .expect_err("a folder is not written over"),
+            format!("\"{name}\" was not written.")
+        );
+    }
+}
+
+/// A version of a file outside the folder Jotra uses is refused under the
+/// file's own name.
+#[test]
+fn a_version_of_a_file_outside_the_folder_is_refused_by_its_name() {
+    let folder = Folder::new();
+    let path = folder.note("plan.md", b"the first\n", 60);
+    let version = folder.versions(&path)[0].id;
+    let another = folder.dir.path().join("Vault");
+    std::fs::create_dir_all(&another).expect("folder");
+    folder.store.set_notes_root(another.clone());
+
+    let refused =
+        restore_note_version_inner(&another, &folder.jotra_dir, &folder.store, version, None)
+            .expect_err("not in the folder in use");
+
+    assert_eq!(refused, "\"plan.md\" is not in your folder.");
+    assert!(!another.join("plan.md").exists());
+    assert_eq!(std::fs::read(&path).expect("read"), b"the first\n");
 }
 
 #[test]
@@ -569,6 +664,7 @@ fn copying_a_version_leaves_the_note_alone() {
         &folder.jotra_dir,
         &folder.store,
         first,
+        &no_tab,
         chrono::Utc::now(),
         None,
     )
@@ -584,6 +680,36 @@ fn copying_a_version_leaves_the_note_alone() {
         std::fs::read(&path).expect("read"),
         b"the second\n",
         "the note is untouched"
+    );
+}
+
+#[test]
+fn a_copy_of_a_version_holds_the_bytes_the_version_was_kept_in() {
+    let folder = Folder::new();
+    let menu = b"Caf\xe9 cr\xe8me, d\xe9j\xe0 vu\r\n";
+    let path = folder.note("Menu.md", menu, 60);
+    let copy = |path: &Path| {
+        copy_note_version_inner(
+            &folder.notes,
+            &folder.jotra_dir,
+            &folder.store,
+            folder.versions(path)[0].id,
+            &no_tab,
+            chrono::Utc::now(),
+            None,
+        )
+    };
+
+    let copied = copy(&path).expect("copy");
+
+    assert_eq!(
+        std::fs::read(folder.notes.join(&copied.name)).expect("read the copy"),
+        menu
+    );
+    let picture = folder.note("Picture.md", b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR", 60);
+    assert_eq!(
+        copy(&picture).expect_err("a picture is no text").as_str(),
+        "\"Picture.md\" is not text."
     );
 }
 
@@ -606,6 +732,7 @@ fn a_version_copy_is_stamped_for_the_watcher_like_a_conflict_copy() {
         &folder.jotra_dir,
         &folder.store,
         version,
+        &no_tab,
         chrono::Utc::now(),
         Some(&hook),
     )
@@ -638,6 +765,7 @@ fn a_restore_and_a_copy_each_leave_a_line_in_the_activity_log_naming_no_text() {
         &folder.jotra_dir,
         &folder.store,
         version,
+        &no_tab,
         chrono::Utc::now(),
         None,
     )
@@ -796,6 +924,100 @@ fn a_restore_the_guard_refuses_tells_the_tab_nothing() {
         Some(recorded),
         "a refused restore leaves the tab's record of its file alone"
     );
+}
+
+#[test]
+fn a_version_reads_as_the_tab_holding_its_note_reads_it() {
+    let app = Running::new();
+    let russian = "Привет! Встретимся завтра утром у метро.\n";
+    let bytes = TextEncoding::from_label("windows-1251")
+        .expect("an encoding")
+        .encode(russian)
+        .expect("Windows-1251 text")
+        .into_owned();
+    let (id, path) = app.open("Call.md", &bytes);
+    reopen_with_encoding_inner(&app.state, &id, "KOI8-R").expect("the person chose KOI8-R");
+    let shown = read_buffer_content_inner(&app.state, &id).expect("the tab reads its file");
+    let shown = String::from_utf8(shown).expect("UTF-8");
+    let version = app.version_holding(&path, &bytes);
+
+    assert_eq!(
+        note_version_content_for_tab(&app.state, version).expect("the text of an entry"),
+        shown
+    );
+
+    save_buffer_content_inner(&app.state, &id, &format!("{shown}Буду в девять.\n")).expect("save");
+    let hunks = compare_note_version_for_tab(&app.state, version).expect("compare");
+    assert_eq!(
+        changed_lines(&hunks),
+        vec![(LineKind::Removed, "Буду в девять.")]
+    );
+
+    close_buffer_inner(&app.state, &id).expect("close the tab");
+    assert_eq!(
+        note_version_content_for_tab(&app.state, version).expect("the text of an entry"),
+        russian,
+        "a note no tab holds reads as an open would read it"
+    );
+}
+
+#[test]
+fn an_edit_beside_a_restored_text_is_read_in_the_encoding_the_person_chose() {
+    let app = Running::new();
+    // Two characters whose GBK bytes are also two characters of UTF-8.
+    let gbk = TextEncoding::from_label("GBK").expect("an encoding");
+    let holding = |line: &str| {
+        let text = format!("[目录]\n{line}\n");
+        gbk.encode(&text).expect("GBK text").into_owned()
+    };
+    let (id, path) = app.open("Index.md", holding("1"));
+    reopen_with_encoding_inner(&app.state, &id, "GBK").expect("the person chose GBK");
+    save_buffer_content_inner(&app.state, &id, "[目录]\n2\n").expect("save");
+
+    let first = app.version_holding(&path, &holding("1"));
+    restore_note_version_for_tab(&app.state, first).expect("restore");
+    std::fs::write(&path, holding("3")).expect("another program changes the line below");
+
+    let read = read_buffer_content_inner(&app.state, &id).expect("the tab reads its file");
+    assert_eq!(String::from_utf8(read).expect("UTF-8"), "[目录]\n3\n");
+}
+
+/// Long enough for the detection to settle on Windows-1252.
+const FRENCH: &str = "Le caf\u{e9} est tr\u{e8}s bon, \u{e0} c\u{f4}t\u{e9} de la fen\u{ea}tre. \
+D\u{e9}j\u{e0} vu, d\u{e9}j\u{e0} lu, d\u{e9}j\u{e0} \u{e9}crit.\n";
+
+/// The row follows a file another program converted, so a version from before
+/// that is in an encoding the row no longer names.
+#[test]
+fn a_version_from_before_its_note_was_converted_is_read_in_its_own_encoding() {
+    let legacy = TextEncoding::windows_1252();
+    let in_legacy = |text: &str| legacy.encode(text).expect("Windows-1252 text").into_owned();
+    let app = Running::new();
+    let (id, path) = app.open("Lettre.txt", in_legacy(FRENCH));
+    assert_eq!(app.encoding_of(&id), Some(legacy));
+    std::fs::write(&path, FRENCH).expect("convert to UTF-8");
+    read_buffer_content_inner(&app.state, &id).expect("the reload");
+    assert_eq!(app.encoding_of(&id), Some(TextEncoding::utf8()));
+    let older = app.version_holding(&path, &in_legacy(FRENCH));
+
+    let events = app.events();
+    restore_note_version_for_tab(&app.state, older).expect("restore");
+
+    let raised = external_events(&events);
+    assert!(
+        matches!(
+            raised.as_slice(),
+            [JotraEvent::BufferExternal { disk_hash: Some(hash), .. }]
+                if *hash == jotra_core::hash::comparison_digest_hex(FRENCH.as_bytes())
+        ),
+        "the tab is told of the text it is about to read: {raised:?}"
+    );
+    let read = read_buffer_content_inner(&app.state, &id).expect("the tab reads the version");
+    assert_eq!(String::from_utf8(read).expect("UTF-8"), FRENCH);
+    assert_eq!(app.encoding_of(&id), Some(legacy));
+    let edited = format!("{FRENCH}cr\u{e8}me\n");
+    save_buffer_content_inner(&app.state, &id, &edited).expect("the next save");
+    assert_eq!(std::fs::read(&path).expect("read"), in_legacy(&edited));
 }
 
 #[test]

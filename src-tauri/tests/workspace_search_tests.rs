@@ -72,6 +72,7 @@ fn content_search_streams_batches_and_final_outcome() {
 
     let outcome = run_content_search(
         root,
+        Path::new(""),
         counter,
         "needle".to_string(),
         GrepLimits::default(),
@@ -100,6 +101,50 @@ fn content_search_streams_batches_and_final_outcome() {
 }
 
 #[test]
+fn content_search_of_a_folder_around_the_notes_folder_leaves_it_out() {
+    let ws = TempDir::new().unwrap();
+    for i in 0..20 {
+        write_file(ws.path(), &format!("Notes/{i}.md"), "needle");
+    }
+    write_file(ws.path(), "Notes2/plan.md", "needle");
+    write_file(ws.path(), "code/app.ts", "needle");
+    let notes = ws.path().join("Notes");
+
+    let found = |folder: &Path| {
+        let root = jotra_tauri_lib::security::canonicalize_root(folder).unwrap();
+        let paths: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let sink = paths.clone();
+        let emit: Arc<dyn Fn(SearchBatch) + Send + Sync> = Arc::new(move |batch| {
+            let found = batch.hits.into_iter().map(|hit| hit.path);
+            sink.lock().unwrap().extend(found);
+        });
+        let limits = GrepLimits {
+            max_results: 5,
+            ..GrepLimits::default()
+        };
+        let outcome = run_content_search(
+            root,
+            &notes,
+            Arc::new(AtomicU64::new(0)),
+            "needle".to_string(),
+            limits,
+            emit,
+            None,
+        )
+        .unwrap();
+        let paths = paths.lock().unwrap().clone();
+        (paths, outcome.hit_count, outcome.truncated)
+    };
+
+    let beside = vec!["Notes2/plan.md".to_string(), "code/app.ts".to_string()];
+    assert_eq!(found(ws.path()), (beside, 2, false));
+    // The notes folder itself is searched like any other when it is asked for.
+    let (paths, _, truncated) = found(&notes);
+    assert_eq!(paths.len(), 5);
+    assert!(truncated);
+}
+
+#[test]
 fn content_search_second_call_bumps_generation() {
     let ws = TempDir::new().unwrap();
     write_file(ws.path(), "a.rs", "needle");
@@ -114,6 +159,7 @@ fn content_search_second_call_bumps_generation() {
             Arc::new(move |b| sink.lock().unwrap().push(b.generation));
         run_content_search(
             root.clone(),
+            Path::new(""),
             counter.clone(),
             "needle".to_string(),
             GrepLimits::default(),
@@ -164,6 +210,7 @@ fn content_search_superseded_mid_flight_reports_cancelled() {
     };
     let outcome = run_content_search(
         root,
+        Path::new(""),
         counter,
         "needle".to_string(),
         limits,
@@ -213,6 +260,7 @@ fn palette_search_with_one_started_from(lane: SearchLane) -> GrepOutcome {
             if !started.swap(true, Ordering::SeqCst) {
                 run_content_search(
                     other_root.clone(),
+                    Path::new(""),
                     generations.counter(lane),
                     "needle".to_string(),
                     GrepLimits::default(),
@@ -229,6 +277,7 @@ fn palette_search_with_one_started_from(lane: SearchLane) -> GrepOutcome {
     };
     run_content_search(
         root,
+        Path::new(""),
         generations.counter(SearchLane::Palette),
         "needle".to_string(),
         limits,

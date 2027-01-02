@@ -9,7 +9,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use crate::ai::providers::{BodyRules, Wire};
+use crate::ai::providers::{self, BodyRules, Wire};
 use crate::chat::MAX_REPLY_TOKENS;
 
 /// Sampling temperature used for every rewrite. Low, to keep edits faithful.
@@ -96,7 +96,7 @@ pub enum PolishError {
     #[error("there is no text to rewrite")]
     EmptyText,
     /// The feature's master switch is off.
-    #[error("Rewriting is turned off.")]
+    #[error("Rewrite is off in Jotra. Turn it on in Settings, Apps.")]
     Disabled,
     /// The configured base URL did not parse, or carried no host.
     #[error("The base URL is not a valid URL.")]
@@ -110,13 +110,13 @@ pub enum PolishError {
     #[error("Choose a model in Settings, Apps, Rewrite.")]
     ModelRequired,
     /// The one-time send notice for this host has not been accepted.
-    #[error("Confirm sending text to {host} first.")]
+    #[error("Allow sending text to {host} in Settings, Apps, Rewrite.")]
     ConsentRequired {
         /// The host awaiting consent, as stored in `consented_hosts`.
         host: String,
     },
     /// No API key is stored for the hosted provider.
-    #[error("Add an API key for {host} first.")]
+    #[error("Add an API key for {host} in Settings, Apps, Rewrite.")]
     ApiKeyRequired {
         /// The host the missing key belongs to.
         host: String,
@@ -162,10 +162,24 @@ impl EndpointTarget {
         self.is_hosted && !self.is_private_network
     }
 
-    /// Whether a stored key may go with a request: to a hosted endpoint, and
-    /// never over plain http, where it would cross the network readable.
-    pub fn takes_key(&self) -> bool {
-        self.is_hosted && (self.is_encrypted || !self.is_private_network)
+    /// Whether a request may carry the key stored for `provider`. To a hosted
+    /// endpoint it may, never over plain http to a private address, where the
+    /// key would cross the network readable. On this machine it may only when
+    /// `provider` is a local one: the key of a typed address may have been
+    /// saved for another host.
+    pub fn takes_key(&self, provider: &str) -> bool {
+        if self.is_hosted {
+            self.is_encrypted || !self.is_private_network
+        } else {
+            providers::is_local(provider)
+        }
+    }
+
+    /// Whether a request goes straight to its host, past the system proxy: to
+    /// this machine, or to an address on a private network. A proxy would
+    /// carry the text, and the key with it, to a host nobody allowed.
+    pub fn goes_direct(&self) -> bool {
+        !self.is_hosted || self.is_private_network
     }
 }
 
@@ -576,15 +590,61 @@ mod tests {
     fn a_key_never_goes_over_plain_http() {
         let plain = resolve_endpoint("http://192.168.1.20:11434/v1").unwrap();
         assert!(!plain.is_encrypted);
-        assert!(!plain.takes_key());
+        assert!(!plain.takes_key("custom"));
         let encrypted = resolve_endpoint("https://192.168.1.20/v1").unwrap();
-        assert!(encrypted.takes_key());
+        assert!(encrypted.takes_key("custom"));
         assert!(resolve_endpoint("https://api.deepseek.com/v1")
             .unwrap()
-            .takes_key());
+            .takes_key("deepseek"));
         assert!(!resolve_endpoint("http://localhost:11434/v1")
             .unwrap()
-            .takes_key());
+            .takes_key("custom"));
+    }
+
+    #[test]
+    fn on_this_machine_only_a_local_provider_s_key_goes_with_a_request() {
+        for base in ["http://localhost:1337/v1", "http://127.0.0.1:1337/v1"] {
+            let here = resolve_endpoint(base).unwrap();
+            for local in ["jan", "ollama", "lmstudio", "llamacpp"] {
+                assert!(here.takes_key(local), "{local} at {base}");
+            }
+            for other in [
+                "custom",
+                "apple",
+                "openai",
+                "dictation.openai",
+                "dictation.custom.http://localhost:1337",
+                "",
+            ] {
+                assert!(!here.takes_key(other), "{other} at {base}");
+            }
+        }
+        let private = resolve_endpoint("http://192.168.1.20:11434/v1").unwrap();
+        assert!(!private.takes_key("custom"));
+        assert!(!private.takes_key("jan"));
+    }
+
+    #[test]
+    fn a_request_to_this_machine_or_a_private_network_goes_direct() {
+        for base in [
+            "http://127.0.0.1:1337/v1",
+            "http://localhost:11434/v1",
+            "https://localhost/v1",
+            "http://[::1]:8080/v1",
+            "http://192.168.1.20:11434/v1",
+            "https://10.0.0.5/v1",
+            "http://100.101.102.103:11434/v1",
+        ] {
+            assert!(resolve_endpoint(base).unwrap().goes_direct(), "{base}");
+        }
+        for base in [
+            "https://api.openai.com/v1",
+            "https://localhost.example.com/v1",
+            "https://nas.local/v1",
+            "https://8.8.8.8/v1",
+        ] {
+            assert!(!resolve_endpoint(base).unwrap().goes_direct(), "{base}");
+        }
     }
 
     #[test]

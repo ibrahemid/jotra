@@ -38,7 +38,7 @@ use jotra_core::polish;
 use tauri::{AppHandle, Manager};
 use tauri_plugin_opener::OpenerExt;
 
-use super::ai::{self, AiKeyState, AiState};
+use super::ai::{self, AiKeyState};
 use crate::poison::recover_poison;
 use crate::state::AppState;
 
@@ -97,8 +97,8 @@ struct ActiveFlow {
     addr: SocketAddr,
 }
 
-/// Session state for the connect flow, managed alongside [`AiState`] so the
-/// key store is not widened by something that is not a key.
+/// Session state for the connect flow, managed alongside [`super::ai::AiState`]
+/// so the key store is not widened by something that is not a key.
 #[derive(Default)]
 pub struct ConnectState {
     active: Mutex<Option<ActiveFlow>>,
@@ -527,12 +527,15 @@ pub async fn ai_openrouter_connect(app: AppHandle) -> Result<AiKeyState, String>
     let stored = match exchange_key(&code, verifier.as_str(), move |_, _| fetched) {
         // The same path a typed key takes: the store, the cache invalidation
         // and the memory fallback are not written twice.
-        Ok(key) => ai::ai_set_api_key(
-            app.state::<AiState>(),
-            app.state::<AppState>(),
-            PROVIDER.to_string(),
-            key,
-        ),
+        Ok(key) => ai::ai_set_api_key(app.clone(), PROVIDER.to_string(), key)
+            .await
+            .map_err(|_| {
+                tracing::warn!(
+                    outcome = ConnectError::Exchange.outcome(),
+                    "the issued key could not be stored"
+                );
+                ConnectError::Exchange.message()
+            }),
         Err(_) => {
             tracing::info!(
                 outcome = ConnectError::Exchange.outcome(),

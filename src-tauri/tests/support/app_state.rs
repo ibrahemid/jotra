@@ -23,6 +23,7 @@ use jotra_storage::database::migrations::run_migrations;
 use jotra_storage::layout_state::LayoutStateStore;
 use jotra_storage::note_history::NoteHistoryStore;
 use jotra_storage::notes_index::NotesIndexStore;
+use jotra_storage::pane_layout::PaneLayoutStore;
 use jotra_storage::tab_rows::TabRowStore;
 use jotra_tauri_lib::fts_scheduler::FtsScheduler;
 use jotra_tauri_lib::preview::handler::RenderCache;
@@ -41,6 +42,7 @@ pub struct AppStateBuilder {
     notes_dir: PathBuf,
     notes_root_fallback: Option<NotesRootFallback>,
     workspace_root: Option<PathBuf>,
+    first_launch: bool,
     store_notes_root: bool,
     shared_notes_index: bool,
     builtin_renderers: bool,
@@ -54,6 +56,7 @@ impl AppStateBuilder {
             notes_dir: jotra_dir.join("Jotra"),
             notes_root_fallback: None,
             workspace_root: None,
+            first_launch: false,
             store_notes_root: false,
             shared_notes_index: false,
             builtin_renderers: false,
@@ -75,6 +78,12 @@ impl AppStateBuilder {
     /// The open workspace folder, held by both the state and its file index.
     pub fn workspace_root(mut self, root: Option<PathBuf>) -> Self {
         self.workspace_root = root;
+        self
+    }
+
+    /// A launch that found no config file, its question not answered yet.
+    pub fn first_launch(mut self) -> Self {
+        self.first_launch = true;
         self
     }
 
@@ -159,7 +168,7 @@ impl AppStateBuilder {
             jotra_dir,
             buffers_dir,
             notes_root: RwLock::new(notes_root),
-            first_run: false,
+            first_run: self.first_launch,
             first_run_finished: AtomicBool::new(false),
             menu_plan: Mutex::new(None),
             retitle_watch: Arc::new(jotra_tauri_lib::first_run::RetitleWatch::new()),
@@ -190,11 +199,14 @@ impl AppStateBuilder {
             layout_state: LayoutStateStore::new(open_database(&db_path).expect("layout db")),
             tab_rows: TabRowStore::new(open_database(&db_path).expect("tab rows db")),
             command_usage: CommandUsageStore::new(open_database(&db_path).expect("usage db")),
+            pane_layout: PaneLayoutStore::new(open_database(&db_path).expect("pane layout db")),
             config_diagnostics: Mutex::new(Vec::new()),
             recovered_buffers: Mutex::new(Vec::new()),
+            replaced_databases: Mutex::new(Vec::new()),
             was_dirty_shutdown: false,
             workspace_root: Mutex::new(self.workspace_root.clone()),
             workspace_watcher: Mutex::new(None),
+            folder_asks: Default::default(),
             inbox_root: Mutex::new(None),
             inbox_watcher: Mutex::new(None),
             fts_scheduler: FtsScheduler::new(),

@@ -46,8 +46,9 @@ body {
 /* Mixed-direction documents: every text block resolves its own direction from
    its first strong character, so an Arabic paragraph reads right-to-left in an
    otherwise left-to-right document. Deliberately not applied to pre/code, which
-   stay left-to-right. List markers and the blockquote rail stay on the left:
-   both follow the `direction` property, which plaintext does not change. */
+   stay left-to-right. List markers and the blockquote rail follow the
+   `direction` property, which plaintext does not change: a `dir` moves them,
+   and the Markdown renderer writes one on every block that needs it. */
 p,
 h1, h2, h3, h4, h5, h6,
 li,
@@ -56,6 +57,17 @@ th, td,
 figcaption,
 dt, dd {
   unicode-bidi: plaintext;
+}
+
+/* A `dir` that names a side wins over the first letter, and over the rules for
+   code below. */
+[dir="ltr"]:not(bdo) {
+  direction: ltr;
+  unicode-bidi: isolate;
+}
+[dir="rtl"]:not(bdo) {
+  direction: rtl;
+  unicode-bidi: isolate;
 }
 
 ::selection {
@@ -134,8 +146,9 @@ mark {
 /* Blockquote — hairline accent rail, recessed tone. */
 blockquote {
   margin: 1.6em 0;
-  padding: 0.2em 0 0.2em 1.4em;
-  border-left: 3px solid var(--jotra-preview-accent);
+  padding: 0.2em 0;
+  padding-inline-start: 1.4em;
+  border-inline-start: 3px solid var(--jotra-preview-accent);
   color: var(--jotra-preview-muted);
   font-style: italic;
 }
@@ -151,23 +164,44 @@ hr {
 /* Lists — restored rhythm and indentation. */
 ul, ol {
   margin: 0 0 1.15em;
-  padding-left: 1.5em;
+  padding-inline-start: 1.5em;
 }
 
 li { margin: 0.3em 0; }
 li > ul, li > ol { margin: 0.3em 0; }
+
+/* An item that reads the other way than its list has its marker on the side
+   the list leaves no room at, and a browser aligns it with the list. */
+ul:not([dir="rtl"]) > li[dir="rtl"],
+ol:not([dir="rtl"]) > li[dir="rtl"],
+ul[dir="rtl"] > li[dir="ltr"],
+ol[dir="rtl"] > li[dir="ltr"] {
+  margin-inline-start: 1.5em;
+  text-align: start;
+}
 
 ul { list-style: square; }
 li::marker { color: var(--jotra-preview-subtle); }
 
 dl { margin: 0 0 1.15em; }
 dt { font-weight: 650; margin-top: 0.8em; }
-dd { margin: 0.2em 0 0 1.5em; color: var(--jotra-preview-muted); }
+dd { margin: 0.2em 0 0; margin-inline-start: 1.5em; color: var(--jotra-preview-muted); }
 
 /* Inline code and code blocks reuse the editor's mono + highlight tokens. */
 code, kbd, samp, pre {
   font-family: var(--jotra-preview-font-mono);
   font-feature-settings: "liga" 0;
+}
+
+/* Code and formulas read left to right in text of either direction. */
+code, kbd, samp, .math {
+  direction: ltr;
+  unicode-bidi: isolate;
+}
+
+/* So does a code block, and an embedded note starts over on the left. */
+pre, .jotra-embed {
+  direction: ltr;
 }
 
 :not(pre) > code {
@@ -227,6 +261,11 @@ th, td {
   padding: 0.5em 0.8em;
   text-align: left;
   border-bottom: 1px solid var(--jotra-preview-border-soft);
+}
+
+table[dir="rtl"] th,
+table[dir="rtl"] td {
+  text-align: right;
 }
 
 thead th {

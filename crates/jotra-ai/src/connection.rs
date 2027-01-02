@@ -14,17 +14,21 @@
 //! - Consent precedes every request to a hosted endpoint, the reachability
 //!   probe included: the probe carries the key, so it is gated by
 //!   [`probe_gate`] exactly as a rewrite is gated by [`prepare_request`].
+//! - A request to this machine or to a private address goes past the system
+//!   proxy ([`jotra_core::polish::EndpointTarget::goes_direct`]), so its text
+//!   and its key reach no other host.
 //! - API keys never touch `config.toml`, the database, or disk ([`crate::keys`]).
 //!   A key read back from the store is cached in memory for the session,
 //!   because each keychain read can raise a system password prompt; that cache
 //!   is process-local and dies with the process.
-//! - Only lengths, status codes and a refusal's [`RejectCode`] word are logged.
+//! - Only lengths, status codes, a refusal's [`RejectCode`] word and the HTTP
+//!   library's own line about a failed request, without its URL, are logged.
 //!   Prompt text, response text, and keys never reach the logs or error
 //!   strings shown to the user.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::convert::Infallible;
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
 use futures_util::StreamExt;
@@ -57,13 +61,31 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// nothing to show for them (2026-09-17).
 const READ_TIMEOUT: Duration = Duration::from_secs(120);
 
+/// The answer to saving a key with nothing in it.
+pub const EMPTY_KEY: &str = "The API key is empty.";
+/// The answer to clearing a key the store would not delete.
+const KEY_NOT_DELETED: &str = "The key store did not delete the API key.";
+
+/// The state of a key only this session's memory holds.
+const HELD_IN_MEMORY: AiKeyState = AiKeyState {
+    is_set: true,
+    memory_only: true,
+};
+
 /// Session-scoped state of the connection: the key store and its cache, the
 /// rewrites in flight, and the model lists read this session.
 pub struct AiState {
     /// Where keys are kept on this platform.
     store: Box<dyn KeyStore>,
+    /// The turn to use the store, held for as long as it takes to answer, a
+    /// password prompt included. A second reader waits here and then finds the
+    /// first one's answer in the cache. Neither map below is held meanwhile,
+    /// so what is already known is answered at once.
+    store_turn: Mutex<()>,
     /// In-memory keys, keyed by provider id, used only when the store is
-    /// unavailable or access was denied. Never persisted.
+    /// unavailable, access was denied, or config.toml could not record a local
+    /// provider's key. One here is newer than any the store holds. Never
+    /// persisted.
     keys: Mutex<HashMap<String, String>>,
     /// What the store answered for a provider this session: `Some(key)` when
     /// one is stored, `None` when the lookup succeeded and found nothing.
@@ -72,9 +94,11 @@ pub struct AiState {
     /// unsigned build gets a fresh prompt after each rebuild because the ACL is
     /// bound to the code signature. Answering "is a key set?" and "give me the
     /// key" from this cache keeps that to at most one prompt per session
-    /// instead of one per rewrite. Invalidated whenever a key is set or
-    /// cleared. Never persisted, never logged.
+    /// instead of one per rewrite. Invalidated whenever the store takes or
+    /// deletes a key. Never persisted, never logged.
     key_cache: Mutex<HashMap<String, Option<String>>>,
+    /// The turn to change a key ([`AiState::key_change`]).
+    key_changes: Mutex<()>,
     /// The token that stops each in-flight stream, keyed by the frontend's
     /// request id.
     tasks: Mutex<HashMap<String, CancellationToken>>,
@@ -85,9 +109,6 @@ pub struct AiState {
     /// a send be refused before a request is built, without the send reading
     /// the network itself. Never persisted.
     catalogs: Mutex<HashMap<String, ModelCatalog>>,
-    /// Local providers a key was saved for. The store is asked about no other
-    /// local provider.
-    local_keys: Mutex<HashSet<String>>,
 }
 
 impl AiState {
@@ -100,52 +121,12 @@ impl AiState {
     pub fn with_store(store: Box<dyn KeyStore>) -> Self {
         Self {
             store,
+            store_turn: Mutex::new(()),
             keys: Mutex::new(HashMap::new()),
             key_cache: Mutex::new(HashMap::new()),
+            key_changes: Mutex::new(()),
             tasks: Mutex::new(HashMap::new()),
             catalogs: Mutex::new(HashMap::new()),
-            local_keys: Mutex::new(HashSet::new()),
-        }
-    }
-
-    /// Takes up the local providers the config says a key was saved for.
-    pub fn restore_local_keys(&self, providers: &[String]) {
-        let mut local = recover_poison(
-            self.local_keys.lock(),
-            "jotra_ai::connection::restore_local_keys",
-        );
-        local.extend(
-            providers
-                .iter()
-                .filter(|id| providers::is_local(id))
-                .cloned(),
-        );
-    }
-
-    /// Whether the store may be asked for a provider's key. A local provider
-    /// has one only once it was saved, and asking for one that is not there
-    /// could raise a password prompt for nothing.
-    fn reads_store_for(&self, account: &str) -> bool {
-        !providers::is_local(account)
-            || recover_poison(
-                self.local_keys.lock(),
-                "jotra_ai::connection::reads_store_for",
-            )
-            .contains(account)
-    }
-
-    fn note_local_key(&self, provider: &str, saved: bool) {
-        if !providers::is_local(provider) {
-            return;
-        }
-        let mut local = recover_poison(
-            self.local_keys.lock(),
-            "jotra_ai::connection::note_local_key",
-        );
-        if saved {
-            local.insert(provider.to_string());
-        } else {
-            local.remove(provider);
         }
     }
 
@@ -171,70 +152,127 @@ impl AiState {
 
     /// The key stored for one account, from the store or from this session's
     /// memory. The account is the provider id, so the surface asking for it
-    /// never reaches another provider's credential.
-    pub fn key(&self, account: &str) -> Option<String> {
-        let memory = recover_poison(self.keys.lock(), "jotra_ai::connection::key");
-        resolve_key(self, &memory, account)
+    /// never reaches another provider's credential. `may_hold` is
+    /// [`AiConfig::may_hold_key`]: without it the store is not asked.
+    pub fn key(&self, account: &str, may_hold: bool) -> Option<String> {
+        resolve_key(self, &self.memory_of(account), account, may_hold)
     }
 
     /// The key for one account from what this session already holds, without
-    /// reading the store ([`resolve_held_key`]).
-    pub fn held_key(&self, account: &str) -> Result<Option<String>, KeyStoreUnread> {
+    /// reading the store ([`resolve_held_key`]) or waiting for someone who
+    /// does. `may_hold` is as in [`AiState::key`].
+    pub fn held_key(
+        &self,
+        account: &str,
+        may_hold: bool,
+    ) -> Result<Option<String>, KeyStoreUnread> {
         let memory = recover_poison(self.keys.lock(), "jotra_ai::connection::held_key");
         let cache = recover_poison(self.key_cache.lock(), "jotra_ai::connection::held_key");
-        resolve_held_key(&cache, &memory, account, self.reads_store_for(account))
+        let asks = asks_store(&memory, account, may_hold);
+        resolve_held_key(&cache, &memory, account, asks)
     }
 
     /// Whether a key is stored for one account, and whether it is confined to
-    /// this session's memory.
-    pub fn key_state(&self, account: &str) -> AiKeyState {
-        let memory = recover_poison(self.keys.lock(), "jotra_ai::connection::key_state");
-        key_state(self, &memory, account)
+    /// this session's memory. `may_hold` is as in [`AiState::key`].
+    pub fn key_state(&self, account: &str, may_hold: bool) -> AiKeyState {
+        key_state(self, &self.memory_of(account), account, may_hold)
     }
 
-    /// Stores a provider key. Prefers the store; when it refuses, holds the key
-    /// in memory for the session and reports that state. Never writes the key
-    /// to disk and never returns it.
+    /// What memory holds for one account, copied so the map is free while the
+    /// store answers.
+    fn memory_of(&self, account: &str) -> HashMap<String, String> {
+        recover_poison(self.keys.lock(), "jotra_ai::connection::memory_of")
+            .get(account)
+            .map(|key| HashMap::from([(account.to_string(), key.clone())]))
+            .unwrap_or_default()
+    }
+
+    fn store_turn(&self) -> MutexGuard<'_, ()> {
+        recover_poison(self.store_turn.lock(), "jotra_ai::connection::store_turn")
+    }
+
+    /// The turn to change a key. Held across the store and config.toml's
+    /// record of it, so a save and a clear at once cannot leave one without
+    /// the other.
+    pub fn key_change(&self) -> MutexGuard<'_, ()> {
+        recover_poison(self.key_changes.lock(), "jotra_ai::connection::key_change")
+    }
+
+    /// Stores a provider key. Prefers the store; when it refuses, or does not
+    /// outlive the process, holds the key in memory for the session and reports
+    /// that state. Never writes the key to disk and never returns it.
     pub fn set_key(&self, provider: &str, key: &str) -> Result<AiKeyState, String> {
         if key.is_empty() {
-            return Err("The API key is empty.".to_string());
+            return Err(EMPTY_KEY.to_string());
         }
+        let _turn = self.store_turn();
+        let stored = self.store.set(provider, key);
         let mut memory = recover_poison(self.keys.lock(), "jotra_ai::connection::set_key");
-        invalidate_keychain_cache(self, provider);
-        self.note_local_key(provider, true);
-        match self.store.set(provider, key) {
+        match stored {
             Ok(()) => {
-                memory.remove(provider);
-                Ok(AiKeyState {
-                    is_set: true,
-                    memory_only: !self.store.is_persistent(),
-                })
+                invalidate_keychain_cache(self, provider);
+                if self.store.is_persistent() {
+                    memory.remove(provider);
+                    return Ok(AiKeyState {
+                        is_set: true,
+                        memory_only: false,
+                    });
+                }
             }
+            // `reason` is a store error; it never contains the key.
             Err(reason) => {
-                // `reason` is a store error; it never contains the key.
                 tracing::warn!(error = %reason, "key store unavailable; holding key in memory for this session");
-                memory.insert(provider.to_string(), key.to_string());
-                Ok(AiKeyState {
-                    is_set: true,
-                    memory_only: true,
-                })
             }
         }
+        memory.insert(provider.to_string(), key.to_string());
+        Ok(HELD_IN_MEMORY)
+    }
+
+    /// Holds a key in memory for this session and leaves the store as it is:
+    /// for a key the next launch would not know to ask the store for.
+    pub fn hold_key(&self, provider: &str, key: &str) -> Result<AiKeyState, String> {
+        if key.is_empty() {
+            return Err(EMPTY_KEY.to_string());
+        }
+        recover_poison(self.keys.lock(), "jotra_ai::connection::hold_key")
+            .insert(provider.to_string(), key.to_string());
+        Ok(HELD_IN_MEMORY)
     }
 
     /// Removes a provider key from both the store and memory.
-    pub fn clear_key(&self, provider: &str) -> AiKeyState {
+    ///
+    /// The store is asked first. When it will not delete the key, the call
+    /// fails and nothing is dropped, so the key still reads as set and can be
+    /// cleared again. A key only this session holds goes either way.
+    /// `may_hold` is as in [`AiState::key`].
+    pub fn clear_key(&self, provider: &str, may_hold: bool) -> Result<AiKeyState, String> {
+        let _turn = self.store_turn();
+        let deleted = self.store.delete(provider);
         let mut memory = recover_poison(self.keys.lock(), "jotra_ai::connection::clear_key");
+        if let Err(reason) = deleted {
+            if !memory.contains_key(provider) || self.is_known_stored(provider, may_hold) {
+                tracing::warn!(error = %reason, "the key store did not delete a key");
+                return Err(KEY_NOT_DELETED.to_string());
+            }
+            tracing::debug!(error = %reason, "key store delete failed for a key held in memory");
+        }
         memory.remove(provider);
         invalidate_keychain_cache(self, provider);
-        if let Err(reason) = self.store.delete(provider) {
-            tracing::debug!(error = %reason, "key store delete failed");
-        }
-        self.note_local_key(provider, false);
-        AiKeyState {
+        Ok(AiKeyState {
             is_set: false,
             memory_only: false,
-        }
+        })
+    }
+
+    /// Whether the store holds a key for `provider` as far as anything says,
+    /// beside a newer one in memory: it answered one this session, or
+    /// config.toml lists the local provider.
+    fn is_known_stored(&self, provider: &str, may_hold: bool) -> bool {
+        let cache = recover_poison(
+            self.key_cache.lock(),
+            "jotra_ai::connection::is_known_stored",
+        );
+        matches!(cache.get(provider), Some(Some(_))) || (may_hold && providers::is_local(provider))
     }
 
     /// Registers the token that stops a rewrite, before its task starts, so a
@@ -266,15 +304,35 @@ impl Default for AiState {
     }
 }
 
+/// Whether the store is asked for `account`. A key in memory is newer than the
+/// store's, which would have replaced it there.
+fn asks_store(memory: &HashMap<String, String>, account: &str, may_hold: bool) -> bool {
+    may_hold && !memory.contains_key(account)
+}
+
 /// [`resolve_stored_key`] against this session's store, with a store failure
-/// read as "nothing here" so the caller falls through to the memory map.
-fn cached_store_get(ai: &AiState, account: &str) -> Option<String> {
-    match resolve_stored_key(
-        ai.store.as_ref(),
-        &ai.key_cache,
-        account,
-        ai.reads_store_for(account),
-    ) {
+/// read as "nothing here" so the caller falls through to the memory map. An
+/// answer the cache has needs no turn.
+fn cached_store_get(
+    ai: &AiState,
+    memory: &HashMap<String, String>,
+    account: &str,
+    may_hold: bool,
+) -> Option<String> {
+    if !asks_store(memory, account, may_hold) {
+        return None;
+    }
+    let known = recover_poison(
+        ai.key_cache.lock(),
+        "jotra_ai::connection::cached_store_get",
+    )
+    .get(account)
+    .cloned();
+    if let Some(answer) = known {
+        return answer;
+    }
+    let _turn = ai.store_turn();
+    match resolve_stored_key(ai.store.as_ref(), &ai.key_cache, account, may_hold) {
         Ok(found) => found,
         Err(reason) => {
             tracing::debug!(error = %reason, "key store read failed; falling back to memory");
@@ -292,8 +350,13 @@ fn invalidate_keychain_cache(ai: &AiState, account: &str) {
     cache.remove(account);
 }
 
-fn key_state(ai: &AiState, memory: &HashMap<String, String>, account: &str) -> AiKeyState {
-    match cached_store_get(ai, account) {
+fn key_state(
+    ai: &AiState,
+    memory: &HashMap<String, String>,
+    account: &str,
+    may_hold: bool,
+) -> AiKeyState {
+    match cached_store_get(ai, memory, account, may_hold) {
         // A store that dies with the process is the session-only warning the
         // key row shows, whichever platform put us on one.
         Some(_) => AiKeyState {
@@ -304,8 +367,17 @@ fn key_state(ai: &AiState, memory: &HashMap<String, String>, account: &str) -> A
     }
 }
 
-fn resolve_key(ai: &AiState, memory: &HashMap<String, String>, account: &str) -> Option<String> {
-    resolve_key_from(cached_store_get(ai, account), memory, account)
+fn resolve_key(
+    ai: &AiState,
+    memory: &HashMap<String, String>,
+    account: &str,
+    may_hold: bool,
+) -> Option<String> {
+    resolve_key_from(
+        cached_store_get(ai, memory, account, may_hold),
+        memory,
+        account,
+    )
 }
 
 /// What the UI needs to know about the configured endpoint before running a
@@ -330,9 +402,12 @@ pub struct AiEndpointState {
     pub is_consented: bool,
     /// Whether a key is stored for the current provider, and where it lives.
     pub key_state: AiKeyState,
-    /// A request carries the stored key: one is set and the target takes it
-    /// ([`polish::EndpointTarget::takes_key`]), which an https address on a
-    /// private network does.
+    /// A request may carry the provider's key, whether or not one is stored
+    /// ([`polish::EndpointTarget::takes_key`]).
+    pub takes_key: bool,
+    /// A request carries the stored key: one is set and the target takes it,
+    /// which an https address on a private network and a local provider's own
+    /// row do.
     pub sends_key: bool,
     /// The connection's provider id, so the UI names the row it is reporting.
     pub provider: String,
@@ -347,28 +422,18 @@ pub struct AiEndpointState {
 /// password prompt to compute a value nothing reads.
 pub fn needs_key_lookup(cfg: &AiConfig) -> bool {
     polish::resolve_endpoint(&cfg.effective_base_url())
-        .map(|t| takes_key(&t, &cfg.provider))
+        .map(|target| target.takes_key(&cfg.provider))
         .unwrap_or(false)
 }
 
-/// Whether a request to `target` may carry `provider`'s key. Besides the
-/// endpoints [`polish::EndpointTarget::takes_key`] allows, a local provider's
-/// own key goes to that provider on this machine. A typed address on this
-/// machine gets none: its key may have been saved for another host.
-pub(crate) fn takes_key(target: &polish::EndpointTarget, provider: &str) -> bool {
-    target.takes_key() || (!target.is_hosted && providers::is_local(provider))
-}
-
 /// The key a request to `target` carries: the one stored for `provider`, read
-/// only when the target takes one ([`takes_key`]). A
-/// key stored for a provider is never sent over plain http to an address on a
-/// private network, whichever host it was saved for.
+/// only when the target takes it ([`polish::EndpointTarget::takes_key`]).
 pub(crate) fn stored_key_for(
     target: &polish::EndpointTarget,
     provider: &str,
     read_key: impl FnOnce(&str) -> Option<String>,
 ) -> Option<String> {
-    if takes_key(target, provider) {
+    if target.takes_key(provider) {
         read_key(provider)
     } else {
         None
@@ -383,7 +448,8 @@ pub fn endpoint_state_from(cfg: &AiConfig, key_state: AiKeyState) -> AiEndpointS
     match polish::resolve_endpoint(&cfg.effective_base_url()) {
         Ok(target) => AiEndpointState {
             is_consented: !target.is_hosted || is_consented(cfg, &target.host),
-            sends_key: key_state.is_set && takes_key(&target, &cfg.provider),
+            takes_key: target.takes_key(&cfg.provider),
+            sends_key: key_state.is_set && target.takes_key(&cfg.provider),
             host: Some(target.host),
             host_port: Some(target.host_port),
             is_hosted: target.is_hosted,
@@ -401,6 +467,7 @@ pub fn endpoint_state_from(cfg: &AiConfig, key_state: AiKeyState) -> AiEndpointS
             is_allowed: false,
             is_consented: false,
             key_state,
+            takes_key: false,
             sends_key: false,
             provider,
             is_on_device,
@@ -420,9 +487,13 @@ pub struct PreparedRequest {
     provider_id: String,
     body: serde_json::Value,
     api_key: Option<String>,
+    /// The host, which a failed request names.
+    host: String,
     is_localhost: bool,
-    /// The host is an address on a private network, reached without a proxy.
+    /// The host is an address on a private network, which a failed request is
+    /// worded by.
     is_private_network: bool,
+    goes_direct: bool,
 }
 
 impl std::fmt::Debug for PreparedRequest {
@@ -434,6 +505,7 @@ impl std::fmt::Debug for PreparedRequest {
             .field("has_key", &self.api_key.is_some())
             .field("is_localhost", &self.is_localhost)
             .field("is_private_network", &self.is_private_network)
+            .field("goes_direct", &self.goes_direct)
             .finish_non_exhaustive()
     }
 }
@@ -455,17 +527,31 @@ pub(crate) fn url_for_debug(url: &str) -> String {
 }
 
 impl PreparedRequest {
-    /// Whether the request goes to an address on a private network, which
-    /// [`build_client_for`] reaches without a proxy.
-    pub fn is_private_network(&self) -> bool {
-        self.is_private_network
+    /// What this request says once it has failed
+    /// ([`connection_error_message`]).
+    fn failure(&self, err: &reqwest::Error, has_begun: bool) -> StreamEvent {
+        StreamEvent::Error(connection_error_message(
+            err,
+            &self.host,
+            self.is_localhost,
+            self.is_private_network,
+            has_begun,
+        ))
+    }
+
+    /// Whether the request goes past the system proxy
+    /// ([`polish::EndpointTarget::goes_direct`]), which is the client
+    /// [`build_client_for`] is asked for.
+    pub fn goes_direct(&self) -> bool {
+        self.goes_direct
     }
 }
 
 /// Validates config + inputs and resolves the request. `lookup_key` maps a
-/// provider id to its key (keychain or memory); it is only consulted for
-/// hosted endpoints, after consent. A private-network host takes a key when
-/// one is stored and goes without one otherwise. Errors carry a plain,
+/// provider id to its key (keychain or memory); it is consulted last, for a
+/// hosted endpoint after consent and for a local provider, which sends the key
+/// saved for it. A local provider and a private-network host take a key when
+/// one is stored and go without one otherwise. Errors carry a plain,
 /// secret-free message for the UI.
 pub fn prepare_request(
     cfg: &AiConfig,
@@ -545,6 +631,8 @@ pub(crate) fn prepare_action(
         api_key,
         is_localhost: !target.is_hosted,
         is_private_network: target.is_private_network,
+        goes_direct: target.goes_direct(),
+        host: target.host,
     })
 }
 
@@ -859,11 +947,7 @@ pub async fn run_rewrite_stream(
     let response = match sent {
         Ok(resp) => resp,
         Err(err) => {
-            on_event(StreamEvent::Error(connection_error_message(
-                &err,
-                prepared.is_localhost,
-                prepared.is_private_network,
-            )));
+            on_event(prepared.failure(&err, false));
             return;
         }
     };
@@ -890,6 +974,7 @@ pub async fn run_rewrite_stream(
 
     let mut stream = response.bytes_stream();
     let mut lines = SseLines::default();
+    let mut has_begun = false;
     let mut is_whole = false;
     loop {
         let item = tokio::select! {
@@ -901,10 +986,11 @@ pub async fn run_rewrite_stream(
         let bytes = match item {
             Ok(b) => b,
             Err(err) => {
-                on_event(StreamEvent::Error(sanitize_ai_error(&err.to_string())));
+                on_event(prepared.failure(&err, has_begun));
                 return;
             }
         };
+        has_begun = true;
         let complete = match lines.push(&bytes) {
             Ok(complete) => complete,
             Err(LineTooLong) => {
@@ -970,20 +1056,37 @@ pub(crate) async fn reject_code_of(response: reqwest::Response) -> Option<Reject
     chat::parse_reject_code(&String::from_utf8_lossy(&body))
 }
 
-/// Turns a connection failure into a plain message, hinting at a stopped
+/// What a request to `host` says once it has failed, hinting at a stopped
 /// server when the target was loopback or an address on a private network.
+/// `has_begun` tells a reply that was cut from one that never came. The
+/// library's own line goes to the log and never into the message.
 pub(crate) fn connection_error_message(
     err: &reqwest::Error,
+    host: &str,
     is_localhost: bool,
     is_private_network: bool,
+    has_begun: bool,
 ) -> String {
-    if err.is_connect() && is_localhost {
-        return "Could not reach the local model server. Is Ollama running?".to_string();
+    tracing::warn!(
+        host,
+        connect = err.is_connect(),
+        timeout = err.is_timeout(),
+        error = %sanitize_ai_error(&err.to_string()),
+        "a request to the model server failed"
+    );
+    if err.is_connect() {
+        if is_localhost {
+            return "Could not reach the local model server. Is Ollama running?".to_string();
+        }
+        if is_private_network {
+            return PRIVATE_SERVER_UNREACHABLE.to_string();
+        }
+        return format!("Could not reach {host}.");
     }
-    if err.is_connect() && is_private_network {
-        return PRIVATE_SERVER_UNREACHABLE.to_string();
+    if err.is_timeout() && !has_begun {
+        return format!("{host} did not answer.");
     }
-    sanitize_ai_error(&err.to_string())
+    format!("The connection to {host} was lost before the reply ended.")
 }
 
 /// What a request to an address on a private network says when nothing
@@ -1058,12 +1161,12 @@ pub fn build_client_with(connect: Duration, read: Duration) -> Result<reqwest::C
         .map_err(|e| sanitize_ai_error(&e.to_string()))
 }
 
-/// [`build_client`] for a request whose host is or is not on a private
-/// network. A private-network request goes without a proxy: over http its text
-/// is unencrypted, and a system proxy would carry it to a host other than the
-/// one the person allowed.
-pub fn build_client_for(is_private_network: bool) -> Result<reqwest::Client, String> {
-    client_builder(is_private_network)
+/// [`build_client`] for a request that does or does not go past the system
+/// proxy ([`polish::EndpointTarget::goes_direct`]). One to this machine or to a
+/// private address does: over http its text and its key are unencrypted, and a
+/// proxy would carry them to a host other than the one the person chose.
+pub fn build_client_for(direct: bool) -> Result<reqwest::Client, String> {
+    client_builder(direct)
         .connect_timeout(CONNECT_TIMEOUT)
         .read_timeout(READ_TIMEOUT)
         .build()
@@ -1105,9 +1208,11 @@ pub struct AiConnectionStatus {
     /// when that list is unavailable (auth/non-2xx/unparsable) or no model is
     /// configured.
     pub model_listed: Option<bool>,
-    /// One of `ok`, `model_missing`, `unauthorized`, `server_error`, `refused`,
-    /// `timeout`, `error`, or one of the three decided before any request is
-    /// made: `invalid_url`, `consent_required`, `key_required`.
+    /// One of `ok`, `model_missing`, `unauthorized`, `key_required`,
+    /// `key_withheld`, `server_error`, `refused`, `timeout`, `error`,
+    /// `invalid_url` or `consent_required`. The last two are decided before any
+    /// request is made, and so is `key_required` for a provider that cannot go
+    /// without a key.
     pub kind: String,
     /// Sanitized fragment: host:port, a status code, or empty.
     pub detail: String,
@@ -1154,8 +1259,8 @@ fn build_http_client(budget: Duration, direct: bool) -> Result<reqwest::Client, 
         .map_err(|e| sanitize_ai_error(&e.to_string()))
 }
 
-/// Builds the connection-check client (3s connect + overall). `direct` skips
-/// the proxy for a host on a private network ([`build_client_for`]).
+/// Builds the connection-check client (3s connect + overall). `direct` goes
+/// past the system proxy ([`build_client_for`]).
 fn build_probe_client(direct: bool) -> Result<reqwest::Client, String> {
     build_http_client(PROBE_TIMEOUT, direct)
 }
@@ -1205,9 +1310,47 @@ fn list_error_kind(error: &ModelListError) -> &'static str {
         ModelListError::Unreachable => "unreachable",
         ModelListError::Timeout => "timeout",
         ModelListError::Unauthorized => "unauthorized",
+        ModelListError::KeyRequired => "key_required",
+        ModelListError::KeyWithheld => "key_withheld",
         ModelListError::Status { .. } => "status",
         ModelListError::Malformed => "malformed",
         ModelListError::ConsentRequired => "consent_required",
+    }
+}
+
+/// One request for a model list, allowed and holding its key.
+struct ListRequest {
+    provider: String,
+    url: String,
+    /// The host the list is read from, for the log line.
+    host: String,
+    api_key: Option<String>,
+    /// The address takes the provider's key, whether or not one is saved.
+    takes_key: bool,
+    goes_direct: bool,
+}
+
+impl ListRequest {
+    /// The request for `cfg`'s list at `targets`.
+    fn new(cfg: &AiConfig, targets: ListTargets, api_key: Option<String>) -> Self {
+        Self {
+            provider: cfg.provider.clone(),
+            takes_key: targets.list.takes_key(&cfg.provider),
+            goes_direct: targets.list.goes_direct(),
+            host: targets.list.host,
+            url: targets.list_url,
+            api_key,
+        }
+    }
+
+    /// What a 401 or 403 says of this request: its key is wrong, it had none
+    /// and could have, or the address asks for one it is never sent.
+    fn refusal(&self) -> ModelListError {
+        match self.api_key {
+            Some(_) => ModelListError::Unauthorized,
+            None if self.takes_key => ModelListError::KeyRequired,
+            None => ModelListError::KeyWithheld,
+        }
     }
 }
 
@@ -1354,20 +1497,23 @@ where
 /// whole, because the same words appear in ids that do answer one elsewhere.
 async fn fetch_model_ids(
     client: &reqwest::Client,
-    provider: &str,
-    list_url: &str,
-    api_key: Option<&str>,
+    request: &ListRequest,
     budget: Duration,
 ) -> Result<Vec<String>, ModelListError> {
-    let family = ListFamily::for_provider(provider);
+    let family = ListFamily::for_provider(&request.provider);
+    let api_key = request.api_key.as_deref();
     let pages = collect_list_pages(family, |cursor| async move {
-        let url = list_page_url(family, list_url, api_key, cursor.as_deref())?;
+        let url = list_page_url(family, &request.url, api_key, cursor.as_deref())?;
         fetch_list_page(client, family, &url, api_key).await
     });
     let ids = tokio::time::timeout(budget, pages)
         .await
-        .map_err(|_| ModelListError::Timeout)??;
-    Ok(match provider {
+        .map_err(|_| ModelListError::Timeout)?
+        .map_err(|error| match error {
+            ModelListError::Unauthorized => request.refusal(),
+            other => other,
+        })?;
+    Ok(match request.provider.as_str() {
         "openai" => filter_openai_ids(ids),
         _ => ids,
     })
@@ -1547,6 +1693,12 @@ fn check_status_for(error: &ModelListError, host_port: &str) -> AiConnectionStat
         ModelListError::Unauthorized => {
             AiConnectionStatus::new(true, None, "unauthorized", host_port.to_string())
         }
+        ModelListError::KeyRequired => {
+            AiConnectionStatus::new(true, None, "key_required", host_port.to_string())
+        }
+        ModelListError::KeyWithheld => {
+            AiConnectionStatus::new(true, None, "key_withheld", host_port.to_string())
+        }
         ModelListError::Status { code } => {
             AiConnectionStatus::new(true, None, "server_error", code.to_string())
         }
@@ -1560,18 +1712,16 @@ fn check_status_for(error: &ModelListError, host_port: &str) -> AiConnectionStat
 }
 
 /// Reads the connection's model list and answers what it says about the
-/// configured model. The list is the same one [`read_catalog`] reads, so the
-/// check cannot pass against a request the picker never makes.
+/// configured model. The list is the same one [`PreparedCatalog::read`] reads,
+/// so the check cannot pass against a request the picker never makes.
 async fn run_connection_check(
     client: &reqwest::Client,
-    provider: &str,
-    list_url: &str,
-    api_key: Option<&str>,
+    request: &ListRequest,
     model: &str,
     chat_model: &str,
     host_port: &str,
 ) -> AiConnectionStatus {
-    let mut ids = match fetch_model_ids(client, provider, list_url, api_key, PROBE_TIMEOUT).await {
+    let mut ids = match fetch_model_ids(client, request, PROBE_TIMEOUT).await {
         Ok(ids) => ids,
         Err(error) => return check_status_for(&error, host_port),
     };
@@ -1622,40 +1772,85 @@ fn blocked_probe_status(err: &PolishError, host: &str) -> AiConnectionStatus {
     AiConnectionStatus::new(false, None, kind, host.to_string())
 }
 
-/// The catalog of the configured connection: the gated list, read with the key
-/// `read_key` returns, turned into a catalog and logged.
+/// How the checks before a request left it.
+enum Prepared<A, R> {
+    /// Answered, with nothing to send.
+    Answered(A),
+    /// Allowed, with its key read.
+    Request(R),
+}
+
+/// A read of the connection's model list, checked and holding its key
+/// ([`prepare_catalog`]).
+pub struct PreparedCatalog(Prepared<ModelCatalog, ListRequest>);
+
+impl PreparedCatalog {
+    /// Reads the list and turns what it answers into a catalog.
+    pub async fn read(self) -> ModelCatalog {
+        let request = match self.0 {
+            Prepared::Answered(catalog) => return catalog,
+            Prepared::Request(request) => request,
+        };
+        let client = match build_http_client(MODEL_LIST_TIMEOUT, request.goes_direct) {
+            Ok(client) => client,
+            Err(_) => return catalog_for(&request.provider, Err(ModelListError::Unreachable)),
+        };
+        let ids = fetch_model_ids(&client, &request, MODEL_LIST_TIMEOUT).await;
+        match &ids {
+            Ok(ids) => tracing::info!(
+                host = %request.host,
+                provider = %request.provider,
+                count = ids.len(),
+                "read the model list"
+            ),
+            Err(error) => tracing::warn!(
+                host = %request.host,
+                provider = %request.provider,
+                kind = list_error_kind(error),
+                "the model list could not be read"
+            ),
+        }
+        catalog_for(&request.provider, ids)
+    }
+}
+
+/// Gates a read of the configured connection's model list, then looks up the
+/// key it carries. `read_key` can wait as long as a password prompt is open, so
+/// this runs where a thread may block.
 ///
 /// The list carries the key, so it is a send: a hosted host that has not been
 /// allowed answers `ConsentRequired` and nothing leaves the machine.
-/// `read_key` is called only once [`list_gate`] has allowed the request, and
-/// not at all for a local endpoint.
-pub async fn read_catalog(
+/// `read_key` is called only once [`list_gate`] has allowed the request. A
+/// local provider sends the key saved for it, a typed address on this machine
+/// none.
+pub fn prepare_catalog(
     cfg: &AiConfig,
     read_key: impl FnOnce(&str) -> Option<String>,
-) -> ModelCatalog {
-    match read_catalog_with(cfg, |account| Ok::<_, Infallible>(read_key(account))).await {
-        Ok(catalog) => catalog,
+) -> PreparedCatalog {
+    match prepare_catalog_with(cfg, |account| Ok::<_, Infallible>(read_key(account))) {
+        Ok(prepared) => prepared,
         Err(never) => match never {},
     }
 }
 
-/// [`read_catalog`] for a surface that opened rather than one a person asked
-/// to read: `None` when the list would need a key the store has not answered
-/// this session, and nothing is sent.
-pub async fn read_catalog_unprompted(
+/// [`prepare_catalog`] for a surface that opened rather than one a person
+/// asked to read: `None` when the list would need a key the store has not
+/// answered this session, so nothing is sent.
+pub fn prepare_catalog_unprompted(
     cfg: &AiConfig,
     held_key: impl FnOnce(&str) -> Result<Option<String>, KeyStoreUnread>,
-) -> Option<ModelCatalog> {
-    read_catalog_with(cfg, held_key).await.ok()
+) -> Option<PreparedCatalog> {
+    prepare_catalog_with(cfg, held_key).ok()
 }
 
-async fn read_catalog_with<E>(
+fn prepare_catalog_with<E>(
     cfg: &AiConfig,
     lookup: impl FnOnce(&str) -> Result<Option<String>, E>,
-) -> Result<ModelCatalog, E> {
+) -> Result<PreparedCatalog, E> {
+    let answered = |catalog| Ok(PreparedCatalog(Prepared::Answered(catalog)));
     // The on-device model has one model and no list to read.
     if on_device::is_on_device(&cfg.provider) {
-        return Ok(ModelCatalog::live(&cfg.provider, Vec::new()));
+        return answered(ModelCatalog::live(&cfg.provider, Vec::new()));
     }
     let mut declined = None;
     let gated = gated_list_key(cfg, |account| {
@@ -1667,38 +1862,12 @@ async fn read_catalog_with<E>(
     if let Some(reason) = declined {
         return Err(reason);
     }
-    let (targets, api_key) = match gated {
-        Ok(pair) => pair,
-        Err(error) => return Ok(catalog_for(&cfg.provider, Err(error))),
-    };
-
-    let client = match build_http_client(MODEL_LIST_TIMEOUT, targets.list.is_private_network) {
-        Ok(client) => client,
-        Err(_) => return Ok(catalog_for(&cfg.provider, Err(ModelListError::Unreachable))),
-    };
-    let ids = fetch_model_ids(
-        &client,
-        &cfg.provider,
-        &targets.list_url,
-        api_key.as_deref(),
-        MODEL_LIST_TIMEOUT,
-    )
-    .await;
-    match &ids {
-        Ok(ids) => tracing::info!(
-            host = %targets.list.host,
-            provider = %cfg.provider,
-            count = ids.len(),
-            "read the model list"
-        ),
-        Err(error) => tracing::warn!(
-            host = %targets.list.host,
-            provider = %cfg.provider,
-            kind = list_error_kind(error),
-            "the model list could not be read"
-        ),
+    match gated {
+        Ok((targets, api_key)) => Ok(PreparedCatalog(Prepared::Request(ListRequest::new(
+            cfg, targets, api_key,
+        )))),
+        Err(error) => answered(catalog_for(&cfg.provider, Err(error))),
     }
-    Ok(catalog_for(&cfg.provider, ids))
 }
 
 /// Which local runtimes are running, so the provider rows can say so before
@@ -1707,61 +1876,91 @@ pub async fn probe_local() -> LocalProbe {
     probe_local_at(LocalProbeUrls::DEFAULT).await
 }
 
-/// Probes the configured endpoint's model list so the UI can show connection
-/// state before a rewrite is attempted. No key is sent to a local endpoint; a
-/// hosted one gets the key `read_key` returns, asked for only once the user has
-/// consented to that host. Response bodies are read only for model ids.
-pub async fn check_connection(
+/// One check of the connection: the list it reads, and what it looks for there.
+struct CheckRequest {
+    list: ListRequest,
+    model: String,
+    chat_model: String,
+    /// The connection's host and port, which a failure is reported under.
+    host_port: String,
+}
+
+/// A check of the connection, allowed and holding its key ([`prepare_check`]).
+pub struct PreparedCheck(Prepared<AiConnectionStatus, CheckRequest>);
+
+impl PreparedCheck {
+    /// Reads the connection's model list and answers what it says. Response
+    /// bodies are read only for model ids.
+    pub async fn run(self) -> AiConnectionStatus {
+        let check = match self.0 {
+            Prepared::Answered(status) => return status,
+            Prepared::Request(check) => check,
+        };
+        let client = match build_probe_client(check.list.goes_direct) {
+            Ok(client) => client,
+            Err(detail) => return AiConnectionStatus::new(false, None, "error", detail),
+        };
+        run_connection_check(
+            &client,
+            &check.list,
+            &check.model,
+            &check.chat_model,
+            &check.host_port,
+        )
+        .await
+    }
+}
+
+/// Gates a probe of the configured endpoint's model list, which shows the
+/// connection's state before a rewrite is attempted, then looks up the key it
+/// carries. `read_key` can wait as long as a password prompt is open, so this
+/// runs where a thread may block; it is called only once the user has consented
+/// to a hosted host. A local provider gets the key saved for it, and a typed
+/// address on this machine none.
+pub fn prepare_check(
     cfg: &AiConfig,
     read_key: impl FnOnce(&str) -> Option<String>,
-) -> AiConnectionStatus {
-    match check_connection_with(cfg, |account| Ok::<_, Infallible>(read_key(account))).await {
-        Ok(status) => status,
+) -> PreparedCheck {
+    match prepare_check_with(cfg, |account| Ok::<_, Infallible>(read_key(account))) {
+        Ok(prepared) => prepared,
         Err(never) => match never {},
     }
 }
 
-/// [`check_connection`] for a surface that opened rather than one a person
-/// asked to check: `None` when the check would need a key the store has not
-/// answered this session, and nothing is sent.
-pub async fn check_connection_unprompted(
+/// [`prepare_check`] for a surface that opened rather than one a person asked
+/// to check: `None` when the check would need a key the store has not answered
+/// this session, so nothing is sent.
+pub fn prepare_check_unprompted(
     cfg: &AiConfig,
     held_key: impl FnOnce(&str) -> Result<Option<String>, KeyStoreUnread>,
-) -> Option<AiConnectionStatus> {
-    check_connection_with(cfg, held_key).await.ok()
+) -> Option<PreparedCheck> {
+    prepare_check_with(cfg, held_key).ok()
 }
 
-async fn check_connection_with<E>(
+fn prepare_check_with<E>(
     cfg: &AiConfig,
     lookup: impl FnOnce(&str) -> Result<Option<String>, E>,
-) -> Result<AiConnectionStatus, E> {
+) -> Result<PreparedCheck, E> {
+    let answered = |status| Ok(PreparedCheck(Prepared::Answered(status)));
+    let invalid_url = || AiConnectionStatus::new(false, None, "invalid_url", String::new());
     // The on-device row is checked by asking the system
     // ([`on_device_status`]); there is no address to probe.
     if on_device::is_on_device(&cfg.provider) {
-        return Ok(on_device_status(OnDeviceAvailability::Unsupported));
+        return answered(on_device_status(OnDeviceAvailability::Unsupported));
     }
     // Same resolver as the rewrite guard and the consent recorder — the probe
     // must never disagree with them about where the endpoint points.
     let base_url = cfg.effective_base_url();
-    let target = match polish::resolve_endpoint(&base_url) {
-        Ok(t) if t.is_allowed => t,
-        _ => {
-            return Ok(AiConnectionStatus::new(
-                false,
-                None,
-                "invalid_url",
-                String::new(),
-            ))
-        }
+    let Ok(target) = allowed_target(&base_url) else {
+        return answered(invalid_url());
     };
 
     // Before the key is read, so a blocked probe raises no keychain prompt and
     // no credential exists to leak.
     if let Err(err) = probe_gate(cfg, &target) {
-        return Ok(blocked_probe_status(&err, &target.host));
+        return answered(blocked_probe_status(&err, &target.host));
     }
 
-    let host_port = target.host_port.clone();
     let mut declined = None;
     let api_key = stored_key_for(&target, &cfg.provider, |account| {
         lookup(account).unwrap_or_else(|reason| {
@@ -1776,48 +1975,29 @@ async fn check_connection_with<E>(
     // endpoint; the row is a missing key and says so. A server on a private
     // network may run without one.
     if target.needs_key() && api_key.is_none() {
-        return Ok(AiConnectionStatus::new(
+        return answered(AiConnectionStatus::new(
             false,
             None,
             "key_required",
-            target.host.clone(),
+            target.host,
         ));
     }
 
     let Some(list_url) = providers::models_url_for(&cfg.provider, &base_url) else {
-        return Ok(AiConnectionStatus::new(
-            false,
-            None,
-            "invalid_url",
-            String::new(),
-        ));
+        return answered(invalid_url());
     };
     // The guard runs on the list URL too: one row lists from a host of its own,
     // and a hand-typed base reaches both.
-    if allowed_target(&list_url).is_err() {
-        return Ok(AiConnectionStatus::new(
-            false,
-            None,
-            "invalid_url",
-            String::new(),
-        ));
-    }
-
-    let client = match build_probe_client(target.is_private_network) {
-        Ok(c) => c,
-        Err(detail) => return Ok(AiConnectionStatus::new(false, None, "error", detail)),
+    let Ok(list) = allowed_target(&list_url) else {
+        return answered(invalid_url());
     };
 
-    Ok(run_connection_check(
-        &client,
-        &cfg.provider,
-        &list_url,
-        api_key.as_deref(),
-        cfg.model.trim(),
-        cfg.chat_model().trim(),
-        &host_port,
-    )
-    .await)
+    Ok(PreparedCheck(Prepared::Request(CheckRequest {
+        list: ListRequest::new(cfg, ListTargets { list, list_url }, api_key),
+        model: cfg.model.trim().to_string(),
+        chat_model: cfg.chat_model().trim().to_string(),
+        host_port: target.host_port,
+    })))
 }
 
 #[cfg(test)]
@@ -1837,7 +2017,7 @@ mod tests {
     use std::io::{Read, Write};
     use std::net::TcpListener;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-    use std::sync::Arc;
+    use std::sync::{mpsc, Arc};
 
     fn base_cfg() -> AiConfig {
         AiConfig {
@@ -2020,10 +2200,11 @@ mod tests {
         let prepared = prepare_request(&cfg, "proofread", "hello", None, |_| None).unwrap();
         assert_eq!(
             prepared.endpoint,
-            "http://localhost:11434/v1/chat/completions"
+            "http://127.0.0.1:11434/v1/chat/completions"
         );
         assert!(prepared.api_key.is_none());
         assert!(prepared.is_localhost);
+        assert!(prepared.goes_direct());
     }
 
     fn on_device_cfg() -> AiConfig {
@@ -2235,10 +2416,14 @@ mod tests {
     #[tokio::test]
     async fn the_on_device_row_lists_and_checks_without_a_request() {
         let cfg = on_device_cfg();
-        let catalog = read_catalog(&cfg, |_| panic!("no key is read")).await;
+        let catalog = prepare_catalog(&cfg, |_| panic!("no key is read"))
+            .read()
+            .await;
         assert_eq!(catalog.provider, "apple");
         assert!(catalog.models.is_empty() && catalog.error.is_none());
-        let status = check_connection(&cfg, |_| panic!("no key is read")).await;
+        let status = prepare_check(&cfg, |_| panic!("no key is read"))
+            .run()
+            .await;
         assert_eq!(status.kind, "on_device_unavailable");
     }
 
@@ -2246,51 +2431,51 @@ mod tests {
     fn a_held_key_is_answered_only_from_what_the_session_already_read() {
         let ai = AiState::with_store(Box::new(MemoryKeyStore::default()));
         ai.store.set("groq", "sk-x").expect("seeded");
-        assert_eq!(ai.held_key("groq"), Err(KeyStoreUnread));
-        assert_eq!(ai.held_key("ollama"), Ok(None));
-        assert_eq!(ai.key("groq").as_deref(), Some("sk-x"));
-        assert_eq!(ai.held_key("groq"), Ok(Some("sk-x".to_string())));
+        assert_eq!(ai.held_key("groq", true), Err(KeyStoreUnread));
+        assert_eq!(ai.held_key("ollama", false), Ok(None));
+        assert_eq!(ai.key("groq", true).as_deref(), Some("sk-x"));
+        assert_eq!(ai.held_key("groq", true), Ok(Some("sk-x".to_string())));
 
-        assert_eq!(ai.key("deepseek"), None);
-        assert_eq!(ai.held_key("deepseek"), Ok(None));
+        assert_eq!(ai.key("deepseek", true), None);
+        assert_eq!(ai.held_key("deepseek", true), Ok(None));
 
         recover_poison(ai.keys.lock(), "test").insert("mistral".to_string(), "sk-m".to_string());
-        assert_eq!(ai.held_key("mistral"), Ok(Some("sk-m".to_string())));
+        assert_eq!(ai.held_key("mistral", true), Ok(Some("sk-m".to_string())));
     }
 
     #[tokio::test]
     async fn an_unprompted_check_or_list_sends_nothing_until_the_key_store_is_read() {
         let mut cfg = hosted_cfg();
         cfg.consented_hosts = vec!["api.groq.com".to_string()];
-        assert!(check_connection_unprompted(&cfg, |_| Err(KeyStoreUnread))
-            .await
-            .is_none());
-        assert!(read_catalog_unprompted(&cfg, |_| Err(KeyStoreUnread))
-            .await
-            .is_none());
+        assert!(prepare_check_unprompted(&cfg, |_| Err(KeyStoreUnread)).is_none());
+        assert!(prepare_catalog_unprompted(&cfg, |_| Err(KeyStoreUnread)).is_none());
 
-        let read_empty = check_connection_unprompted(&cfg, |_| Ok(None))
-            .await
-            .expect("answered from the session");
+        let read_empty = prepare_check_unprompted(&cfg, |_| Ok(None))
+            .expect("answered from the session")
+            .run()
+            .await;
         assert_eq!(read_empty.kind, "key_required");
     }
 
     #[tokio::test]
     async fn an_unprompted_check_answers_what_needs_no_key() {
         let cfg = hosted_cfg();
-        let blocked = check_connection_unprompted(&cfg, |_| panic!("no key is read"))
-            .await
-            .expect("a consent needs no key");
+        let blocked = prepare_check_unprompted(&cfg, |_| panic!("no key is read"))
+            .expect("a consent needs no key")
+            .run()
+            .await;
         assert_eq!(blocked.kind, "consent_required");
-        let listed = read_catalog_unprompted(&cfg, |_| panic!("no key is read"))
-            .await
-            .expect("a consent needs no key");
+        let listed = prepare_catalog_unprompted(&cfg, |_| panic!("no key is read"))
+            .expect("a consent needs no key")
+            .read()
+            .await;
         assert_eq!(listed.error, Some(ModelListError::ConsentRequired));
 
         let on_device = on_device_cfg();
-        let status = check_connection_unprompted(&on_device, |_| panic!("no key is read"))
-            .await
-            .expect("the system answers");
+        let status = prepare_check_unprompted(&on_device, |_| panic!("no key is read"))
+            .expect("the system answers")
+            .run()
+            .await;
         assert_eq!(status.kind, "on_device_unavailable");
     }
 
@@ -2346,7 +2531,7 @@ mod tests {
         );
         assert!(prepared.api_key.is_none());
         assert!(!prepared.is_localhost);
-        assert!(prepared.is_private_network());
+        assert!(prepared.is_private_network && prepared.goes_direct());
     }
 
     #[test]
@@ -2414,6 +2599,41 @@ mod tests {
     }
 
     #[test]
+    fn endpoint_state_says_whether_the_address_takes_a_key_before_one_is_saved() {
+        let takes_key = |cfg: &AiConfig| {
+            let state = endpoint_state_from(
+                cfg,
+                AiKeyState {
+                    is_set: false,
+                    memory_only: false,
+                },
+            );
+            assert!(!state.sends_key, "there is no key to send");
+            state.takes_key
+        };
+        let jan = AiConfig {
+            provider: "jan".to_string(),
+            ..base_cfg()
+        };
+        for cfg in [
+            jan,
+            hosted_cfg(),
+            custom_cfg("https://api.example.com/v1"),
+            custom_cfg("https://10.0.0.5/v1"),
+        ] {
+            assert!(takes_key(&cfg), "{}", cfg.effective_base_url());
+        }
+        for cfg in [
+            custom_cfg("http://localhost:1338/v1"),
+            custom_cfg("http://10.0.0.5:11434/v1"),
+            custom_cfg("not an address"),
+            on_device_cfg(),
+        ] {
+            assert!(!takes_key(&cfg), "{}", cfg.effective_base_url());
+        }
+    }
+
+    #[test]
     fn a_private_network_list_and_check_wait_for_consent() {
         let cfg = custom_cfg("http://192.168.1.20:11434/v1");
         assert_eq!(
@@ -2429,18 +2649,94 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn a_private_network_server_that_is_down_says_so() {
-        let client = build_client_for(true).expect("client");
-        let err = client
-            .get("http://127.0.0.1:9/v1/models")
+    /// What the client answers for an address nothing listens on.
+    async fn refused() -> reqwest::Error {
+        build_client_for(true)
+            .expect("client")
+            .get("http://127.0.0.1:9/v1/models?token=ZZ-token")
             .send()
             .await
-            .expect_err("nothing listens on the discard port");
+            .expect_err("nothing listens on the discard port")
+    }
+
+    #[tokio::test]
+    async fn a_private_network_server_that_is_down_says_so() {
         assert_eq!(
-            connection_error_message(&err, false, true),
+            connection_error_message(&refused().await, "192.168.1.20", false, true, false),
             PRIVATE_SERVER_UNREACHABLE
         );
+    }
+
+    #[tokio::test]
+    async fn a_server_that_cannot_be_reached_is_named() {
+        let err = refused().await;
+        assert_eq!(
+            connection_error_message(&err, "api.example.com", false, false, false),
+            "Could not reach api.example.com."
+        );
+        assert_eq!(
+            connection_error_message(&err, "127.0.0.1", true, false, false),
+            "Could not reach the local model server. Is Ollama running?"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_library_text_of_a_failed_request_is_logged_without_its_url() {
+        let err = refused().await;
+        let (message, logs) = crate::log_capture::capture(|| {
+            connection_error_message(&err, "api.example.com", false, false, false)
+        });
+        let logged = logs.join("\n");
+        assert!(logged.contains("error sending request"), "{logged}");
+        assert!(!logged.contains("ZZ-token"), "{logged}");
+        assert!(!message.contains("error sending request"), "{message}");
+    }
+
+    /// A host that answers `sent` and nothing more. The connection is closed
+    /// then, or stays open and silent when `holds` is set.
+    fn spawn_unfinished(sent: String, holds: bool) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf);
+                let _ = stream.write_all(sent.as_bytes());
+                let _ = stream.flush();
+                if holds {
+                    std::thread::sleep(Duration::from_secs(30));
+                }
+                // Closed with the request read to its end, so the client meets
+                // the end of the stream and not a reset.
+                let _ = stream.shutdown(std::net::Shutdown::Write);
+                let _ = stream.read_to_end(&mut Vec::new());
+            }
+        });
+        format!("http://127.0.0.1:{port}/v1")
+    }
+
+    #[test]
+    fn a_rewrite_tells_a_silent_server_from_a_reply_that_was_cut() {
+        const SILENT: &str = "error:127.0.0.1 did not answer.";
+        const CUT: &str = "error:The connection to 127.0.0.1 was lost before the reply ended.";
+        // Each piece names its length, so a close before the last is no end.
+        let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\
+                    Transfer-Encoding: chunked\r\n\r\n";
+        let piece = "data: {\"choices\":[{\"delta\":{\"content\":\"Hel\"}}]}\n\n";
+        let begun = format!("{head}{:x}\r\n{piece}\r\n", piece.len());
+        for (sent, holds, expected) in [
+            (String::new(), true, vec![SILENT]),
+            (String::new(), false, vec![CUT]),
+            (head.to_string(), true, vec![SILENT]),
+            (begun.clone(), true, vec!["chunk:Hel", CUT]),
+            (begun, false, vec!["chunk:Hel", CUT]),
+        ] {
+            let client =
+                build_client_with(CONNECT_TIMEOUT, Duration::from_millis(750)).expect("client");
+            let base = spawn_unfinished(sent.clone(), holds);
+            let events = run_with(client, base, CancellationToken::new());
+            assert_eq!(events, expected, "held: {holds}, after {sent:?}");
+        }
     }
 
     #[test]
@@ -2479,6 +2775,7 @@ mod tests {
             prepare_request(&cfg, "polish", "x", None, |_| Some("secret".to_string())).unwrap();
         assert_eq!(ok.api_key.as_deref(), Some("secret"));
         assert!(!ok.is_localhost);
+        assert!(!ok.goes_direct(), "the system proxy still carries it");
     }
 
     #[test]
@@ -2516,8 +2813,10 @@ mod tests {
             endpoint: chat::endpoint(Provider::Anthropic, &base),
             body: serde_json::json!({ "model": "claude-sonnet-5" }),
             api_key: Some(SECRET_KEY.to_string()),
+            host: "127.0.0.1".to_string(),
             is_localhost: true,
             is_private_network: false,
+            goes_direct: true,
         };
         drain_stream(&prepared, CancellationToken::new());
 
@@ -2549,8 +2848,10 @@ mod tests {
             endpoint: chat::endpoint(Provider::OpenAiCompatible, &base),
             body: serde_json::json!({ "model": cfg.model }),
             api_key: Some(SECRET_KEY.to_string()),
+            host: "127.0.0.1".to_string(),
             is_localhost: true,
             is_private_network: false,
+            goes_direct: true,
         };
         drain_stream(&prepared, CancellationToken::new());
 
@@ -2577,8 +2878,10 @@ mod tests {
             endpoint: chat::endpoint(Provider::Anthropic, &base),
             body: serde_json::json!({ "model": "claude-sonnet-5" }),
             api_key: None,
+            host: "127.0.0.1".to_string(),
             is_localhost: true,
             is_private_network: false,
+            goes_direct: true,
         };
         let events = drain_stream(&prepared, CancellationToken::new());
 
@@ -2623,6 +2926,7 @@ mod tests {
     fn a_local_provider_sends_the_key_saved_for_it() {
         let mut cfg = base_cfg();
         cfg.provider = "jan".to_string();
+        assert!(needs_key_lookup(&cfg));
         let prepared = prepare_request(&cfg, "proofread", "x", None, |account| {
             (account == "jan").then(|| "k".to_string())
         })
@@ -2644,23 +2948,193 @@ mod tests {
     #[test]
     fn the_store_is_asked_about_a_local_provider_only_once_a_key_was_saved_for_it() {
         let ai = AiState::with_store(Box::new(NoReads));
-        assert_eq!(ai.key("jan"), None);
-        assert_eq!(ai.held_key("jan"), Ok(None));
-        assert!(!ai.key_state("jan").is_set);
+        assert_eq!(ai.key("jan", false), None);
+        assert_eq!(ai.held_key("jan", false), Ok(None));
+        assert!(!ai.key_state("jan", false).is_set);
 
-        let ai = AiState::with_store(Box::new(MemoryKeyStore::default()));
+        let (_, ai) = kept_store();
         ai.set_key("jan", "k").expect("set");
-        assert_eq!(ai.key("jan").as_deref(), Some("k"));
-        assert_eq!(ai.key("ollama"), None);
-        ai.clear_key("jan");
-        assert_eq!(ai.key("jan"), None);
+        assert_eq!(ai.key("jan", true).as_deref(), Some("k"));
+        assert_eq!(ai.key("ollama", false), None);
+        ai.clear_key("jan", true).expect("cleared");
+        assert_eq!(ai.key("jan", true), None);
 
         let store = MemoryKeyStore::default();
         store.set("jan", "kept").expect("seeded");
         let relaunched = AiState::with_store(Box::new(store));
-        assert_eq!(relaunched.key("jan"), None);
-        relaunched.restore_local_keys(&["jan".to_string(), "groq".to_string()]);
-        assert_eq!(relaunched.key("jan").as_deref(), Some("kept"));
+        assert_eq!(relaunched.key("jan", false), None);
+        assert_eq!(relaunched.key("jan", true).as_deref(), Some("kept"));
+    }
+
+    #[test]
+    fn a_key_the_store_will_not_delete_stays_set() {
+        let (store, ai) = kept_store();
+        ai.set_key("jan", "k").expect("set");
+        assert_eq!(ai.key("jan", true).as_deref(), Some("k"));
+
+        store.refuses_delete.store(true, Ordering::SeqCst);
+        assert_eq!(ai.clear_key("jan", true), Err(KEY_NOT_DELETED.to_string()));
+        assert_eq!(ai.key("jan", true).as_deref(), Some("k"));
+        assert_eq!(
+            store.reads.load(Ordering::SeqCst),
+            1,
+            "a store that refused is not asked again"
+        );
+
+        store.refuses_delete.store(false, Ordering::SeqCst);
+        assert!(!ai.clear_key("jan", true).expect("cleared").is_set);
+        assert_eq!(ai.key("jan", true), None);
+        assert_eq!(store.held.get("jan"), Ok(None), "the store lost it");
+    }
+
+    #[test]
+    fn a_key_only_this_session_holds_clears_without_the_store() {
+        let (store, ai) = kept_store();
+        store.refuses_set.store(true, Ordering::SeqCst);
+        store.refuses_delete.store(true, Ordering::SeqCst);
+        assert!(ai.set_key("jan", "k").expect("held").memory_only);
+        assert!(!ai.clear_key("jan", false).expect("cleared").is_set);
+        assert_eq!(ai.key("jan", false), None);
+
+        assert!(ai.set_key("groq", "k").expect("held").memory_only);
+        assert!(!ai.clear_key("groq", true).expect("cleared").is_set);
+    }
+
+    #[test]
+    fn a_newer_key_in_memory_does_not_hide_the_one_the_store_keeps() {
+        // `jan` is listed from an earlier save; `groq` was read this session.
+        let (store, ai) = kept_store();
+        store.held.set("jan", "old").expect("seeded");
+        store.held.set("groq", "old").expect("seeded");
+        assert_eq!(ai.key("groq", true).as_deref(), Some("old"));
+        store.refuses_set.store(true, Ordering::SeqCst);
+        store.refuses_delete.store(true, Ordering::SeqCst);
+
+        for provider in ["jan", "groq"] {
+            assert!(ai.set_key(provider, "new").expect("held").memory_only);
+            assert!(ai.clear_key(provider, true).is_err(), "{provider}");
+            assert_eq!(ai.key(provider, true).as_deref(), Some("new"));
+        }
+    }
+
+    #[test]
+    fn a_key_the_store_did_not_take_is_the_one_used() {
+        let (store, ai) = kept_store();
+        store.held.set("groq", "old").expect("seeded");
+        store.refuses_set.store(true, Ordering::SeqCst);
+
+        let state = ai.set_key("groq", "new").expect("held");
+        assert!(state.is_set && state.memory_only);
+        assert_eq!(ai.key("groq", true).as_deref(), Some("new"));
+        assert_eq!(ai.held_key("groq", true), Ok(Some("new".to_string())));
+        assert_eq!(ai.key_state("groq", true), state);
+
+        store.refuses_set.store(false, Ordering::SeqCst);
+        assert!(!ai.set_key("groq", "newer").expect("stored").memory_only);
+        assert_eq!(ai.key("groq", true).as_deref(), Some("newer"));
+    }
+
+    /// A store whose read waits for the test, as a keyring's waits on its
+    /// password prompt.
+    struct PromptingStore {
+        asked: mpsc::Sender<()>,
+        answered: Mutex<mpsc::Receiver<()>>,
+    }
+
+    impl KeyStore for PromptingStore {
+        fn get(&self, _account: &str) -> Result<Option<String>, String> {
+            let _ = self.asked.send(());
+            let answered = self.answered.lock().expect("answered");
+            answered.recv().map_err(|error| error.to_string())?;
+            Ok(Some("stored".to_string()))
+        }
+
+        fn set(&self, _account: &str, _key: &str) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn delete(&self, _account: &str) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn is_persistent(&self) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn a_read_that_waits_on_a_prompt_holds_up_only_who_needs_its_answer() {
+        let (asked_tx, asked) = mpsc::channel();
+        let (answer, answered) = mpsc::channel();
+        let ai = Arc::new(AiState::with_store(Box::new(PromptingStore {
+            asked: asked_tx,
+            answered: Mutex::new(answered),
+        })));
+        ai.hold_key("groq", "held").expect("held");
+        let read = |ai: &Arc<AiState>| {
+            let ai = Arc::clone(ai);
+            std::thread::spawn(move || ai.key("jan", true))
+        };
+        let first = read(&ai);
+        asked
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the store is asked");
+
+        let (known_tx, known) = mpsc::channel();
+        let asking = Arc::clone(&ai);
+        std::thread::spawn(move || {
+            let _ = known_tx.send((
+                asking.held_key("jan", true),
+                asking.held_key("groq", true),
+                asking.key("groq", true),
+            ));
+        });
+        let known = known.recv_timeout(Duration::from_secs(5));
+        let second = read(&ai);
+
+        // One answer for two readers: a second question would find it gone.
+        answer.send(()).expect("the read still waits");
+        drop(answer);
+        for reader in [first, second] {
+            assert_eq!(reader.join().expect("read").as_deref(), Some("stored"));
+        }
+        assert_eq!(
+            known,
+            Ok((
+                Err(KeyStoreUnread),
+                Ok(Some("held".to_string())),
+                Some("held".to_string())
+            ))
+        );
+    }
+
+    #[test]
+    fn a_held_key_never_reaches_the_store() {
+        let (store, ai) = kept_store();
+        let state = ai.hold_key("jan", "k").expect("held");
+        assert!(state.is_set && state.memory_only);
+        assert_eq!(store.held.get("jan"), Ok(None));
+        for may_hold in [false, true] {
+            assert_eq!(ai.key("jan", may_hold).as_deref(), Some("k"));
+            assert_eq!(ai.key_state("jan", may_hold), state);
+        }
+    }
+
+    #[test]
+    fn a_key_in_a_store_gone_with_the_process_is_held_in_memory_too() {
+        let ai = AiState::with_store(Box::new(MemoryKeyStore::default()));
+        assert!(ai.set_key("jan", "k").expect("set").memory_only);
+        assert_eq!(ai.key("jan", false).as_deref(), Some("k"));
+        ai.clear_key("jan", false).expect("cleared");
+        assert_eq!(ai.key("jan", true), None);
+    }
+
+    #[test]
+    fn a_key_with_nothing_in_it_is_neither_stored_nor_held() {
+        let (_, ai) = kept_store();
+        assert_eq!(ai.set_key("jan", ""), Err(EMPTY_KEY.to_string()));
+        assert_eq!(ai.hold_key("jan", ""), Err(EMPTY_KEY.to_string()));
+        assert!(!ai.key_state("jan", true).is_set);
     }
 
     #[test]
@@ -2703,8 +3177,11 @@ mod tests {
         let memory = HashMap::new();
         // Both readers answer from the cache: no second OS call, so no second
         // password prompt during a session.
-        assert_eq!(resolve_key(&ai, &memory, "groq"), Some("k".to_string()));
-        assert!(key_state(&ai, &memory, "groq").is_set);
+        assert_eq!(
+            resolve_key(&ai, &memory, "groq", true),
+            Some("k".to_string())
+        );
+        assert!(key_state(&ai, &memory, "groq", true).is_set);
     }
 
     #[test]
@@ -2715,8 +3192,8 @@ mod tests {
             cache.insert("groq".to_string(), None);
         }
         let memory = HashMap::new();
-        assert_eq!(resolve_key(&ai, &memory, "groq"), None);
-        assert!(!key_state(&ai, &memory, "groq").is_set);
+        assert_eq!(resolve_key(&ai, &memory, "groq", true), None);
+        assert!(!key_state(&ai, &memory, "groq", true).is_set);
     }
 
     #[test]
@@ -2729,10 +3206,10 @@ mod tests {
         let mut memory = HashMap::new();
         memory.insert("groq".to_string(), "from-memory".to_string());
         assert_eq!(
-            resolve_key(&ai, &memory, "groq"),
+            resolve_key(&ai, &memory, "groq", true),
             Some("from-memory".to_string())
         );
-        let state = key_state(&ai, &memory, "groq");
+        let state = key_state(&ai, &memory, "groq", true);
         assert!(state.is_set);
         assert!(state.memory_only);
     }
@@ -2834,6 +3311,47 @@ mod tests {
         }
     }
 
+    /// A store that outlives the process, as the keychain does, and can be
+    /// told to refuse a call.
+    #[derive(Default)]
+    struct KeptStore {
+        held: MemoryKeyStore,
+        reads: AtomicUsize,
+        refuses_set: AtomicBool,
+        refuses_delete: AtomicBool,
+    }
+
+    impl KeyStore for Arc<KeptStore> {
+        fn get(&self, account: &str) -> Result<Option<String>, String> {
+            self.reads.fetch_add(1, Ordering::SeqCst);
+            self.held.get(account)
+        }
+
+        fn set(&self, account: &str, key: &str) -> Result<(), String> {
+            if self.refuses_set.load(Ordering::SeqCst) {
+                return Err("locked".to_string());
+            }
+            self.held.set(account, key)
+        }
+
+        fn delete(&self, account: &str) -> Result<(), String> {
+            if self.refuses_delete.load(Ordering::SeqCst) {
+                return Err("locked".to_string());
+            }
+            self.held.delete(account)
+        }
+
+        fn is_persistent(&self) -> bool {
+            true
+        }
+    }
+
+    fn kept_store() -> (Arc<KeptStore>, AiState) {
+        let store = Arc::new(KeptStore::default());
+        let ai = AiState::with_store(Box::new(store.clone()));
+        (store, ai)
+    }
+
     fn empty_cache() -> Mutex<HashMap<String, Option<String>>> {
         Mutex::new(HashMap::new())
     }
@@ -2898,7 +3416,7 @@ mod tests {
         let ai = AiState::with_store(Box::new(MemoryKeyStore::default()));
         ai.store.set("groq", "sk-x").expect("seeded");
         let memory = HashMap::new();
-        let state = key_state(&ai, &memory, "groq");
+        let state = key_state(&ai, &memory, "groq", true);
         assert!(state.is_set);
         assert!(state.memory_only, "a session-only store must say so");
     }
@@ -3029,12 +3547,19 @@ mod tests {
     }
 
     fn run_against(base_url: String, cancel: CancellationToken) -> Vec<String> {
+        run_with(build_client().unwrap(), base_url, cancel)
+    }
+
+    fn run_with(
+        client: reqwest::Client,
+        base_url: String,
+        cancel: CancellationToken,
+    ) -> Vec<String> {
         let cfg = custom_cfg(&base_url);
         let prepared = prepare_request(&cfg, "proofread", "hello", None, |_| None).unwrap();
         let events = Arc::new(Mutex::new(Vec::new()));
         let events_task = events.clone();
         block_on(async move {
-            let client = build_client().unwrap();
             run_rewrite_stream(&client, &prepared, &cancel, |event| {
                 let mut ev = events_task.lock().unwrap();
                 match event {
@@ -3152,17 +3677,26 @@ mod tests {
         let (model, chat_model) = (model.to_string(), chat_model.to_string());
         block_on(async move {
             let client = build_probe_client(false).unwrap();
-            run_connection_check(
-                &client,
-                "custom",
-                &list_url,
-                None,
-                &model,
-                &chat_model,
-                "127.0.0.1:0",
-            )
-            .await
+            let request = list_request("custom", &list_url, None, false);
+            run_connection_check(&client, &request, &model, &chat_model, "127.0.0.1:0").await
         })
+    }
+
+    /// A request for a list a test serves.
+    fn list_request(
+        provider: &str,
+        url: &str,
+        api_key: Option<&str>,
+        takes_key: bool,
+    ) -> ListRequest {
+        ListRequest {
+            provider: provider.to_string(),
+            url: url.to_string(),
+            host: "127.0.0.1".to_string(),
+            api_key: api_key.map(String::from),
+            takes_key,
+            goes_direct: true,
+        }
     }
 
     fn gate_for(cfg: &AiConfig) -> Result<(), PolishError> {
@@ -3272,7 +3806,7 @@ mod tests {
         let cfg = base_cfg();
         assert!(cfg.consented_hosts.is_empty());
         let targets = list_gate(&cfg).expect("a local row reaches nobody");
-        assert_eq!(targets.list_url, "http://localhost:11434/api/tags");
+        assert_eq!(targets.list_url, "http://127.0.0.1:11434/api/tags");
         assert!(!targets.list.is_hosted);
     }
 
@@ -3430,19 +3964,81 @@ mod tests {
     }
 
     #[test]
-    fn connection_unauthorized() {
-        let base = spawn_mock(
-            "HTTP/1.1 401 Unauthorized",
-            "Content-Length: 0\r\nConnection: close\r\n",
-            "",
+    fn a_refused_list_says_whether_its_key_was_wrong_missing_or_never_sent() {
+        let refusal = |cfg: &AiConfig, api_key: Option<&str>| {
+            let list_url = cfg.effective_base_url();
+            let list = polish::resolve_endpoint(&list_url).expect("an address");
+            let targets = ListTargets { list, list_url };
+            ListRequest::new(cfg, targets, api_key.map(String::from)).refusal()
+        };
+        let jan = AiConfig {
+            provider: "jan".to_string(),
+            ..base_cfg()
+        };
+        for cfg in [jan, hosted_cfg(), custom_cfg("https://10.0.0.5/v1")] {
+            assert_eq!(refusal(&cfg, Some("k")), ModelListError::Unauthorized);
+            assert_eq!(refusal(&cfg, None), ModelListError::KeyRequired);
+        }
+        for base in ["http://localhost:1338/v1", "http://10.0.0.5:11434/v1"] {
+            assert_eq!(
+                refusal(&custom_cfg(base), None),
+                ModelListError::KeyWithheld,
+                "{base}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_check_the_server_turns_down_says_what_became_of_the_key() {
+        for status_line in ["HTTP/1.1 401 Unauthorized", "HTTP/1.1 403 Forbidden"] {
+            for (api_key, takes_key, kind) in [
+                (Some("k"), true, "unauthorized"),
+                (None, true, "key_required"),
+                (None, false, "key_withheld"),
+            ] {
+                let base = spawn_mock(
+                    status_line,
+                    "Content-Length: 0\r\nConnection: close\r\n",
+                    "",
+                );
+                let url = format!("{base}/models");
+                let status = block_on(async move {
+                    let request = list_request("jan", &url, api_key, takes_key);
+                    let client = build_probe_client(true).expect("client");
+                    run_connection_check(&client, &request, "llama3", "llama3", "127.0.0.1:0").await
+                });
+                assert!(status.reachable);
+                assert_eq!(status.model_listed, None);
+                assert_eq!(status.kind, kind);
+                // The host, not the code: the list answers one refusal for 401
+                // and 403 alike, and the row names who asked for the key.
+                assert_eq!(status.detail, "127.0.0.1:0");
+            }
+        }
+    }
+
+    #[test]
+    fn a_typed_address_on_this_machine_that_asks_for_a_key_is_told_apart() {
+        let turned_down = || {
+            spawn_mock(
+                "HTTP/1.1 401 Unauthorized",
+                "Content-Length: 0\r\nConnection: close\r\n",
+                "",
+            )
+        };
+        let base = turned_down();
+        let status =
+            block_on(prepare_check(&custom_cfg(&base), |_| panic!("no key is read")).run());
+        assert_eq!(status.kind, "key_withheld");
+        assert!(
+            base.contains(&format!("//{}/", status.detail)),
+            "{} is not the address",
+            status.detail
         );
-        let status = check_against(&base, "llama3");
-        assert!(status.reachable);
-        assert_eq!(status.model_listed, None);
-        assert_eq!(status.kind, "unauthorized");
-        // The host, not the code: the list answers one refusal for 401 and 403
-        // alike, and the row names what would not take the key.
-        assert_eq!(status.detail, "127.0.0.1:0");
+
+        let cfg = custom_cfg(&turned_down());
+        let listed = block_on(prepare_catalog(&cfg, |_| panic!("no key is read")).read());
+        assert_eq!(listed.error, Some(ModelListError::KeyWithheld));
     }
 
     #[test]
@@ -3639,6 +4235,8 @@ mod tests {
             list_error_for(TransportFailure::Timeout),
             list_error_for(TransportFailure::Connect),
             ModelListError::Unauthorized,
+            ModelListError::KeyRequired,
+            ModelListError::KeyWithheld,
             ModelListError::Malformed,
             ModelListError::Status { code: 500 },
         ] {
@@ -3790,8 +4388,9 @@ mod tests {
             ("llamacpp", urls.llamacpp),
             ("jan", urls.jan),
         ] {
-            let port = providers::provider(id).and_then(|row| row.probe_port);
-            assert_eq!(port, Some(polish_port(url)), "{id}");
+            let row = providers::provider(id).expect("a local row");
+            assert_eq!(row.probe_port, Some(polish_port(url)), "{id}");
+            assert_eq!(row.models_url, url, "{id} lists where it is knocked");
         }
         let json = serde_json::to_value(probe).expect("serialised");
         for row in providers::PROVIDERS
@@ -4014,7 +4613,8 @@ mod tests {
             let client = client_builder(true).build().expect("client");
             let url = format!("http://127.0.0.1:{port}/v1beta/models");
             let started = tokio::time::Instant::now();
-            let listed = fetch_model_ids(&client, "gemini", &url, Some("k"), budget).await;
+            let request = list_request("gemini", &url, Some("k"), true);
+            let listed = fetch_model_ids(&client, &request, budget).await;
             let took = started.elapsed();
             drop(release);
             hold.await.expect("the hold ends");

@@ -24,9 +24,7 @@ serde_json = "1"
 uuid = { version = "1", features = ["v4"] }
 chrono = { version = "0.4", features = ["serde"] }
 tempfile = "3"
-trash = "5"
 ignore = "0.4.31"
-grep-searcher = "0.1.17"
 grep-regex = "0.1.14"
 grep-matcher = "0.1.9"
 # The Claude Desktop extension bundle (`mcp_bundle`): stored entries only, so
@@ -44,10 +42,29 @@ criterion = { version = "0.8", features = ["html_reports"] }
 jotra-core = { path = "../jotra-core" }
 chrono = { version = "0.4", features = ["serde"] }
 
-# Extended attributes and a file's creation date have no safe API in std, and
-# both are lost by the rename a save performs (`atomic::metadata`).
+# Extended attributes, which the rename a save performs loses
+# (`atomic::metadata`), and a rename that refuses to replace a file
+# (`note_ops`) have no safe API in std.
 [target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies]
 libc = "0.2"
+
+# The Recycle Bin and the freedesktop trash. On macOS `note_ops` asks
+# NSFileManager itself, which says where it put the file and this crate does
+# not pass that on. Before 5.4.1 a file the Recycle Bin cannot take is deleted
+# for good.
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+trash = "5.4.2"
+
+# The same objc2 line src-tauri takes, so the two unify.
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", default-features = false, features = [
+    "std",
+    "NSError",
+    "NSFileManager",
+    "NSString",
+    "NSURL",
+] }
 
 # A file's id on Windows (`identity`). The same 0.62 line src-tauri takes, so
 # the two unify.

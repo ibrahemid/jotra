@@ -1,5 +1,6 @@
 //! The one spelling of a path every surface agrees on.
 
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 
 /// Drops the `\\?\` prefix Windows canonicalisation adds.
@@ -28,6 +29,37 @@ pub fn strip_verbatim_prefix(path: PathBuf) -> PathBuf {
         return PathBuf::from(rest);
     }
     path
+}
+
+/// The length up to which Windows takes a path as it is written. It stops at
+/// 259 characters; a folder's path needs room for a temp file's name behind it.
+const PLAIN_PATH_LIMIT: usize = 200;
+
+/// `path` as a Windows call takes it that the standard library does not make.
+///
+/// A path over 259 characters needs the prefix there that
+/// [`strip_verbatim_prefix`] drops. The standard library adds it for its own
+/// calls; `tempfile` and the calls this crate makes itself do not.
+pub(crate) fn for_a_direct_call(path: &Path) -> Cow<'_, Path> {
+    if !cfg!(windows) || path.as_os_str().len() <= PLAIN_PATH_LIMIT {
+        return Cow::Borrowed(path);
+    }
+    std::path::absolute(path)
+        .ok()
+        .and_then(|full| with_verbatim_prefix(full.to_str()?))
+        .map_or(Cow::Borrowed(path), Cow::Owned)
+}
+
+/// The path [`strip_verbatim_prefix`] makes `text` of, or `None` when `text`
+/// is no drive path and no share.
+fn with_verbatim_prefix(text: &str) -> Option<PathBuf> {
+    if text.starts_with(r"\\?\") || text.starts_with(r"\\.\") {
+        return None;
+    }
+    if let Some(share) = text.strip_prefix(r"\\") {
+        return Some(PathBuf::from(format!(r"\\?\UNC\{share}")));
+    }
+    starts_with_drive(text).then(|| PathBuf::from(format!(r"\\?\{text}")))
 }
 
 /// `path` relative to `root`, with forward slashes, or `None` when it is not
@@ -96,6 +128,40 @@ fn starts_with_drive(text: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_prefix_goes_back_on_what_it_was_dropped_from() {
+        for verbatim in [r"\\?\C:\Users\me\Jotra\a.md", r"\\?\UNC\server\share\a.md"] {
+            let plain = strip_verbatim_prefix(PathBuf::from(verbatim));
+            assert_eq!(
+                with_verbatim_prefix(plain.to_str().unwrap()),
+                Some(PathBuf::from(verbatim))
+            );
+        }
+        for other in [r"\\?\C:\a.md", r"\\.\pipe\jotra", "/home/me/a.md", "a.md"] {
+            assert_eq!(with_verbatim_prefix(other), None, "{other}");
+        }
+    }
+
+    #[test]
+    fn a_path_windows_takes_as_it_is_written_is_handed_on_as_it_is() {
+        let short = Path::new("notes").join("a.md");
+        assert_eq!(for_a_direct_call(&short), short.as_path());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_path_over_the_limit_is_handed_on_with_the_prefix() {
+        let name = "n".repeat(250);
+        let verbatim = PathBuf::from(format!(r"\\?\C:\Users\me\{name}"));
+        for long in [
+            PathBuf::from(format!(r"C:\Users\me\{name}")),
+            PathBuf::from(format!(r"C:/Users/me/../me/{name}")),
+            verbatim.clone(),
+        ] {
+            assert_eq!(for_a_direct_call(&long), verbatim, "{long:?}");
+        }
+    }
 
     #[test]
     fn a_verbatim_drive_path_reads_as_the_drive_path() {

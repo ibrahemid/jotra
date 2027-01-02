@@ -40,8 +40,9 @@
 //! are indexed by name alone: the note is findable and openable, and its text
 //! joins the index the first time something else downloads it.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
+use jotra_core::notes::containment::lookup;
 use jotra_core::notes::extensions::has_markdown_extension;
 use rusqlite::Connection;
 
@@ -54,11 +55,12 @@ mod upsert;
 mod walk;
 mod writer;
 
+pub use queries::SearchPage;
 pub use reconcile::{reconcile, ReconcileOutcome};
 pub use store::NotesIndexStore;
 pub use walk::{has_text_extension, is_dataless, notes_walk_skips};
 
-pub(crate) use schema::{backfill_folded, backfill_link_name_keys};
+pub(crate) use schema::{backfill_folded, backfill_link_name_keys, backfill_short};
 pub(crate) use walk::{build_notes_walk, indexes_as_note, names_a_note};
 
 /// How much of a file the index holds, stored in `files.indexed_by`
@@ -122,9 +124,14 @@ impl IndexedNote {
     /// The one place an [`IndexedNote`] is built from a path, so the reconcile
     /// walk and the save path key and label a file identically.
     pub fn from_file(path: &Path) -> Option<Self> {
-        let metadata = std::fs::metadata(path).ok()?;
+        Self::keyed(path, index_key(path))
+    }
+
+    /// [`Self::from_file`] for a caller that has the file's key already.
+    fn keyed(path: &Path, key: String) -> Option<Self> {
+        let metadata = lookup::metadata(path).ok()?;
         Some(Self {
-            path: index_key(path),
+            path: key,
             name: path.file_name()?.to_string_lossy().into_owned(),
             size: metadata.len(),
             mtime: walk::mtime_millis(&metadata),
@@ -132,6 +139,57 @@ impl IndexedNote {
             indexed_by: IndexedBy::Content,
         })
     }
+}
+
+/// A file the index takes the text of, as [`note_to_index`] found it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NoteToIndex {
+    notes_root: PathBuf,
+    note: IndexedNote,
+}
+
+impl NoteToIndex {
+    /// The path the index keeps the file under ([`index_key`]).
+    pub fn key(&self) -> &str {
+        &self.note.path
+    }
+
+    /// The file as the index records it, while `notes_root` is the folder it
+    /// was found in: a folder that moved since has its rows under other keys.
+    pub(crate) fn note_in(&self, notes_root: &Path) -> Option<&IndexedNote> {
+        (self.notes_root == notes_root).then_some(&self.note)
+    }
+}
+
+/// The file at `path` as the index of the notes folder `notes_root` takes it,
+/// or `None` when it takes nothing from it: a file outside the folder, one
+/// under a name the walk of the folder skips, and one that is not there.
+///
+/// Each of those is a question to the disk, so this is asked before the store
+/// is taken and the answer handed to
+/// [`crate::buffer_store::BufferStore::reindex_with`] (ADR-047). A caller that
+/// reads the file asks before it reads: a file that changes in between is then
+/// on record as older than it is, and the next walk reads it again.
+pub fn note_to_index(notes_root: &Path, path: &Path) -> Option<NoteToIndex> {
+    let key = key_in_folder(notes_root, path)?;
+    if notes_walk_skips(notes_root, path) {
+        return None;
+    }
+    Some(NoteToIndex {
+        notes_root: notes_root.to_path_buf(),
+        note: IndexedNote::keyed(path, key)?,
+    })
+}
+
+/// The key the index keeps `path` under, or `None` for a path outside the
+/// notes folder `notes_root`. Both go through [`index_key`], so one file has
+/// one spelling on either side of the comparison.
+pub(crate) fn key_in_folder(notes_root: &Path, path: &Path) -> Option<String> {
+    let root = index_key(notes_root);
+    let key = index_key(path);
+    key.strip_prefix(&root)
+        .is_some_and(|rest| rest.starts_with(['/', '\\']))
+        .then_some(key)
 }
 
 /// One row of the `links` table, mirroring migration 040's columns.
@@ -315,12 +373,12 @@ impl<'a> NotesIndex<'a> {
 /// ([`crate::paths::strip_verbatim_prefix`]), which is what lets a key stand
 /// beside the paths [`crate::workspace_store::list_dir`] hands the file tree.
 pub fn index_key(path: &Path) -> String {
-    let resolved = std::fs::canonicalize(path)
+    let resolved = lookup::canonicalize(path)
         .ok()
         .or_else(|| {
             let parent = path.parent()?;
             let name = path.file_name()?;
-            Some(std::fs::canonicalize(parent).ok()?.join(name))
+            Some(lookup::canonicalize(parent).ok()?.join(name))
         })
         .unwrap_or_else(|| path.to_path_buf());
 
@@ -384,6 +442,44 @@ mod tests {
         let before = index_key(&path);
         std::fs::remove_file(&path).expect("remove");
         assert_eq!(before, index_key(&path));
+    }
+
+    #[test]
+    fn a_file_is_indexed_under_its_key_when_the_folder_holds_it() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let notes = dir.path().join("Jotra");
+        std::fs::create_dir(&notes).expect("the folder");
+        let path = notes.join("Plan.md");
+        std::fs::write(&path, "# Plan\n").expect("write");
+
+        let found = note_to_index(&notes, &path).expect("a note in the folder");
+
+        assert_eq!(found.key(), index_key(&path));
+        assert_eq!(
+            found.note_in(&notes),
+            IndexedNote::from_file(&path).as_ref()
+        );
+        assert_eq!(found.note_in(dir.path()), None, "the folder moved since");
+    }
+
+    #[test]
+    fn the_index_takes_nothing_from_a_file_it_does_not_hold() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let notes = dir.path().join("Jotra");
+        let skipped = notes.join(".obsidian");
+        std::fs::create_dir_all(&skipped).expect("the folders");
+        let outside = dir.path().join("Jotra elsewhere.md");
+        for path in [&outside, &skipped.join("Template.md")] {
+            std::fs::write(path, "# Elsewhere\n").expect("write");
+            assert_eq!(note_to_index(&notes, path), None, "{}", path.display());
+        }
+        assert_eq!(note_to_index(&notes, &notes.join("gone.md")), None);
+        assert_eq!(key_in_folder(&notes, &outside), None);
+        assert_eq!(
+            key_in_folder(&notes, &notes.join("gone.md")),
+            Some(index_key(&notes.join("gone.md"))),
+            "a file that left the folder keeps the key it had"
+        );
     }
 
     #[test]

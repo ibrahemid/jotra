@@ -19,6 +19,9 @@
 //! scheme it lists. Calls under either tool name and reads under either
 //! scheme are answered in both (ADR-059 decision 7).
 
+use std::borrow::Cow;
+use std::future::Future;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use rmcp::handler::server::router::tool::ToolRouter;
@@ -29,7 +32,8 @@ use rmcp::model::{
     ReadResourceResponse, ReadResourceResult, Resource, ResourceContents, ResourceTemplate,
     ResultType, ServerCapabilities, ServerConfig, Tool,
 };
-use rmcp::service::RequestContext;
+use rmcp::service::{RequestContext, RxJsonRpcMessage, TxJsonRpcMessage};
+use rmcp::transport::{IntoTransport, Transport};
 use rmcp::{schemars, tool, tool_handler, tool_router};
 use rmcp::{ErrorData, Peer, RoleServer, ServerHandler, ServiceExt};
 use serde::Deserialize;
@@ -39,8 +43,8 @@ use jotra_core::note_history::MAX_NOTE_BYTES as VERSIONED_BYTES;
 
 use crate::consent::ClientId;
 use crate::tools::{
-    file_resource_prefix, file_resource_uri, index_resource_uri, resource_target, ResourceTarget,
-    ToolError, ToolHost, VersionsKept, MAX_RESULTS,
+    file_resource_prefix, file_resource_uri, index_resource_uri, resource_target, Caller,
+    ResourceTarget, ToolError, ToolHost, VersionsKept, MAX_RESULTS,
 };
 
 /// How many notes or hits a call answers with when the client named no number.
@@ -256,6 +260,8 @@ pub struct JotraServer {
     host: Arc<ToolHost>,
     dialect: Dialect,
     tool_router: ToolRouter<Self>,
+    /// The client has closed the connection ([`WatchedTransport`]).
+    closed: Arc<AtomicBool>,
 }
 
 #[tool_router]
@@ -271,6 +277,7 @@ impl JotraServer {
             host: Arc::new(host),
             dialect,
             tool_router: route_open_tool_under_both_names(Self::tool_router()),
+            closed: Arc::default(),
         }
     }
 
@@ -321,6 +328,32 @@ impl JotraServer {
             .await
             .map_err(|error| ErrorData::internal_error(error.to_string(), None))?;
         answer(answered)
+    }
+
+    /// [`Self::on_host`] for a call that changes a file, which can be held for
+    /// the person longer than the client waits for it.
+    async fn write_on_host<T, F>(
+        &self,
+        context: RequestContext<RoleServer>,
+        body: F,
+    ) -> Result<CallToolResult, ErrorData>
+    where
+        T: serde::Serialize + Send + 'static,
+        F: FnOnce(&ToolHost, Caller<'_>) -> Result<T, ToolError> + Send + 'static,
+    {
+        let RequestContext { ct, peer, .. } = context;
+        let closed = Arc::clone(&self.closed);
+        self.on_host(&peer, move |host, client| {
+            let cancelled = || ct.is_cancelled() || closed.load(Ordering::SeqCst);
+            body(
+                host,
+                Caller {
+                    client,
+                    cancelled: &cancelled,
+                },
+            )
+        })
+        .await
     }
 
     #[tool(
@@ -477,12 +510,12 @@ impl JotraServer {
     )]
     async fn write_note(
         &self,
-        peer: Peer<RoleServer>,
+        context: RequestContext<RoleServer>,
         Parameters(args): Parameters<WriteNoteArgs>,
     ) -> Result<CallToolResult, ErrorData> {
-        self.on_host(&peer, move |host, client| {
+        self.write_on_host(context, move |host, caller| {
             host.write_note(
-                client,
+                caller,
                 &args.path,
                 &args.content,
                 args.expected_hash.as_deref(),
@@ -506,11 +539,11 @@ impl JotraServer {
     )]
     async fn create_note(
         &self,
-        peer: Peer<RoleServer>,
+        context: RequestContext<RoleServer>,
         Parameters(args): Parameters<CreateNoteArgs>,
     ) -> Result<CallToolResult, ErrorData> {
-        self.on_host(&peer, move |host, client| {
-            host.create_note(client, &args.name, &args.content)
+        self.write_on_host(context, move |host, caller| {
+            host.create_note(caller, &args.name, &args.content)
         })
         .await
     }
@@ -528,11 +561,11 @@ impl JotraServer {
     )]
     async fn rename_note(
         &self,
-        peer: Peer<RoleServer>,
+        context: RequestContext<RoleServer>,
         Parameters(args): Parameters<RenameNoteArgs>,
     ) -> Result<CallToolResult, ErrorData> {
-        self.on_host(&peer, move |host, client| {
-            host.rename_note(client, &args.path, &args.new_name)
+        self.write_on_host(context, move |host, caller| {
+            host.rename_note(caller, &args.path, &args.new_name)
         })
         .await
     }
@@ -551,11 +584,11 @@ impl JotraServer {
     )]
     async fn append_note(
         &self,
-        peer: Peer<RoleServer>,
+        context: RequestContext<RoleServer>,
         Parameters(args): Parameters<AppendNoteArgs>,
     ) -> Result<CallToolResult, ErrorData> {
-        self.on_host(&peer, move |host, client| {
-            host.append_note(client, &args.path, &args.text)
+        self.write_on_host(context, move |host, caller| {
+            host.append_note(caller, &args.path, &args.text)
         })
         .await
     }
@@ -575,11 +608,11 @@ impl JotraServer {
     )]
     async fn replace_in_note(
         &self,
-        peer: Peer<RoleServer>,
+        context: RequestContext<RoleServer>,
         Parameters(args): Parameters<ReplaceInNoteArgs>,
     ) -> Result<CallToolResult, ErrorData> {
-        self.on_host(&peer, move |host, client| {
-            host.replace_in_note(client, &args.path, &args.old_text, &args.new_text)
+        self.write_on_host(context, move |host, caller| {
+            host.replace_in_note(caller, &args.path, &args.old_text, &args.new_text)
         })
         .await
     }
@@ -598,11 +631,11 @@ impl JotraServer {
     )]
     async fn today(
         &self,
-        peer: Peer<RoleServer>,
+        context: RequestContext<RoleServer>,
         Parameters(args): Parameters<TodayArgs>,
     ) -> Result<CallToolResult, ErrorData> {
-        self.on_host(&peer, move |host, client| {
-            host.today(client, args.text.as_deref())
+        self.write_on_host(context, move |host, caller| {
+            host.today(caller, args.text.as_deref())
         })
         .await
     }
@@ -853,10 +886,15 @@ pub async fn serve_on<T, E, A>(
     transport: T,
 ) -> Result<(), ServeError>
 where
-    T: rmcp::transport::IntoTransport<RoleServer, E, A>,
+    T: IntoTransport<RoleServer, E, A>,
     E: std::error::Error + Send + Sync + 'static,
 {
-    let running = JotraServer::in_dialect(host, dialect)
+    let server = JotraServer::in_dialect(host, dialect);
+    let transport = WatchedTransport {
+        inner: transport.into_transport(),
+        closed: Arc::clone(&server.closed),
+    };
+    let running = server
         .serve(transport)
         .await
         .map_err(|error| ServeError::Initialize(error.to_string()))?;
@@ -865,6 +903,42 @@ where
         .await
         .map_err(|error| ServeError::Serving(error.to_string()))?;
     Ok(())
+}
+
+/// `inner`, setting `closed` once the client has closed the connection.
+///
+/// The SDK goes on with the calls it has for some seconds after that, and
+/// cancels them only as the process is about to end.
+struct WatchedTransport<T> {
+    inner: T,
+    closed: Arc<AtomicBool>,
+}
+
+impl<T: Transport<RoleServer>> Transport<RoleServer> for WatchedTransport<T> {
+    type Error = T::Error;
+
+    fn name() -> Cow<'static, str> {
+        T::name()
+    }
+
+    fn send(
+        &mut self,
+        item: TxJsonRpcMessage<RoleServer>,
+    ) -> impl Future<Output = Result<(), Self::Error>> + Send + 'static {
+        self.inner.send(item)
+    }
+
+    async fn receive(&mut self) -> Option<RxJsonRpcMessage<RoleServer>> {
+        let message = self.inner.receive().await;
+        if message.is_none() {
+            self.closed.store(true, Ordering::SeqCst);
+        }
+        message
+    }
+
+    fn close(&mut self) -> impl Future<Output = Result<(), Self::Error>> + Send {
+        self.inner.close()
+    }
 }
 
 /// Why the server stopped before the client closed it.

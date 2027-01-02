@@ -16,7 +16,7 @@ use std::time::Duration;
 
 use jotra_core::open_context::OpenContext;
 use jotra_core::write_review::{
-    review_wait_for, ReviewAnswer, ReviewUnavailable, WriteProposal, WriteReview,
+    review_wait_for, Cancelled, ReviewAnswer, ReviewUnavailable, WriteProposal, WriteReview,
 };
 use jotra_mcp::tools::{AppNotesFolder, ContextSource, JotraNotReached, JotraOpener, LinkHanded};
 
@@ -119,22 +119,27 @@ impl ContextSource for ContextHandoff {
 pub const REVIEW_POLL: Duration = Duration::from_millis(100);
 
 /// Shows a program's held write in the running Jotra and waits for the
-/// person's answer (ADR-053), through the data folder: the proposal in
-/// `write-reviews/`, a request in `open-requests/`, and the answer the app
-/// leaves in `review-answers/`. No socket, and nothing looked at between
-/// writes.
+/// person's answer (ADR-053), for as long as the program waits for the call.
+/// Through the data folder: the proposal in `write-reviews/`, a request in
+/// `open-requests/`, and the answer the app leaves in `review-answers/`. No
+/// socket, and nothing looked at between writes.
 pub struct ReviewHandoff {
     /// The data folder the app holds.
     pub jotra_dir: PathBuf,
 }
 
 impl WriteReview for ReviewHandoff {
-    fn review(&self, proposal: &WriteProposal) -> Result<ReviewAnswer, ReviewUnavailable> {
+    fn review(
+        &self,
+        proposal: &WriteProposal,
+        cancelled: Cancelled<'_>,
+    ) -> Result<ReviewAnswer, ReviewUnavailable> {
         handoff::ask_review(
             &self.jotra_dir,
             proposal,
             review_wait_for(&proposal.program),
             REVIEW_POLL,
+            cancelled,
         )
     }
 }

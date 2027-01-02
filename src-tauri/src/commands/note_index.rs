@@ -16,8 +16,9 @@ use jotra_core::notes::links::{self, Resolution};
 use jotra_storage::notes_index::{self, NotesIndexStore, ReconcileOutcome};
 use jotra_storage::paths::file_name_only;
 use serde::Serialize;
-use tauri::State;
+use tauri::{AppHandle, Runtime, State};
 
+use crate::commands::offload::{run_blocking, ERR_COMMAND_STOPPED};
 use crate::state::AppState;
 
 /// Caps the `[[` completion list. Same ceiling quick open uses: a list the user
@@ -169,6 +170,22 @@ pub fn announce_indexed<I>(bus: &EventBus, paths: I)
 where
     I: IntoIterator<Item = String>,
 {
+    announce(bus, paths, false);
+}
+
+/// [`announce_indexed`] for the reindex of a save: the file was there before
+/// and keeps its name, so a list of the folder holding it stands.
+pub fn announce_saved<I>(bus: &EventBus, paths: I)
+where
+    I: IntoIterator<Item = String>,
+{
+    announce(bus, paths, true);
+}
+
+fn announce<I>(bus: &EventBus, paths: I, is_save: bool)
+where
+    I: IntoIterator<Item = String>,
+{
     let mut seen = HashSet::new();
     let paths: Vec<String> = paths
         .into_iter()
@@ -177,7 +194,7 @@ where
     if paths.is_empty() {
         return;
     }
-    bus.emit(JotraEvent::NotesIndexed { paths });
+    bus.emit(JotraEvent::NotesIndexed { paths, is_save });
 }
 
 /// Whether a file Jotra wrote at `path` has rows in the notes index: it is in
@@ -545,19 +562,28 @@ pub fn note_heading_line_inner(
 
 /// Resolves a link target written in one note. See [`resolve_note_link_inner`].
 #[tauri::command]
-pub fn resolve_note_link(
-    state: State<'_, AppState>,
+pub async fn resolve_note_link<R: Runtime>(
+    app: AppHandle<R>,
     from_path: String,
     target: String,
 ) -> Result<LinkResolutionDto, String> {
-    resolve_note_link_inner(&state.notes_index, &from_path, &target)
+    run_blocking(app, ERR_COMMAND_STOPPED, move |state| {
+        resolve_note_link_inner(&state.notes_index, &from_path, &target)
+    })
+    .await
 }
 
 /// The links, properties, tags and headings of one note. See
 /// [`note_facts_inner`].
 #[tauri::command]
-pub fn note_facts(state: State<'_, AppState>, path: String) -> Result<NoteFactsDto, String> {
-    note_facts_inner(&state.notes_index, &path)
+pub async fn note_facts<R: Runtime>(
+    app: AppHandle<R>,
+    path: String,
+) -> Result<NoteFactsDto, String> {
+    run_blocking(app, ERR_COMMAND_STOPPED, move |state| {
+        note_facts_inner(&state.notes_index, &path)
+    })
+    .await
 }
 
 /// Every tag the folder carries. See [`note_all_tags_inner`].
@@ -575,54 +601,72 @@ pub fn note_paths_for_tag(state: State<'_, AppState>, tag: String) -> Result<Vec
 
 /// The folder's notes and the links among them. See [`note_graph_inner`].
 #[tauri::command]
-pub fn note_graph(state: State<'_, AppState>) -> Result<NoteGraphDto, String> {
-    note_graph_inner(&state.notes_index, &state.notes_root())
+pub async fn note_graph<R: Runtime>(app: AppHandle<R>) -> Result<NoteGraphDto, String> {
+    run_blocking(app, ERR_COMMAND_STOPPED, |state| {
+        note_graph_inner(&state.notes_index, &state.notes_root())
+    })
+    .await
 }
 
 /// The notes that link to one note. See [`note_backlinks_inner`].
 #[tauri::command]
-pub fn note_backlinks(
-    state: State<'_, AppState>,
+pub async fn note_backlinks<R: Runtime>(
+    app: AppHandle<R>,
     path: String,
 ) -> Result<Vec<BacklinkDto>, String> {
-    note_backlinks_inner(&state.notes_index, &path)
+    run_blocking(app, ERR_COMMAND_STOPPED, move |state| {
+        note_backlinks_inner(&state.notes_index, &path)
+    })
+    .await
 }
 
 /// The line a heading sits on. See [`note_heading_line_inner`].
 #[tauri::command]
-pub fn note_heading_line(
-    state: State<'_, AppState>,
+pub async fn note_heading_line<R: Runtime>(
+    app: AppHandle<R>,
     path: String,
     slug: String,
 ) -> Result<Option<u32>, String> {
-    note_heading_line_inner(&state.notes_index, &path, &slug)
+    run_blocking(app, ERR_COMMAND_STOPPED, move |state| {
+        note_heading_line_inner(&state.notes_index, &path, &slug)
+    })
+    .await
 }
 
 /// Note names for a `[[` completion. See [`note_name_candidates_inner`].
 #[tauri::command]
-pub fn note_name_candidates(
-    state: State<'_, AppState>,
+pub async fn note_name_candidates<R: Runtime>(
+    app: AppHandle<R>,
     query: String,
     limit: Option<usize>,
 ) -> Result<Vec<NoteNameHit>, String> {
-    note_name_candidates_inner(&state.notes_index, &query, &state.notes_root(), limit)
+    run_blocking(app, ERR_COMMAND_STOPPED, move |state| {
+        note_name_candidates_inner(&state.notes_index, &query, &state.notes_root(), limit)
+    })
+    .await
 }
 
 /// The folders a query names. See [`note_folder_candidates_inner`].
 #[tauri::command]
-pub fn note_folder_candidates(
-    state: State<'_, AppState>,
+pub async fn note_folder_candidates<R: Runtime>(
+    app: AppHandle<R>,
     query: String,
     limit: Option<usize>,
 ) -> Result<Vec<NoteFolderHit>, String> {
-    note_folder_candidates_inner(&state.notes_index, &query, &state.notes_root(), limit)
+    run_blocking(app, ERR_COMMAND_STOPPED, move |state| {
+        note_folder_candidates_inner(&state.notes_index, &query, &state.notes_root(), limit)
+    })
+    .await
 }
 
 /// The notes one folder holds. See [`note_paths_in_folder_inner`].
 #[tauri::command]
-pub fn note_paths_in_folder(
-    state: State<'_, AppState>,
+pub async fn note_paths_in_folder<R: Runtime>(
+    app: AppHandle<R>,
     folder: String,
 ) -> Result<Vec<String>, String> {
-    note_paths_in_folder_inner(&state.notes_index, &folder, &state.notes_root())
+    run_blocking(app, ERR_COMMAND_STOPPED, move |state| {
+        note_paths_in_folder_inner(&state.notes_index, &folder, &state.notes_root())
+    })
+    .await
 }

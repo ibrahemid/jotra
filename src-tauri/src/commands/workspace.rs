@@ -2,11 +2,12 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
-use chrono::Utc;
+use jotra_core::events::bus::JotraEvent;
 use jotra_core::workspace::file_search::FileHit;
 use jotra_core::workspace::{DirListing, WorkspaceKind};
 use jotra_storage::atomic::write_new;
 use jotra_storage::errors::StorageError;
+use jotra_storage::notes_move::is_movable;
 use jotra_storage::workspace_grep::{
     self, ContentHit, GrepLimits, GrepOutcome, GrepRequest, ScanObserver,
 };
@@ -14,7 +15,6 @@ use jotra_storage::workspace_store;
 use serde::Serialize;
 use tauri::ipc::Channel;
 use tauri::{AppHandle, Manager, Runtime, State};
-use tauri_plugin_dialog::DialogExt;
 use tracing::warn;
 
 use crate::commands::buffer::{
@@ -23,6 +23,9 @@ use crate::commands::buffer::{
 use crate::commands::config::mutate_config;
 use crate::commands::note_index::{announce_indexed, index_copy};
 use crate::commands::offload::{run_blocking, ERR_COMMAND_STOPPED};
+use crate::commands::storage::file_panel;
+use crate::events::{emit_event, JotraFrontendEvent};
+use crate::poison::recover_poison;
 use crate::state::{AppState, SearchLane};
 use crate::watcher::handler::start_workspace_watcher;
 use crate::workspace_index::{self, IndexStatus};
@@ -30,37 +33,116 @@ use crate::workspace_index::{self, IndexStatus};
 /// Upper bound on file-name hits returned to the palette.
 const FILE_SEARCH_LIMIT: usize = 100;
 
+/// Opens the folder at `raw`, starts its watch, and answers the folder opened.
+///
+/// It refuses a folder that is gone and a change the config file cannot
+/// record, and then the folder that was open stays. A folder the system will
+/// not watch opens all the same ([`rewatch_workspace`]).
 pub fn set_workspace_root_from_path(state: &AppState, raw: &Path) -> Result<String, String> {
+    let opened = hold_workspace_root(state, raw)?;
+    rewatch_workspace(state);
+    Ok(opened)
+}
+
+/// Opens the folder at `raw` as [`set_workspace_root_from_path`] does, and
+/// leaves its watch to the caller.
+///
+/// On Linux starting a watch walks the whole tree, so a caller someone waits
+/// on answers first and starts it after ([`spawn_folder_watch`]).
+pub fn hold_workspace_root(state: &AppState, raw: &Path) -> Result<String, String> {
     let canonical = crate::security::canonicalize_root(raw)
         .map_err(|e| format!("folder not accessible: {e}"))?;
     if !canonical.is_dir() {
         return Err(format!("not a directory: {}", canonical.display()));
     }
 
+    let opened = spelled(&canonical);
+    replace_root(state, Some(canonical))?;
+    Ok(opened)
+}
+
+/// A folder the way the config file, the events and the frontend carry it.
+fn spelled(folder: &Path) -> String {
+    folder.to_string_lossy().into_owned()
+}
+
+/// Records `next` as the open folder, in the settings, in the file-name
+/// index and here, stops the watch of the folder it replaces and raises
+/// [`JotraEvent::WorkspaceRootChanged`].
+///
+/// The watch's lock is held throughout, so folders opened together take turns
+/// and leave one of them open everywhere. The folder's own lock is held only
+/// for the swap and the event: the main thread reads it and never waits for
+/// the disk (ADR-047).
+fn replace_root(state: &AppState, next: Option<PathBuf>) -> Result<(), String> {
+    const LOCATION: &str = "commands::workspace::replace_root";
+    let mut watch = recover_poison(state.workspace_watcher.lock(), LOCATION);
+    let saved = next.as_deref().map(spelled);
     mutate_config(state, |config| {
-        config.workspace.root = Some(canonical.to_string_lossy().into_owned());
-        true
+        let is_changed = config.workspace.root != saved;
+        config.workspace.root.clone_from(&saved);
+        is_changed
     })?;
+    workspace_index::set_root_and_rebuild(&state.workspace_index, next.clone());
+    let mut root = recover_poison(state.workspace_root.lock(), LOCATION);
+    // The open folder opened again keeps its watch until the next one runs.
+    let unused = if *root == next { None } else { watch.take() };
+    *root = next;
+    state
+        .event_bus
+        .emit(JotraEvent::WorkspaceRootChanged { root: saved });
+    drop(root);
+    drop(watch);
+    // Stopping a watch can wait for its thread.
+    drop(unused);
+    Ok(())
+}
 
-    {
-        let mut root = state.workspace_root.lock().map_err(|e| e.to_string())?;
-        *root = Some(canonical.clone());
+/// Raises the last change of the open folder once more, for a frontend that
+/// did not listen yet when it was raised. The folder restored at launch is no
+/// change, and raises nothing.
+pub(crate) fn repeat_root_change(state: &AppState) {
+    let _held = recover_poison(
+        state.workspace_root.lock(),
+        "commands::workspace::repeat_root_change",
+    );
+    if let Some(change) = state.event_bus.last_root_change() {
+        state.event_bus.emit(change);
     }
+}
 
-    workspace_index::set_root_and_rebuild(&state.workspace_index, Some(canonical.clone()));
+/// Opens the folder a person picked and answers it. Its watch starts behind
+/// the answer ([`spawn_folder_watch`]).
+pub async fn open_picked_folder<R: Runtime>(
+    app: AppHandle<R>,
+    folder: PathBuf,
+) -> Result<String, String> {
+    let opened = run_blocking(app.clone(), ERR_COMMAND_STOPPED, move |state| {
+        hold_workspace_root(state, &folder)
+    })
+    .await?;
+    spawn_folder_watch(&app);
+    Ok(opened)
+}
 
-    let handle = start_workspace_watcher(
-        state.event_bus.clone(),
-        canonical.clone(),
-        workspace_kind(state, &canonical),
-    )
-    .map_err(|e| e.to_string())?;
-    {
-        let mut watcher = state.workspace_watcher.lock().map_err(|e| e.to_string())?;
-        *watcher = Some(handle);
-    }
-
-    Ok(canonical.to_string_lossy().into_owned())
+/// Starts the watch of the open folder on the blocking pool, and has the
+/// frontend list its tree again once the watch runs: what changed in between
+/// was reported by nothing.
+pub fn spawn_folder_watch<R: Runtime>(app: &AppHandle<R>) {
+    let app = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        rewatch_workspace(&state);
+        let open = recover_poison(
+            state.workspace_root.lock(),
+            "commands::workspace::spawn_folder_watch",
+        )
+        .as_deref()
+        .map(spelled);
+        if let Some(root) = open {
+            let _ = emit_event(&app, JotraFrontendEvent::WorkspaceSwept { root });
+        }
+    });
 }
 
 /// Whether `root`, the folder open as the workspace, is the notes folder.
@@ -76,50 +158,66 @@ pub(crate) fn workspace_kind(state: &AppState, root: &Path) -> WorkspaceKind {
     }
 }
 
-/// Starts the watcher of the folder open as the workspace again, when one is
-/// open, so it leaves out what that folder's tree leaves out after the notes
-/// folder moved to it or away from it.
-pub(crate) fn rewatch_workspace(state: &AppState) {
-    let root = state
-        .workspace_root
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .clone();
-    let Some(root) = root else {
+/// Starts the watch of the open folder, in place of any it has: once the
+/// folder is opened, and when the notes folder moved to it or away from it,
+/// which changes what its tree leaves out.
+///
+/// A folder the system refuses to watch stays open without one. A watch that
+/// is ready only after another folder was opened is let go.
+pub fn rewatch_workspace(state: &AppState) {
+    const LOCATION: &str = "commands::workspace::rewatch_workspace";
+    let Some(root) = recover_poison(state.workspace_root.lock(), LOCATION).clone() else {
         return;
     };
     let kind = workspace_kind(state, &root);
-    match start_workspace_watcher(state.event_bus.clone(), root, kind) {
-        Ok(handle) => {
-            let mut watcher = state
-                .workspace_watcher
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            *watcher = Some(handle);
+    let watcher = match start_workspace_watcher(state.event_bus.clone(), root.clone(), kind) {
+        Ok(watcher) => watcher,
+        Err(e) => {
+            warn!(error = %e, "the open folder is not watched");
+            return;
         }
-        Err(e) => warn!(error = %e, "the workspace watcher did not follow the notes folder"),
+    };
+    let mut watch = recover_poison(state.workspace_watcher.lock(), LOCATION);
+    let open = recover_poison(state.workspace_root.lock(), LOCATION).clone();
+    let unused = if open == Some(root) {
+        watch.replace(watcher)
+    } else {
+        Some(watcher)
+    };
+    drop(watch);
+    drop(unused);
+}
+
+/// Keeps a folder opened inside the notes folder open now that its files moved
+/// from `from` to `to`. Its old path holds nothing any more, here and in the
+/// settings the next launch reads.
+///
+/// Its watch is left to the caller ([`rewatch_workspace`]). A folder that did
+/// not move along stays open where it is.
+pub(crate) fn follow_moved_folder(state: &AppState, from: &Path, to: &Path) {
+    let open = recover_poison(
+        state.workspace_root.lock(),
+        "commands::workspace::follow_moved_folder",
+    )
+    .clone();
+    let Some(inside) = open
+        .as_deref()
+        .and_then(|open| open.strip_prefix(from).ok())
+    else {
+        return;
+    };
+    let entry = inside.components().next();
+    if entry.is_some_and(|entry| !is_movable(&entry.as_os_str().to_string_lossy())) {
+        return;
+    }
+    if let Err(error) = hold_workspace_root(state, &to.join(inside)) {
+        warn!(%error, "the folder opened inside the notes folder did not follow it");
     }
 }
 
+/// Closes the open folder.
 pub fn clear_workspace_root_inner(state: &AppState) -> Result<(), String> {
-    mutate_config(state, |config| {
-        config.workspace.root = None;
-        true
-    })?;
-
-    {
-        let mut root = state.workspace_root.lock().map_err(|e| e.to_string())?;
-        *root = None;
-    }
-
-    workspace_index::set_root_and_rebuild(&state.workspace_index, None);
-
-    {
-        let mut watcher = state.workspace_watcher.lock().map_err(|e| e.to_string())?;
-        *watcher = None;
-    }
-
-    Ok(())
+    replace_root(state, None)
 }
 
 pub fn list_workspace_dir_inner(state: &AppState, dir_path: &str) -> Result<DirListing, String> {
@@ -141,8 +239,7 @@ pub fn list_workspace_dir_inner(state: &AppState, dir_path: &str) -> Result<DirL
 #[tauri::command]
 pub async fn pick_workspace_folder(app: tauri::AppHandle) -> Result<Option<String>, String> {
     let (tx, rx) = tokio::sync::oneshot::channel::<Option<tauri_plugin_dialog::FilePath>>();
-    app.dialog()
-        .file()
+    file_panel(&app)
         .set_title("Open Folder")
         .pick_folder(move |path| {
             let _ = tx.send(path);
@@ -153,15 +250,14 @@ pub async fn pick_workspace_folder(app: tauri::AppHandle) -> Result<Option<Strin
         return Ok(None);
     };
     let pb = fp.into_path().map_err(|e| e.to_string())?;
-    run_blocking(app, ERR_COMMAND_STOPPED, move |state| {
-        set_workspace_root_from_path(state, &pb).map(Some)
-    })
-    .await
+    open_picked_folder(app, pb).await.map(Some)
 }
 
+/// Off the main thread: a close waits its turn behind a folder being opened,
+/// which reads the disk.
 #[tauri::command]
-pub fn clear_workspace_root(state: State<'_, AppState>) -> Result<(), String> {
-    clear_workspace_root_inner(&state)
+pub async fn clear_workspace_root<R: Runtime>(app: AppHandle<R>) -> Result<(), String> {
+    run_blocking(app, ERR_COMMAND_STOPPED, clear_workspace_root_inner).await
 }
 
 #[tauri::command]
@@ -236,18 +332,12 @@ pub fn suggest_new_file(state: &AppState, folder: &str) -> Result<(PathBuf, Stri
     if !is_dir {
         return Err(ERR_NOT_IN_FOLDER.to_string());
     }
-    let now = Utc::now();
-    let offered = crate::notes::mint_note_path(
-        &target,
-        &jotra_core::notes::minted_stem(now),
-        now,
-        state.default_extension(),
-    );
-    let name = offered
-        .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    Ok((target, name))
+    let in_use = crate::notes::taken_names(&target);
+    let stem = crate::commands::notes::free_minted_stem(&state.lock_store(), in_use)?;
+    Ok((
+        target,
+        format!("{stem}.{}", state.default_extension().as_str()),
+    ))
 }
 
 /// Makes the file the person named in the panel, empty, and lets it be opened.
@@ -297,8 +387,7 @@ pub async fn pick_new_file(
     let (folder, name) = suggest_new_file(&app.state::<AppState>(), &folder)?;
 
     let (tx, rx) = tokio::sync::oneshot::channel::<Option<tauri_plugin_dialog::FilePath>>();
-    app.dialog()
-        .file()
+    file_panel(&app)
         .set_title("New File")
         .set_directory(&folder)
         .set_file_name(name)
@@ -374,10 +463,13 @@ pub struct SearchBatch {
 /// outcome batch) through `emit`. Bumps `counter` and captures its value so a
 /// newer search cancels this one; each batch is stamped with that generation.
 /// `on_scanned` observes the walk's progress in step with the walk itself.
+/// `notes`, Jotra's folder, is left out when it lies inside `root`: its text is
+/// listed from the index, and its matches would use up the cap (ADR-026).
 /// Synchronous and free of Tauri types, so it is unit-testable; the command
 /// wraps it on a blocking thread and forwards `emit` to the IPC channel.
 pub fn run_content_search(
     root: std::path::PathBuf,
+    notes: &Path,
     counter: Arc<std::sync::atomic::AtomicU64>,
     query: String,
     limits: GrepLimits,
@@ -385,6 +477,9 @@ pub fn run_content_search(
     on_scanned: Option<ScanObserver>,
 ) -> Result<GrepOutcome, String> {
     let generation = counter.fetch_add(1, Ordering::SeqCst) + 1;
+    // After the generation is taken: a disk that answers late must not let an
+    // older search take the newer number.
+    let left_out = folder_inside(&root, notes);
 
     let cancelled: Arc<dyn Fn() -> bool + Send + Sync> = {
         let counter = counter.clone();
@@ -405,6 +500,7 @@ pub fn run_content_search(
     let outcome = workspace_grep::search_workspace_content(
         GrepRequest {
             root,
+            left_out,
             query,
             generation,
         },
@@ -424,6 +520,12 @@ pub fn run_content_search(
     Ok(outcome)
 }
 
+/// The folder at `path` as a walk of `root` reaches it, when it lies inside.
+fn folder_inside(root: &Path, path: &Path) -> Option<PathBuf> {
+    let folder = crate::security::canonicalize_root(path).ok()?;
+    (folder != root && folder.starts_with(root)).then_some(folder)
+}
+
 /// Streams content-search hits over `on_batch`. Bumps `lane`'s search
 /// generation so an in-flight older search from the same place is cancelled at
 /// its next check; the final batch carries the [`GrepOutcome`] with the caps the
@@ -441,6 +543,7 @@ pub async fn search_workspace_content(
         .map_err(|e| e.to_string())?
         .clone()
         .ok_or("no workspace folder is open")?;
+    let notes = state.notes_root();
     let counter = state.search_generations.counter(lane);
 
     let emit: Arc<dyn Fn(SearchBatch) + Send + Sync> = Arc::new(move |batch| {
@@ -448,7 +551,15 @@ pub async fn search_workspace_content(
     });
 
     tauri::async_runtime::spawn_blocking(move || {
-        run_content_search(root, counter, query, GrepLimits::default(), emit, None)
+        run_content_search(
+            root,
+            &notes,
+            counter,
+            query,
+            GrepLimits::default(),
+            emit,
+            None,
+        )
     })
     .await
     .map_err(|e| e.to_string())?

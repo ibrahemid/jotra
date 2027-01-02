@@ -12,6 +12,8 @@ use std::time::{Duration, Instant};
 use jotra_cli::{BOUNDED_WAIT_MARKER, BOUNDED_WAIT_MARKER_VAR, PIPE_FIRST_BYTE_WAIT};
 use tempfile::TempDir;
 
+mod support;
+
 /// Long enough that a test waiting on it has failed, short of hanging the suite.
 const TEST_LIMIT: Duration = Duration::from_secs(60);
 
@@ -287,6 +289,27 @@ fn a_bare_command_says_it_is_waiting_and_saves_what_comes_late() {
 }
 
 #[test]
+fn a_stderr_that_cannot_be_written_does_not_end_the_wait() {
+    let fixture = Fixture::new();
+    let mut child = fixture
+        .command(&["new", "Slow", "-"], Stdio::piped())
+        .stderr(support::shut_stream())
+        .spawn()
+        .expect("run jotra");
+
+    // Past the moment the command says that it is waiting.
+    std::thread::sleep(PIPE_FIRST_BYTE_WAIT + Duration::from_secs(2));
+    let mut stdin = child.stdin.take().expect("stdin");
+    let written = stdin.write_all(b"late text\n");
+    drop(stdin);
+
+    let status = child.wait().expect("wait for jotra");
+    assert!(status.success(), "{status}");
+    written.expect("write stdin");
+    assert_eq!(read(&fixture.notes.join("Slow.txt")), "late text\n");
+}
+
+#[test]
 fn without_a_dash_a_pipe_silent_past_the_wait_writes_nothing_and_exits_1() {
     let fixture = Fixture::new();
     let before = fixture.two();
@@ -371,6 +394,25 @@ fn new_and_append_run_without_input_on_a_closed_stdin() {
         assert_eq!(output.status.code(), Some(append_code), "{name}");
         assert_eq!(fixture.two(), before);
     }
+}
+
+/// Node's `spawn()` and `execFile()` give a command a socket for stdin.
+#[cfg(unix)]
+#[test]
+fn a_dash_reads_the_socket_another_program_writes_to() {
+    use std::os::fd::OwnedFd;
+    use std::os::unix::net::UnixStream;
+
+    let fixture = Fixture::new();
+    let (mut ours, theirs) = UnixStream::pair().expect("a pair of sockets");
+    let child = fixture.spawn(&["new", "Socket", "-"], Stdio::from(OwnedFd::from(theirs)));
+    ours.write_all(b"from a socket\n").expect("write");
+    drop(ours);
+
+    let output = child.wait_with_output().expect("output");
+
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(read(&fixture.notes.join("Socket.txt")), "from a socket\n");
 }
 
 #[test]

@@ -7,7 +7,7 @@ use chrono::{DateTime, Utc};
 use jotra_core::capture::{append_entry, capture_entry};
 use jotra_core::notes::guard::{is_not_downloaded, DiskState};
 use jotra_core::notes::{name_is_taken, WriteOrigin};
-use jotra_core::text_encoding::{decode_file, TextEncoding};
+use jotra_core::text_encoding::{decode_file_in, TextEncoding};
 use jotra_storage::buffer_store::dataless_flags;
 use jotra_storage::errors::StorageError;
 use jotra_storage::guarded::{
@@ -158,7 +158,7 @@ fn append_to(state: &AppState, path: &Path, entry: &str) -> Result<CaptureOutcom
         size: bytes.len() as u64,
         mtime: std::fs::metadata(path).ok().and_then(|m| m.modified().ok()),
     };
-    let keep = keep_versions(&state.note_history);
+    let keep = keep_versions(&state.note_history, path);
     let lock = WriteLock::in_data_folder(&state.jotra_dir);
     let stamp = ignore_stamper(state);
     let outcome = write_note_guarded(
@@ -182,6 +182,7 @@ fn append_to(state: &AppState, path: &Path, entry: &str) -> Result<CaptureOutcom
     }
 
     if let Some(id) = tab.as_deref() {
+        state.open_tabs().wrote(id, &written, encoding);
         let at = resolved.as_deref().map_or(path, Path::new);
         crate::commands::preview::lapse_scripts_opt_in_now(state, id);
         state
@@ -198,22 +199,20 @@ fn append_to(state: &AppState, path: &Path, entry: &str) -> Result<CaptureOutcom
     Ok(CaptureOutcome { name, added: true })
 }
 
-/// The file's text and the encoding to write it back in: the tab's own when a
-/// tab holds the file (ADR-049), the open's detection otherwise. `None` for
-/// bytes that are not text in it.
+/// The file's text and the encoding to write it back in: the one a tab holding
+/// the file reads it in now, which another program can have changed since the
+/// row recorded one (ADR-049), or the open's detection. `None` for bytes that
+/// are not text, and for text with a character standing in for bytes, which
+/// would be written back over them.
 fn decode_for_append(
     state: &AppState,
     tab: Option<&str>,
     bytes: &[u8],
 ) -> Option<(TextEncoding, String)> {
-    match tab {
-        Some(id) => {
-            let encoding = crate::watcher::moves::encoding_of_note(state, id).with_bom_of(bytes);
-            let text = encoding.decode(bytes).ok()?.into_owned();
-            Some((encoding, text))
-        }
-        None => decode_file(bytes).map(|decoded| (decoded.encoding, decoded.text.into_owned())),
-    }
+    let reads_in = tab.and_then(|id| state.open_tabs().encoding_of(id, bytes));
+    decode_file_in(bytes, reads_in)
+        .filter(|decoded| !decoded.replaced)
+        .map(|decoded| (decoded.encoding, decoded.text.into_owned()))
 }
 
 /// Mints Today's File holding `entry`, and no tab: the person is in another
@@ -228,7 +227,7 @@ fn mint_with(
     let stem = jotra_core::notes::date_stem(now);
     let extension = state.default_extension();
     let content = append_entry("", entry);
-    let keep = keep_versions(&state.note_history);
+    let keep = keep_versions(&state.note_history, path);
     let lock = WriteLock::in_data_folder(&state.jotra_dir);
     let stamp = ignore_stamper(state);
     let created = create_note_guarded(

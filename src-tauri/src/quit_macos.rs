@@ -22,7 +22,7 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use dispatch2::DispatchQueue;
 use objc2::rc::Retained;
@@ -38,18 +38,15 @@ use crate::state::AppState;
 /// carries nothing of ours, so the handle has to be reachable from a static.
 static APP: OnceLock<tauri::AppHandle> = OnceLock::new();
 
-/// Set once the termination has been resumed. AppKit is owed exactly one
-/// answer, and two paths can be in a position to give it: the flush this
-/// module started, and a wait handed over from the exit-request path.
-static REPLIED: AtomicBool = AtomicBool::new(false);
+/// Set while AppKit waits for the answer it was told would come later. It is
+/// owed exactly one, and two paths can be in a position to give it: the flush
+/// this module started, and a wait handed over from the exit-request path.
+static OWED: AtomicBool = AtomicBool::new(false);
 
 /// How long a termination that arrived on top of a running flush will wait for
-/// that flush before giving up on it. Twice the flush timeout, because the
-/// flush it is waiting on may itself be sitting out the whole of that.
-const HANDOVER_LIMIT: Duration = Duration::from_secs(4);
-
-/// How often the handover waits re-read the phase.
-const POLL_INTERVAL: Duration = Duration::from_millis(10);
+/// that flush before giving up on it. The flush may itself be sitting out the
+/// longest [`crate::quit::flush_limit`], 7 s, and the shutdown work follows it.
+const HANDOVER_LIMIT: Duration = Duration::from_secs(9);
 
 /// Objective-C type encoding for
 /// `NSApplicationTerminateReply (*)(id self, SEL _cmd, NSApplication *sender)`:
@@ -146,10 +143,12 @@ unsafe extern "C-unwind" fn should_terminate(
         QuitDecision::Proceed => NSApplicationTerminateReply::TerminateNow,
         // A flush is running. Let it finish and answer for it.
         QuitDecision::Wait => {
+            OWED.store(true, Ordering::SeqCst);
             reply_when_complete(app.clone());
             NSApplicationTerminateReply::TerminateLater
         }
         QuitDecision::StartFlush => {
+            OWED.store(true, Ordering::SeqCst);
             start_flush(app.clone());
             NSApplicationTerminateReply::TerminateLater
         }
@@ -170,27 +169,34 @@ fn start_flush(app: tauri::AppHandle) {
     {
         crate::finish_shutdown(&app);
         state.quit.finish();
-        reply_on_main();
+        reply_on_main(true);
         return;
     }
 
+    let flush_limit = crate::quit::flush_limit(&app);
     state
         .event_bus
         .emit(jotra_core::events::bus::JotraEvent::FlushBeforeQuit);
 
     let quit_state = state.quit.clone();
     std::thread::spawn(move || {
-        if !quit_state.wait_for_flush() {
+        if !quit_state.wait_for_flush(flush_limit) {
+            if quit_state.is_called_off() {
+                crate::resume_after_quit(&app);
+                reply_on_main(false);
+                return;
+            }
             tracing::warn!("frontend did not confirm its flush before the timeout");
         }
         crate::finish_shutdown(&app);
         // Only now may another quit gesture take the process down.
         quit_state.finish();
-        reply_on_main();
+        reply_on_main(true);
     });
 }
 
-/// Waits for a flush started elsewhere, then resumes the termination.
+/// Waits for a flush started elsewhere, then resumes the termination, or ends
+/// it when the person called that quit off.
 ///
 /// Answers only once that flush has actually finished. A wait that runs out
 /// answers nothing: the path that owns the shutdown ends the process itself,
@@ -199,28 +205,26 @@ fn start_flush(app: tauri::AppHandle) {
 fn reply_when_complete(app: tauri::AppHandle) {
     let quit_state = app.state::<AppState>().quit.clone();
     std::thread::spawn(move || {
-        let started = Instant::now();
-        while started.elapsed() < HANDOVER_LIMIT {
-            if quit_state.is_complete() {
-                reply_on_main();
-                return;
-            }
-            std::thread::sleep(POLL_INTERVAL);
+        if quit_state.wait_until_complete(HANDOVER_LIMIT) {
+            reply_on_main(true);
+        } else if quit_state.is_called_off() || !quit_state.has_begun() {
+            reply_on_main(false);
+        } else {
+            tracing::warn!("a quit already running did not finish; leaving the exit to it");
         }
-        tracing::warn!("a quit already running did not finish; leaving the exit to it");
     });
 }
 
-/// Answers AppKit on the main thread, which is the only thread that may, and
-/// only for whichever path gets there first.
-fn reply_on_main() {
-    if REPLIED.swap(true, Ordering::SeqCst) {
+/// Tells AppKit whether the process may go. On the main thread, which is the
+/// only thread that may, and only for whichever path gets there first.
+fn reply_on_main(may_go: bool) {
+    if !OWED.swap(false, Ordering::SeqCst) {
         return;
     }
-    DispatchQueue::main().exec_async(|| {
+    DispatchQueue::main().exec_async(move || {
         let Some(mtm) = MainThreadMarker::new() else {
             return;
         };
-        NSApplication::sharedApplication(mtm).replyToApplicationShouldTerminate(true);
+        NSApplication::sharedApplication(mtm).replyToApplicationShouldTerminate(may_go);
     });
 }

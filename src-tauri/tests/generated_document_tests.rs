@@ -12,9 +12,10 @@ use app_state::AppStateBuilder;
 use std::sync::{Arc, Mutex};
 
 use jotra_tauri_lib::commands::buffer::{
-    close_buffer_inner, read_buffer_content_inner, save_buffer_content_inner,
+    close_buffer_inner, decide_create_buffer, read_buffer_content_inner, save_buffer_content_inner,
+    CreateDecision,
 };
-use jotra_tauri_lib::commands::file::open_generated_document;
+use jotra_tauri_lib::commands::file::{open_file_from_path, open_generated_document};
 use jotra_tauri_lib::commands::notices::{
     retire_old_notices, RETIRED_NOTICES_TITLE, THIRD_PARTY_NOTICES_TITLE,
 };
@@ -150,14 +151,39 @@ fn saving_a_generated_document_is_refused() {
 }
 
 #[test]
-fn a_plain_new_note_still_mints_a_dated_file_in_the_notes_folder() {
+fn a_generated_document_opened_again_by_its_path_stays_read_only() {
+    let dir = TempDir::new().unwrap();
+    let state = make_state(&dir);
+    let page = open_generated_document(&state, NOTICES_TITLE, "# Third-party notices\nMIT\n")
+        .expect("open")
+        .doc
+        .expect("the file opened");
+    close_buffer_inner(&state, &page.id).expect("close");
+
+    let path = page.source_path.expect("the page has a file");
+    state.authorized_paths.record_for_open(path.clone());
+    let again = open_file_from_path(&state, &path)
+        .expect("open")
+        .doc
+        .expect("the closed tab comes back");
+
+    assert_eq!(again.id, page.id);
+    assert!(again.read_only);
+}
+
+#[test]
+fn a_plain_new_note_still_gets_its_file_in_the_notes_folder() {
     let dir = TempDir::new().unwrap();
     let state = make_state(&dir);
 
     let doc = {
         let store = state.store.lock().unwrap();
         let mut mgr = jotra_core::buffer::manager::BufferManager::new();
-        let doc = mgr.create_buffer(None).expect("mint");
+        let CreateDecision::Create(doc) =
+            decide_create_buffer(&store, &mut mgr, None).expect("mint")
+        else {
+            panic!("no note without a file was open");
+        };
         store.insert(&doc).expect("persist");
         doc
     };
@@ -166,7 +192,7 @@ fn a_plain_new_note_still_mints_a_dated_file_in_the_notes_folder() {
 
     let expected = state.notes_root().join(format!(
         "{}.{}",
-        jotra_core::notes::date_stem(doc.created_at),
+        doc.title,
         state.default_extension().as_str()
     ));
     assert_eq!(std::fs::read_to_string(&expected).unwrap(), "just notes");

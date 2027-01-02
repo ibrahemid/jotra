@@ -4,8 +4,8 @@ use jotra_core::file_ops::{classify_path, is_binary_bytes, FileOpenMode};
 use jotra_core::hash::{comparison_digest_hex, sha256_bytes};
 use jotra_core::notes::line_ending::LineEnding;
 use jotra_core::text_encoding::{
-    code_points, declared, decode_detected, decode_detected_owned, decode_file, detect,
-    EncodingLossy, OwnedText, TextEncoding,
+    code_points, declared, decode_detected, decode_detected_owned, decode_file, decode_file_in,
+    detect, EncodingLossy, KnownEncoding, OwnedText, TextEncoding, DETECTION_SAMPLE_BYTES,
 };
 
 // A CSV as Excel on Windows writes it: Windows-1252, CRLF.
@@ -400,6 +400,46 @@ fn utf8_with_one_bad_byte_stays_utf8() {
     assert!(!decode_detected(WINDOWS_1252_CSV).replaced);
 }
 
+/// Plain ASCII for longer than the sample a guess is made from.
+fn ascii_past_the_sample() -> Vec<u8> {
+    let line = b"a plain log line\n";
+    let mut file = line.repeat(DETECTION_SAMPLE_BYTES / line.len() + 1);
+    file.truncate(DETECTION_SAMPLE_BYTES);
+    file.extend_from_slice(b"ten bytes\n");
+    file
+}
+
+#[test]
+fn a_damaged_utf8_file_is_told_by_its_first_characters_however_far_in_they_are() {
+    let mut bytes = ascii_past_the_sample();
+    bytes.extend_from_slice("Grüße aus Köln".as_bytes());
+    bytes.push(0xff);
+
+    assert_eq!(detect(&bytes), TextEncoding::utf8());
+    assert!(decode_detected(&bytes).replaced);
+    assert_eq!(
+        TextEncoding::windows_1252().following(&bytes),
+        TextEncoding::windows_1252(),
+        "a file on record in another encoding stays in it"
+    );
+}
+
+#[test]
+fn a_legacy_file_is_guessed_from_its_first_characters_however_far_in_they_are() {
+    for (label, text, bytes) in [
+        ("Shift_JIS", SHIFT_JIS_TEXT, SHIFT_JIS),
+        ("GBK", GBK_TEXT, GBK),
+    ] {
+        let mut file = ascii_past_the_sample();
+        file.extend_from_slice(bytes);
+
+        let decoded = decode_detected(&file);
+
+        assert_eq!(decoded.encoding.name(), label);
+        assert!(decoded.text.ends_with(text), "{label}");
+    }
+}
+
 #[test]
 fn an_owned_decode_hands_utf8_over_and_keeps_other_bytes() {
     let plain = "caf\u{e9}\n".as_bytes().to_vec();
@@ -442,6 +482,8 @@ fn the_owned_read_gives_the_same_text_as_the_borrowed_one() {
         WINDOWS_1252_CSV.to_vec(),
         SHIFT_JIS.to_vec(),
         utf16(POWERSHELL_TEXT, true, true),
+        b"one bad byte \xff in caf\xc3\xa9 and th\xc3\xa9\n".to_vec(),
+        Vec::new(),
     ];
     for bytes in samples {
         let borrowed = decode_detected(&bytes);
@@ -457,6 +499,50 @@ fn a_file_read_without_a_row_is_text_or_binary() {
     assert_eq!(decoded.encoding, TextEncoding::windows_1252());
     assert!(decode_file(&utf16(POWERSHELL_TEXT, false, true)).is_some());
     assert!(decode_file(b"\x00\x01\x02\x03binary").is_none());
+}
+
+#[test]
+fn a_file_a_tab_has_open_is_read_in_the_encoding_the_tab_reads_it_in() {
+    let bytes = named("windows-1251")
+        .encode("Привет! Встретимся завтра утром у метро.\n")
+        .expect("Windows-1251 text")
+        .into_owned();
+    let guessed = decode_file(&bytes).expect("text");
+    assert_eq!(guessed.encoding, named("windows-1251"));
+    let chosen = named("KOI8-R");
+
+    let read = decode_file_in(&bytes, Some(chosen)).expect("text");
+
+    assert_eq!(read.encoding, chosen);
+    assert_eq!(read.text, chosen.decode(&bytes).expect("KOI8-R text"));
+    assert!(!read.replaced);
+    assert_eq!(decode_file_in(&bytes, None), Some(guessed));
+}
+
+#[test]
+fn utf16_the_binary_sniff_cannot_tell_is_read_in_the_tabs_encoding() {
+    let text = "سلام عليكم\nمرحبا بكم\n";
+    let bytes = utf16(text, true, false);
+    assert_eq!(decode_file(&bytes), None);
+
+    let read = decode_file_in(&bytes, Some(named("UTF-16LE"))).expect("text");
+
+    assert_eq!(read.text, text);
+}
+
+#[test]
+fn a_file_that_is_no_text_in_its_tabs_encoding_is_read_as_an_open_would() {
+    let legacy = decode_file_in(WINDOWS_1252_CSV, Some(TextEncoding::utf8())).expect("text");
+    assert_eq!(legacy.encoding, TextEncoding::windows_1252());
+
+    let damaged = b"one bad byte \xff in caf\xc3\xa9 and th\xc3\xa9\n";
+    let read = decode_file_in(damaged, Some(TextEncoding::utf8())).expect("text");
+    assert!(read.replaced);
+
+    let picture = b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR";
+    for label in RECORDED {
+        assert_eq!(decode_file_in(picture, Some(named(label))), None, "{label}");
+    }
 }
 
 #[test]
@@ -480,5 +566,329 @@ fn every_encoding_the_editor_offers_is_one_rust_reads_under_the_same_name() {
     for name in names {
         let encoding = TextEncoding::from_label(name).unwrap_or_else(|| panic!("{name}"));
         assert_eq!(encoding.name(), name);
+    }
+}
+
+fn named(label: &str) -> TextEncoding {
+    TextEncoding::from_label(label).unwrap_or_else(|| panic!("{label}"))
+}
+
+// Every encoding family a row can hold.
+const RECORDED: [&str; 12] = [
+    "UTF-8",
+    "UTF-8 BOM",
+    "UTF-16LE",
+    "UTF-16LE BOM",
+    "UTF-16BE",
+    "UTF-16BE BOM",
+    "windows-1252",
+    "windows-1250",
+    "Shift_JIS",
+    "GBK",
+    "EUC-KR",
+    "ISO-2022-JP",
+];
+
+#[test]
+fn a_file_converted_to_utf8_is_read_in_utf8() {
+    let converted = "naïve café, ¥ and 中文\n".as_bytes();
+    for label in RECORDED {
+        assert_eq!(
+            named(label).following(converted),
+            TextEncoding::utf8(),
+            "{label}"
+        );
+    }
+}
+
+#[test]
+fn a_utf16_file_converted_to_plain_ascii_is_read_in_utf8() {
+    // UTF-16 has a zero byte in every space and line break, so bytes without
+    // one are not it, however well they decode as pairs.
+    let converted = b"plain ascii\n";
+    assert_eq!(converted.len() % 2, 0);
+    for label in ["UTF-16LE", "UTF-16LE BOM", "UTF-16BE", "UTF-16BE BOM"] {
+        assert!(named(label).decode(converted).is_ok(), "{label}");
+        assert_eq!(
+            named(label).following(converted),
+            TextEncoding::utf8(),
+            "{label}"
+        );
+    }
+}
+
+#[test]
+fn a_legacy_file_keeps_its_encoding_while_nothing_says_otherwise() {
+    for (label, bytes) in [
+        ("windows-1252", WINDOWS_1252_CSV),
+        ("windows-1252", LATIN_1),
+        ("windows-1252", b"no accent is left\n"),
+        ("Shift_JIS", SHIFT_JIS),
+        ("Shift_JIS", b"ascii for now\n"),
+        ("GBK", GBK),
+        // ISO-2022-JP writes every character in ASCII bytes.
+        ("ISO-2022-JP", b"\x1b$BF|K\\8l\x1b(B\n"),
+    ] {
+        assert_eq!(named(label).following(bytes), named(label), "{label}");
+    }
+}
+
+#[test]
+fn a_utf16_file_that_lost_its_mark_is_still_utf16() {
+    let text = "سلام عليكم\nمرحبا بكم\n";
+    for little in [true, false] {
+        let bytes = utf16(text, little, false);
+        assert_eq!(declared(&bytes), None, "too few zeros to tell by");
+        let name = if little { "UTF-16LE" } else { "UTF-16BE" };
+        let followed = named(&format!("{name} BOM")).following(&bytes);
+        assert_eq!(followed, named(name));
+        assert_eq!(followed.decode(&bytes).expect("reads"), text);
+    }
+}
+
+#[test]
+fn a_file_that_says_what_it_is_in_is_read_in_that() {
+    let marked_utf8: &[u8] = b"\xef\xbb\xbfcaf\xc3\xa9\n";
+    for (label, bytes, found) in [
+        ("UTF-8", utf16(POWERSHELL_TEXT, true, true), "UTF-16LE BOM"),
+        ("UTF-8", utf16(POWERSHELL_TEXT, false, true), "UTF-16BE BOM"),
+        ("UTF-8", utf16(POWERSHELL_TEXT, true, false), "UTF-16LE"),
+        (
+            "windows-1252",
+            utf16(POWERSHELL_TEXT, true, true),
+            "UTF-16LE BOM",
+        ),
+        (
+            "windows-1252",
+            utf16(POWERSHELL_TEXT, false, false),
+            "UTF-16BE",
+        ),
+        (
+            "UTF-16LE BOM",
+            utf16(POWERSHELL_TEXT, false, true),
+            "UTF-16BE BOM",
+        ),
+        ("windows-1252", marked_utf8.to_vec(), "UTF-8 BOM"),
+        ("UTF-16BE", marked_utf8.to_vec(), "UTF-8 BOM"),
+        ("UTF-8", marked_utf8.to_vec(), "UTF-8 BOM"),
+        ("UTF-8 BOM", "café\n".as_bytes().to_vec(), "UTF-8"),
+        (
+            "UTF-16LE BOM",
+            utf16(POWERSHELL_TEXT, true, false),
+            "UTF-16LE",
+        ),
+    ] {
+        assert_eq!(
+            named(label).following(&bytes),
+            named(found),
+            "from {label} to {found}"
+        );
+    }
+}
+
+#[test]
+fn a_mark_in_front_of_bytes_that_are_not_text_says_nothing() {
+    let mut marked = b"\xff\xfe".to_vec();
+    marked.extend((0u16..64).flat_map(|unit| (unit % 3).to_le_bytes()));
+    assert!(is_binary_bytes(&marked));
+    for label in ["UTF-8", "windows-1252"] {
+        assert_eq!(named(label).following(&marked), named(label), "{label}");
+    }
+}
+
+#[test]
+fn an_emptied_file_keeps_its_encoding_and_its_mark() {
+    for label in RECORDED {
+        assert_eq!(named(label).following(b""), named(label), "{label}");
+    }
+}
+
+#[test]
+fn a_utf8_or_utf16_file_saved_in_a_legacy_encoding_is_left_to_its_read_to_refuse() {
+    for label in ["UTF-8", "UTF-8 BOM", "UTF-16LE BOM", "UTF-16BE"] {
+        let followed = named(label).following(WINDOWS_1252_CSV);
+        assert_eq!(followed, TextEncoding::utf8(), "{label}");
+        assert!(
+            followed.decode(WINDOWS_1252_CSV).is_err(),
+            "no encoding is guessed for a file that is open"
+        );
+    }
+}
+
+#[test]
+fn a_legacy_file_keeps_its_encoding_unless_every_byte_is_utf8() {
+    // An open takes each of these for UTF-8 with damage in it: more of its
+    // sequences past ASCII are UTF-8 than are not.
+    let damaged: &[u8] = b"one bad byte \xff in caf\xc3\xa9 and th\xc3\xa9\n";
+    // "默认模式=2\n" in GBK.
+    let settings: &[u8] = b"\xc4\xac\xc8\xcf\xc4\xa3\xca\xbd=2\n";
+    // "café\n" in Windows-1252 with a line of UTF-8 behind it, and with two.
+    let appended: &[u8] = b"caf\xe9\nth\xc3\xa9, na\xc3\xafve\n";
+    let appended_again: &[u8] = b"caf\xe9\nth\xc3\xa9, na\xc3\xafve\ncr\xc3\xa8me\n";
+    for (label, bytes, text) in [
+        (
+            "windows-1252",
+            damaged,
+            Some("one bad byte ÿ in cafÃ© and thÃ©\n"),
+        ),
+        ("Shift_JIS", damaged, None),
+        ("GBK", settings, Some("默认模式=2\n")),
+        ("windows-1252", appended, Some("café\nthÃ©, naÃ¯ve\n")),
+        (
+            "windows-1252",
+            appended_again,
+            Some("café\nthÃ©, naÃ¯ve\ncrÃ¨me\n"),
+        ),
+    ] {
+        assert_eq!(detect(bytes), TextEncoding::utf8(), "{label} {bytes:?}");
+        let followed = named(label).following(bytes);
+        assert_eq!(followed, named(label), "{label} {bytes:?}");
+        assert_eq!(followed.decode(bytes).ok().as_deref(), text, "{label}");
+    }
+}
+
+#[test]
+fn bytes_known_to_be_in_an_encoding_stay_in_it_however_they_read() {
+    let gbk = named("GBK");
+    let bytes = b"\xc4\xa3\xca\xbd\n";
+    assert_eq!(gbk.decode(bytes).expect("reads as GBK"), "模式\n");
+    assert_eq!(
+        gbk.following(bytes),
+        TextEncoding::utf8(),
+        "the same bytes are whole UTF-8"
+    );
+
+    assert_eq!(gbk.following_known(bytes, None), TextEncoding::utf8());
+    for known in [
+        known_in("GBK", bytes),
+        KnownEncoding::of_digest(sha256_bytes(bytes), gbk),
+    ] {
+        assert_eq!(gbk.following_known(bytes, Some(known)), gbk);
+        let converted = "模式识别\n".as_bytes();
+        assert_eq!(
+            gbk.following_known(converted, Some(known)),
+            TextEncoding::utf8(),
+            "what is known is not about the file converted"
+        );
+    }
+}
+
+/// What is known of `bytes` once they have been read in `label`'s encoding.
+fn known_in(label: &str, bytes: &[u8]) -> KnownEncoding {
+    KnownEncoding::of(bytes, sha256_bytes(bytes), named(label))
+}
+
+#[test]
+fn an_edit_beside_the_characters_leaves_what_is_known_of_their_encoding() {
+    // "[目录]\nwidth=1\n" in GBK, which is whole UTF-8 by chance.
+    let read: &[u8] = b"[\xc4\xbf\xc2\xbc]\nwidth=1\n";
+    let edited: &[u8] = b"; edited\n[\xc4\xbf\xc2\xbc]\nwidth=20\n";
+    // The characters in UTF-8, and another character of GBK beside them that
+    // is whole UTF-8 by chance as well.
+    let converted = "[目录]\nwidth=1\n".as_bytes();
+    let added: &[u8] = b"[\xc4\xbf\xc2\xbc]\n\xc4\xa3=1\n";
+    let (gbk, known) = (named("GBK"), Some(known_in("GBK", read)));
+
+    assert_eq!(gbk.following(edited), TextEncoding::utf8());
+    assert_eq!(gbk.following_known(edited, known), gbk);
+    for bytes in [converted, added] {
+        assert_eq!(gbk.following_known(bytes, known), TextEncoding::utf8());
+    }
+
+    let by_digest = KnownEncoding::of_digest(sha256_bytes(read), gbk);
+    assert_eq!(gbk.following_known(read, Some(by_digest)), gbk);
+    assert_eq!(
+        gbk.following_known(edited, Some(by_digest)),
+        TextEncoding::utf8(),
+        "a digest of the whole file says nothing of a part of it"
+    );
+}
+
+#[test]
+fn an_encoding_chosen_over_a_mark_stands_for_an_edit_behind_it() {
+    let read: &[u8] = b"\xef\xbb\xbfcaf\xc3\xa9\n";
+    let edited: &[u8] = b"\xef\xbb\xbfcaf\xc3\xa9 noir\n";
+    let latin = named("windows-1252");
+    assert_eq!(latin.following(edited), named("UTF-8 BOM"));
+
+    let known = known_in("windows-1252", read);
+
+    assert_eq!(latin.following_known(edited, Some(known)), latin);
+}
+
+#[test]
+fn ascii_text_says_nothing_of_the_encoding_it_is_converted_to() {
+    // Nothing is past ASCII before the conversion, and in UTF-16 without its
+    // mark nothing is after it.
+    let text = "width=1, height=2\r\n";
+    let known = known_in("windows-1252", text.as_bytes());
+    for (bytes, found) in [
+        (utf16(text, true, false), "UTF-16LE"),
+        (utf16(text, false, false), "UTF-16BE"),
+        (utf16(text, true, true), "UTF-16LE BOM"),
+        ("width=1, hauteur=2 µm\r\n".as_bytes().to_vec(), "UTF-8"),
+    ] {
+        assert_eq!(
+            named("windows-1252").following_known(&bytes, Some(known)),
+            named(found),
+            "{found}"
+        );
+    }
+}
+
+#[test]
+fn what_is_known_of_a_unicode_file_is_about_its_very_bytes() {
+    for (label, read, now, found) in [
+        // Neither file has a byte past ASCII.
+        (
+            "UTF-16LE",
+            utf16("one\n", true, false),
+            b"one\n".to_vec(),
+            "UTF-8",
+        ),
+        (
+            "UTF-8",
+            b"one\n".to_vec(),
+            utf16("one\n", true, false),
+            "UTF-16LE",
+        ),
+    ] {
+        let known = known_in(label, &read);
+        assert_eq!(
+            named(label).following_known(&read, Some(known)),
+            named(label),
+            "{label}"
+        );
+        assert_eq!(
+            named(label).following_known(&now, Some(known)),
+            named(found),
+            "from {label} to {found}"
+        );
+    }
+}
+
+#[test]
+fn a_reload_agrees_with_the_open_and_with_itself() {
+    let samples: Vec<Vec<u8>> = vec![
+        Vec::new(),
+        b"plain ascii\n".to_vec(),
+        "café in utf-8\n".as_bytes().to_vec(),
+        b"\xef\xbb\xbfwith a mark\n".to_vec(),
+        b"one bad byte \xff in caf\xc3\xa9 and th\xc3\xa9\n".to_vec(),
+        WINDOWS_1252_CSV.to_vec(),
+        LATIN_1.to_vec(),
+        SHIFT_JIS.to_vec(),
+        GBK.to_vec(),
+        utf16(POWERSHELL_TEXT, true, true),
+        utf16(POWERSHELL_TEXT, false, false),
+        utf16("سلام عليكم\n", true, false),
+    ];
+    for bytes in &samples {
+        let opened = decode_detected(bytes).encoding;
+        assert_eq!(opened.following(bytes), opened, "{bytes:?}");
+        for label in RECORDED {
+            let once = named(label).following(bytes);
+            assert_eq!(once.following(bytes), once, "{label} {bytes:?}");
+        }
     }
 }

@@ -9,6 +9,8 @@
 
 #[path = "support/app_state.rs"]
 mod app_state;
+#[path = "support/stand_in_trash.rs"]
+mod stand_in_trash;
 
 use app_state::AppStateBuilder;
 use std::path::{Path, PathBuf};
@@ -21,16 +23,17 @@ use jotra_core::notes::reload::ChangeChoice;
 use jotra_core::text_encoding::TextEncoding;
 use jotra_storage::notes_index::{self, ReconcileOutcome};
 use jotra_tauri_lib::commands::buffer::{
-    close_debounce_window, reindex_settled_buffer, resolve_external_change_at,
-    resolve_external_change_inner, restore_note_file_inner, save_buffer_content_inner,
+    close_debounce_window, reindex_settled_buffer, reopen_with_encoding_inner,
+    resolve_external_change_at, resolve_external_change_inner, restore_note_file_inner,
+    save_buffer_content_inner,
 };
 use jotra_tauri_lib::commands::file::open_file_from_path;
 use jotra_tauri_lib::commands::first_run::{auto_retitle_note_inner, RetitleOutcome};
 use jotra_tauri_lib::commands::note_history::copy_note_version_and_index;
 use jotra_tauri_lib::commands::note_index::{announce_indexed, announce_walk, index_copy};
 use jotra_tauri_lib::commands::notes::{
-    delete_note_inner, list_notes_dir_inner, move_notes_folder_to, new_note_inner,
-    new_note_named_inner, rename_note_inner, rename_note_with_links_inner, save_note_copy_inner,
+    list_notes_dir_inner, move_notes_folder_to, new_note_inner, new_note_named_inner,
+    rename_note_inner, rename_note_with_links_inner, save_note_copy_inner,
 };
 use jotra_tauri_lib::events::bus_bridge::attach_bridge_behind_notes_index;
 use jotra_tauri_lib::events::JotraFrontendEvent;
@@ -47,6 +50,7 @@ fn make_state(dir: &TempDir) -> AppState {
 #[derive(Debug, Clone)]
 struct Heard {
     paths: Vec<String>,
+    is_save: bool,
     /// Every path the index held when the event went out.
     indexed: Vec<String>,
     /// The headings of each announced path, read when the event went out.
@@ -61,7 +65,7 @@ fn listen(state: &AppState) -> Arc<Mutex<Vec<Heard>>> {
     let sink = heard.clone();
     let index = state.notes_index.clone();
     state.event_bus.subscribe(move |event| {
-        let JotraEvent::NotesIndexed { paths } = event else {
+        let JotraEvent::NotesIndexed { paths, is_save } = event else {
             return;
         };
         let indexed = index.note_paths().unwrap_or_default();
@@ -75,6 +79,7 @@ fn listen(state: &AppState) -> Arc<Mutex<Vec<Heard>>> {
             })
             .collect();
         sink.lock().unwrap().push(Heard {
+            is_save: *is_save,
             paths: paths.clone(),
             indexed,
             headings,
@@ -116,6 +121,7 @@ fn a_new_file_is_announced_once_the_index_holds_it() {
         "one new file is one announcement: {heard:?}"
     );
     assert_eq!(heard[0].paths, vec![path.clone()]);
+    assert!(!heard[0].is_save, "the folder holds one name more");
     assert!(
         heard[0].indexed.contains(&path),
         "announced before the index held the file: {:?}",
@@ -213,7 +219,9 @@ fn a_delete_forgets_the_row_before_it_is_announced() {
     let path = key(&file_of(&doc));
     let log = listen(&state);
 
-    delete_note_inner(&state, &doc.id).expect("delete");
+    stand_in_trash::StandInTrash::new()
+        .delete(&state, &doc.id)
+        .expect("delete");
 
     let held = rows(&state);
     assert!(
@@ -222,6 +230,7 @@ fn a_delete_forgets_the_row_before_it_is_announced() {
     );
     let heard = heard(&log);
     assert_eq!(heard.len(), 1, "one delete is one announcement: {heard:?}");
+    assert!(!heard[0].is_save, "the folder holds one name less");
     assert_eq!(heard[0].paths, vec![path.clone()]);
     assert!(!heard[0].indexed.contains(&path));
 }
@@ -244,6 +253,7 @@ fn a_settled_save_is_announced_once_its_reindex_lands() {
         "one settled save is one announcement: {heard:?}"
     );
     assert_eq!(heard[0].paths, vec![path]);
+    assert!(heard[0].is_save, "the folder holds the names it held");
     assert_eq!(
         heard[0].headings,
         vec![vec!["Plan".to_string()]],
@@ -396,7 +406,7 @@ fn announcements(bus: &EventBus) -> Arc<Mutex<Vec<Vec<String>>>> {
     let heard = Arc::new(Mutex::new(Vec::new()));
     let sink = heard.clone();
     bus.subscribe(move |event| {
-        if let JotraEvent::NotesIndexed { paths } = event {
+        if let JotraEvent::NotesIndexed { paths, .. } = event {
             sink.lock().unwrap().push(paths.clone());
         }
     });
@@ -622,6 +632,32 @@ fn writs_own_writes_under_a_folder_the_walk_skips_leave_no_rows() {
     assert_eq!(rows(&state), vec![kept]);
 }
 
+/// A name the tree and the walk leave out is still a file: one picked by that
+/// name opens in a tab and saves, and gets no row.
+#[test]
+fn a_file_picked_by_a_name_the_walk_skips_opens_and_saves_without_a_row() {
+    let dir = TempDir::new().expect("temp dir");
+    let state = make_state(&dir);
+    let file = state.notes_root().join("._Plan.md");
+    std::fs::write(&file, "# Plan\n").expect("write");
+
+    let canonical = canonicalize_for_authorization(&file).expect("canonical");
+    state.authorized_paths.record_for_open(canonical.clone());
+    let doc = open_file_from_path(&state, &canonical)
+        .expect("open")
+        .doc
+        .expect("a tab");
+    assert_eq!(file_of(&doc), canonical);
+    save_buffer_content_inner(&state, &doc.id, "# Plan\n\nmore\n").expect("save");
+    reindex_settled_buffer(&state, &doc.id);
+
+    assert_eq!(
+        std::fs::read_to_string(&file).expect("the file"),
+        "# Plan\n\nmore\n"
+    );
+    assert!(rows(&state).is_empty(), "{:?}", rows(&state));
+}
+
 #[test]
 fn a_version_copy_is_indexed_and_announced() {
     let dir = TempDir::new().expect("temp dir");
@@ -687,6 +723,87 @@ fn headings_of(state: &AppState, path: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// A note in Windows-1252 open in a tab, and its path.
+fn open_legacy_note(state: &AppState) -> (String, String) {
+    let file = state.notes_root().join("Menu.md");
+    std::fs::write(
+        &file,
+        b"# D\xe9j\xe0 vu \xe0 No\xebl\n\nCr\xe8me br\xfbl\xe9e.\n",
+    )
+    .expect("write");
+    let path = canonicalize_for_authorization(&file).expect("canonical");
+    state.authorized_paths.record_for_open(path.clone());
+    let opened = open_file_from_path(state, &path).expect("open");
+    let doc = opened.doc.expect("a row");
+    assert_eq!(doc.encoding, Some(TextEncoding::windows_1252()));
+    (doc.id, path)
+}
+
+const CONVERTED: &str = "# Déjà vu à Noël\n\nCrème brûlée.\n";
+
+#[test]
+fn a_file_another_program_converted_is_indexed_as_it_reads_now() {
+    let dir = TempDir::new().expect("temp dir");
+    let state = make_state(&dir);
+    let (id, path) = open_legacy_note(&state);
+    std::fs::write(&path, CONVERTED).expect("another program converts it");
+
+    reindex_settled_buffer(&state, &id);
+
+    assert_eq!(headings_of(&state, &key(&path)), ["Déjà vu à Noël"]);
+}
+
+#[test]
+fn a_renamed_file_converted_while_jotra_was_closed_is_indexed_as_it_reads_now() {
+    let dir = TempDir::new().expect("temp dir");
+    let state = make_state(&dir);
+    let (id, path) = open_legacy_note(&state);
+    drop(state);
+    std::fs::write(&path, CONVERTED).expect("another program converts it");
+    let state = make_state(&dir);
+
+    let renamed = rename_note_inner(&state, &id, "Carte").expect("rename");
+
+    assert_eq!(
+        headings_of(&state, &key(&file_of(&renamed))),
+        ["Déjà vu à Noël"]
+    );
+}
+
+/// The person can have reopened a file in another encoding than an open would
+/// find, and the index holds the words they see.
+#[test]
+fn a_file_whose_link_a_rename_rewrote_is_indexed_as_its_tab_reads_it() {
+    let dir = TempDir::new().expect("temp dir");
+    let state = make_state(&dir);
+    let root = state.notes_root();
+    std::fs::write(root.join("B.md"), "# B\n").expect("write B");
+    let cyrillic = TextEncoding::from_label("windows-1251")
+        .expect("an encoding")
+        .encode("# Встречаемся завтра утром у метро\n\nСм. [[B]].\n")
+        .expect("Cyrillic text")
+        .into_owned();
+    std::fs::write(root.join("A.md"), &cyrillic).expect("write A");
+    let path = canonicalize_for_authorization(&root.join("A.md")).expect("canonical");
+    state.authorized_paths.record_for_open(path.clone());
+    let opened = open_file_from_path(&state, &path).expect("open");
+    let id = opened.doc.expect("a row").id;
+    reopen_with_encoding_inner(&state, &id, "KOI8-R").expect("the person chose KOI8-R");
+    state
+        .notes_index
+        .reconcile(&root, &|| false, &|_| false)
+        .expect("walk");
+    reindex_settled_buffer(&state, &id);
+    let shown = headings_of(&state, &key(&path));
+
+    let outcome =
+        rename_note_with_links_inner(&state, &root.join("B.md").to_string_lossy(), "C", true)
+            .expect("rename");
+
+    assert_eq!(outcome.updated, 1, "A links to B and is rewritten");
+    assert_eq!(headings_of(&state, &key(&path)), shown);
+}
+
 #[test]
 fn keeping_mine_reindexes_the_file_and_announces_it_with_its_copy() {
     let dir = TempDir::new().expect("temp dir");
@@ -705,6 +822,7 @@ fn keeping_mine_reindexes_the_file_and_announces_it_with_its_copy() {
     let heard = heard(&log);
     assert_eq!(heard.len(), 1, "one answer is one announcement: {heard:?}");
     assert_eq!(heard[0].paths, vec![note.clone(), copy.clone()]);
+    assert!(!heard[0].is_save, "the copy is new in the folder");
     assert_eq!(
         heard[0].headings,
         vec![

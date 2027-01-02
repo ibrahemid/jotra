@@ -61,6 +61,13 @@ const VAULT_READ_BUDGET_MS: u128 = 50;
 /// Migration 045 over 200,000 stored links: the column, its index and every
 /// row's key, once, at the first launch after the upgrade.
 const NAME_KEY_MIGRATION_BUDGET_MS: u128 = 10_000;
+/// The Chinese notes the short search index is timed over, and the characters
+/// in each.
+const SCRIPT_NOTES: usize = 10_000;
+const SCRIPT_NOTE_CHARS: usize = 1_000;
+/// Migration 053 over that folder: the pieces of every note, once, at the
+/// first launch after the upgrade.
+const SHORT_INDEX_MIGRATION_BUDGET_MS: u128 = 30_000;
 /// Notes the renamed note's links are rewritten in, besides its two
 /// neighbours in the corpus.
 const RENAME_LINKING_NOTES: usize = 20;
@@ -1133,6 +1140,154 @@ fn vault_of_10000_notes_and_200000_links_stays_under_budget() {
         assert!(
             *max < VAULT_READ_BUDGET_MS,
             "{what} took {max}ms in the vault, over the {VAULT_READ_BUDGET_MS}ms budget"
+        );
+    }
+}
+
+/// Note `idx` of the Chinese folder: two-character words drawn so that a few
+/// are common and most are rare, a dated line in most of the notes, and the other
+/// things a search looks for in some of them.
+fn make_script_note(idx: usize) -> String {
+    // A xorshift, so every run times the same notes.
+    let mut state = (idx as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    let mut draw = |below: u64| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state % below
+    };
+    let han = |at: u64| char::from_u32(0x4E00 + (at % 3_000) as u32).expect("a Han character");
+    let mut note = format!("# 笔记 {idx}\n\n");
+    let mut written = 0;
+    while written < SCRIPT_NOTE_CHARS {
+        for _ in 0..3 + draw(8) {
+            let word = draw(20_000).min(draw(20_000)).min(draw(20_000));
+            note.push(han(word * 7));
+            note.push(han(word * 13 + 5));
+            written += 2;
+        }
+        note.push_str(if draw(4) == 0 { "。\n" } else { "，" });
+    }
+    // A search for a date, a price or an `it's` has thousands of notes with much
+    // the same to tell apart.
+    if !idx.is_multiple_of(10) {
+        note.push_str(&format!(
+            "{}-{:02}-{:02} it's late, paid {}.50\n",
+            1990 + idx % 40,
+            idx / 40 % 12 + 1,
+            idx % 28 + 1,
+            idx % 90 + 1,
+        ));
+    }
+    for (every, text) in [
+        (5, "- [ ] 明天\n"),
+        (10, "我们使用React开发，用AI写作\n"),
+        (20, "the plan budget\n"),
+        (50, "版本 v1.2.0 发布\n"),
+        (97, "✅ 完成 C++\n"),
+        (997, "龘龗\n"),
+    ] {
+        if idx.is_multiple_of(every) {
+            note.push_str(text);
+        }
+    }
+    note
+}
+
+/// A keystroke in a folder of Chinese notes: a word of one or two characters,
+/// a word of an alphabet inside the text, a word with a symbol in it, a symbol,
+/// and a last letter still being typed. Each answer is the first page and the
+/// number of notes found.
+#[test]
+fn short_words_and_symbols_in_10000_chinese_notes_stay_under_budget() {
+    if std::env::var("JOTRA_PERF_GATE").is_err() {
+        return;
+    }
+
+    let dir = TempDir::new().expect("tempdir");
+    let db_path = dir.path().join("jotra.db");
+    let mut conn = open_database(&db_path).expect("open_database");
+    run_migrations(&conn).expect("migrations");
+    // The rows a walk leaves, written at once: what is timed is the search and
+    // the migration, not ten thousand transactions.
+    let texts: Vec<String> = (0..SCRIPT_NOTES).map(make_script_note).collect();
+    let tx = conn.transaction().expect("transaction");
+    for (idx, text) in texts.iter().enumerate() {
+        let name = format!("笔记-{idx:05}.md");
+        tx.execute(
+            "INSERT INTO files (path, size, mtime, hash, indexed_by, indexed_at)
+             VALUES (?1, 0, 0, NULL, 'content', datetime('now'))",
+            [format!("/notes/{name}")],
+        )
+        .expect("insert file");
+        tx.execute(
+            "INSERT INTO files_fts (rowid, name, content) VALUES (last_insert_rowid(), ?1, ?2)",
+            [&name, text],
+        )
+        .expect("insert text");
+    }
+    tx.commit().expect("commit");
+
+    // The folded table first, so the timed run fills the short one alone.
+    for (table, version) in [("files_folded", 51), ("files_short", 53)] {
+        conn.execute_batch(&format!(
+            "DROP TABLE {table}; DELETE FROM schema_version WHERE version = {version};"
+        ))
+        .expect("undo the migration");
+        assert_eq!(
+            pending_schema_versions(&conn).expect("pending versions"),
+            [version]
+        );
+        let start = Instant::now();
+        run_migrations(&conn).expect("migrate");
+        let migration_ms = start.elapsed().as_millis();
+        println!("migration {version} over {SCRIPT_NOTES} Chinese notes: {migration_ms}ms");
+        assert!(
+            version != 53 || migration_ms < SHORT_INDEX_MIGRATION_BUDGET_MS,
+            "migration 053 took {migration_ms}ms, over the \
+             {SHORT_INDEX_MIGRATION_BUDGET_MS}ms budget"
+        );
+    }
+    drop(conn);
+
+    let index = NotesIndexStore::open(&db_path).expect("open the notes index");
+    let every = |notes: usize| SCRIPT_NOTES.div_ceil(notes);
+    let holding = |typed: &str| texts.iter().filter(|text| text.contains(typed)).count();
+    for (raw, least) in [
+        ("龘龗", every(997)),
+        ("写作", every(10)),
+        ("笔", SCRIPT_NOTES),
+        ("AI 写作", every(10)),
+        ("React", every(10)),
+        ("AI", every(10)),
+        ("✅", every(97)),
+        ("- [ ]", every(5)),
+        ("C++", every(97)),
+        ("1.2.0", every(50)),
+        ("2024-01", holding("2024-01")),
+        ("3.50", holding("3.50")),
+        ("it's late", holding("it's late")),
+        ("笔记 3", holding("笔记 3\n")),
+        ("plan b", every(20)),
+    ] {
+        let query = jotra_core::search::plan_search(raw).expect("query");
+        let found = index.search_page(&query, 0, 100).expect("search");
+        assert!(
+            found.total >= least && found.hits.len() == found.total.min(100),
+            "{raw} finds {} notes, not {least}",
+            found.total
+        );
+        let (median, max) = time_runs(UPSERT_SAMPLES, |_| {
+            index.search_page(&query, 0, 100).expect("search");
+        });
+        println!(
+            "Chinese notes: {raw}: {} found, median {median}ms, max {max}ms",
+            found.total
+        );
+        assert!(
+            max < KEYSTROKE_P95_BUDGET_MS,
+            "a search for {raw} took {max}ms over {SCRIPT_NOTES} notes, over the \
+             {KEYSTROKE_P95_BUDGET_MS}ms budget"
         );
     }
 }

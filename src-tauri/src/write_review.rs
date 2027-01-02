@@ -7,7 +7,8 @@
 //! leaves the person's answer in `review-answers/`. Anything but a clear
 //! Apply from the main window, while the write still waits and the program
 //! may still write, is answered as a discard or as not shown, so nothing
-//! lands that the person did not apply.
+//! lands that the person did not apply. A program that gives up on its write
+//! takes the question back the same way it asked.
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -20,7 +21,7 @@ use jotra_core::diff::{line_diff_exact, Hunk};
 use jotra_core::instance::{is_wait_token, ReviewAsk};
 use jotra_core::write_review::{review_wait_for, ProposedChange, ReviewAnswer, WriteProposal};
 use serde::Serialize;
-use tauri::{AppHandle, Manager};
+use tauri::{AppHandle, Manager, Runtime};
 use tracing::warn;
 
 use crate::events::{emit_event_to_main, JotraFrontendEvent};
@@ -225,6 +226,21 @@ pub fn show_review(app: &AppHandle, ask: &ReviewAsk, sent_at_ms: i64, now_ms: i6
     }
 }
 
+/// Closes the question about the write `ask` names, whose program gave up on
+/// it.
+///
+/// The window is told even when it owes no answer any more: one it gave as the
+/// program gave up was not used.
+pub fn withdraw_review<R: Runtime>(app: &AppHandle<R>, ask: &ReviewAsk) {
+    app.state::<ReviewAsks>().take(&ask.token, Instant::now());
+    let withdrawn = JotraFrontendEvent::ReviewWithdrawn {
+        token: ask.token.clone(),
+    };
+    if let Err(error) = emit_event_to_main(app, withdrawn) {
+        warn!(%error, "the question about a held write could not be closed");
+    }
+}
+
 /// Writes the main window's answer for `token`: Apply only when the person
 /// applied it and the program may still write, a discard otherwise.
 ///
@@ -244,6 +260,7 @@ pub fn answer_inner(
     }
     let program = asks
         .take(token, Instant::now())
+        .filter(|_| jotra_storage::write_review::is_waited_on(&state.jotra_dir, token))
         .ok_or(ReviewAnswerError::NotAsked)?;
     let still_held = {
         let config = recover_poison(state.config.lock(), "write_review::answer_inner");
@@ -315,6 +332,7 @@ mod tests {
         let ask = ReviewAsk {
             token: "r-3".to_string(),
             program: "claude-code".to_string(),
+            ..ReviewAsk::default()
         };
         let proposal = WriteProposal {
             program: "claude-code".to_string(),

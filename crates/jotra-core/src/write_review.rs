@@ -100,17 +100,29 @@ pub enum ReviewUnavailable {
     /// Nobody answered within [`REVIEW_WAIT`].
     #[error("nobody answered in time")]
     Unanswered,
+    /// The program gave up on the call first.
+    #[error("the program gave up on the call")]
+    Cancelled,
 }
+
+/// Whether the program has given up on the call a write is made for, by
+/// cancelling it or closing the connection.
+pub type Cancelled<'a> = &'a (dyn Fn() -> bool + Sync);
 
 /// Who a held write is shown to.
 pub trait WriteReview: Send + Sync {
-    /// Shows `proposal` and waits for the answer.
+    /// Shows `proposal` and waits for the answer. The wait ends once
+    /// `cancelled` answers `true`, and an answer given after that is not used.
     ///
     /// # Errors
     ///
-    /// [`ReviewUnavailable`] when nobody could be asked or nobody answered.
-    /// Every error means nothing is written.
-    fn review(&self, proposal: &WriteProposal) -> Result<ReviewAnswer, ReviewUnavailable>;
+    /// [`ReviewUnavailable`] when nobody could be asked, nobody answered or
+    /// the program gave up first. Every error means nothing is written.
+    fn review(
+        &self,
+        proposal: &WriteProposal,
+        cancelled: Cancelled<'_>,
+    ) -> Result<ReviewAnswer, ReviewUnavailable>;
 }
 
 /// What the host does with a review's outcome: `Ok` to write, the reason not
@@ -154,6 +166,7 @@ mod tests {
             ReviewUnavailable::NotRunning,
             ReviewUnavailable::NotShown,
             ReviewUnavailable::Unanswered,
+            ReviewUnavailable::Cancelled,
         ] {
             assert_eq!(verdict(Err(reason)), Err(Refused::Unavailable(reason)));
         }

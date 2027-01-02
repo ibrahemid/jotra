@@ -3,23 +3,47 @@
 
 #[path = "support/app_state.rs"]
 mod app_state;
+#[path = "support/fed_watchers.rs"]
+mod fed_watchers;
+#[path = "support/locked_folder.rs"]
+mod locked_folder;
 
 use app_state::AppStateBuilder;
+use fed_watchers::FedWatchers;
+use locked_folder::LockedFolder;
+use std::path::{Path, PathBuf};
+use std::sync::{mpsc, Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime};
 
 use chrono::Utc;
 use jotra_core::buffer::document::{BufferDocument, BufferStatus};
+use jotra_core::events::bus::JotraEvent;
+use jotra_core::notes::containment::lookup::{self, StoppedShare};
+use jotra_core::watcher::ignore::source_key;
 use jotra_storage::database::connection::open_database;
 use jotra_storage::database::queries;
 use jotra_storage::notes_migration::{MigrationReport, RowOutcome};
 use jotra_storage::schema_meta::{self, KEY_NOTES_MIGRATION_REPORT};
-use jotra_tauri_lib::commands::buffer::save_buffer_content_inner;
+use jotra_tauri_lib::commands::buffer::{
+    close_buffer_inner, restore_note_file_inner, save_buffer_content_inner,
+};
+use jotra_tauri_lib::commands::file::authorize_source_write;
+use jotra_tauri_lib::commands::inbox::set_inbox_path_from_path;
+use jotra_tauri_lib::commands::note_history::{
+    note_version_content_inner, note_versions_inner, restore_note_version_for_tab,
+};
 use jotra_tauri_lib::commands::notes::{
-    dismiss_notes_migration_report_inner, move_archived_notes_inner, move_notes_folder_to,
-    notes_folder_info, notes_migration_report, use_notes_folder_at,
+    dismiss_notes_migration_report_inner, migrated_files_to_show, move_archived_notes_inner,
+    move_notes_folder_to, notes_folder_info, notes_migration_notice, notes_migration_report,
+    use_notes_folder_at, watch_folders_left, MoveNotesOutcome,
+};
+use jotra_tauri_lib::commands::workspace::{
+    list_workspace_dir_inner, set_workspace_root_from_path,
 };
 use jotra_tauri_lib::state::{
     resolve_and_create_notes_root, AppState, NotesRootFallback, NotesRootFallbackReason,
 };
+use jotra_tauri_lib::watcher::handler::start_notes_watcher;
 use tempfile::TempDir;
 
 fn make_state_at(dir: &TempDir, notes_name: &str, fallback: Option<NotesRootFallback>) -> AppState {
@@ -267,25 +291,8 @@ fn move_archived_notes_dedupes_and_updates_rows() {
     std::fs::write(archive.join("Meeting.md"), "archived one").expect("seed");
     std::fs::write(archive.join("Ideas.md"), "archived two").expect("seed");
 
-    seed_row(&state, "meeting", None);
-    seed_row(&state, "ideas", None);
-    {
-        let conn = open_database(&db_path(&state)).expect("open db");
-        queries::mark_migrated(
-            &conn,
-            "meeting",
-            &archive.join("Meeting.md").to_string_lossy(),
-            0,
-        )
-        .expect("mark");
-        queries::mark_migrated(
-            &conn,
-            "ideas",
-            &archive.join("Ideas.md").to_string_lossy(),
-            0,
-        )
-        .expect("mark");
-    }
+    seed_archived_row(&state, "meeting", &archive.join("Meeting.md"));
+    seed_archived_row(&state, "ideas", &archive.join("Ideas.md"));
 
     let outcome = move_archived_notes_inner(&state).expect("move the archive");
 
@@ -323,6 +330,71 @@ fn move_archived_notes_dedupes_and_updates_rows() {
         !archive.join("Meeting.md").exists() && !archive.join("Ideas.md").exists(),
         "the archive is empty"
     );
+}
+
+/// A closed row whose text the notes migration put into the archive, at `file`.
+fn seed_archived_row(state: &AppState, id: &str, file: &Path) {
+    seed_row(state, id, None);
+    state.store.lock().expect("lock").close(id).expect("close");
+    let conn = open_database(&db_path(state)).expect("open db");
+    queries::mark_migrated(&conn, id, &file.to_string_lossy(), 0).expect("mark");
+}
+
+/// The tab shows no text of that file, and its first save would put what it
+/// shows in the file's place.
+#[test]
+fn an_open_tab_is_not_put_on_the_archived_file_of_its_row() {
+    let dir = TempDir::new().expect("temp");
+    let state = make_state(&dir);
+    let archive = state.jotra_dir.join("archive");
+    std::fs::create_dir_all(&archive).expect("archive");
+    std::fs::write(archive.join("Ideas.md"), "archived").expect("seed");
+    seed_archived_row(&state, "ideas", &archive.join("Ideas.md"));
+    let store = state.store.lock().expect("lock");
+    store.restore("ideas").expect("opened again");
+    drop(store);
+
+    move_archived_notes_inner(&state).expect("move the archive");
+    assert_eq!(source_path_of(&state, "ideas"), None);
+    save_buffer_content_inner(&state, "ideas", "typed since").expect("save");
+
+    let moved = state.notes_root().join("Ideas.md");
+    assert_eq!(std::fs::read_to_string(&moved).expect("read"), "archived");
+}
+
+#[test]
+fn an_archived_file_whose_row_cannot_follow_stays_in_the_archive() {
+    let dir = TempDir::new().expect("temp");
+    let state = make_state(&dir);
+    let archive = state.jotra_dir.join("archive");
+    std::fs::create_dir_all(&archive).expect("archive");
+    let (first, second) = (archive.join("Arrives.md"), archive.join("Stays.md"));
+    for file in [&first, &second] {
+        std::fs::write(file, "archived").expect("seed");
+    }
+    seed_archived_row(&state, "stays", &second);
+    let rows = [("gone", &first), ("stays", &second)].map(|(id, file)| {
+        let path = file.to_string_lossy().into_owned();
+        (id.to_string(), RowOutcome::Archived { path })
+    });
+    put_report(
+        &state,
+        &MigrationReport {
+            archived: 2,
+            rows: rows.to_vec(),
+            ..MigrationReport::default()
+        },
+    );
+    refuse_new_paths(&state);
+
+    move_archived_notes_inner(&state).expect_err("the row could not follow");
+
+    assert!(state.notes_root().join("Arrives.md").exists());
+    assert!(second.exists() && !state.notes_root().join("Stays.md").exists());
+    let report = notes_migration_report(&state)
+        .expect("report")
+        .expect("one");
+    assert_eq!((report.migrated, report.archived), (1, 1));
 }
 
 // A destination is compared against paths Jotra has resolved, and on macOS a
@@ -952,6 +1024,10 @@ fn using_another_folder_moves_nothing_and_lists_what_it_holds() {
         1,
         "nothing was written into the folder"
     );
+    assert!(
+        index_paths(&state, "portable").is_empty(),
+        "the folder left answers nothing while the new one is first read"
+    );
 
     state
         .notes_index
@@ -1007,4 +1083,1432 @@ fn another_folder_may_be_inside_the_old_one_but_never_hold_jotras_data() {
         state.notes_root(),
         jotra_tauri_lib::security::canonicalize_root(&inside).expect("canonical")
     );
+}
+
+fn canonical(folder: &Path) -> PathBuf {
+    jotra_tauri_lib::security::canonicalize_root(folder).expect("canonical")
+}
+
+/// A folder beside the notes folder, for Jotra to use instead.
+fn another_folder(dir: &TempDir, name: &str) -> PathBuf {
+    let folder = dir.path().join(name);
+    std::fs::create_dir_all(&folder).expect("folder");
+    canonical(&folder)
+}
+
+/// Writes `name` into the notes folder and opens a tab on it.
+fn open_tab(state: &AppState, id: &str, name: &str, text: &str) -> PathBuf {
+    let file = state.notes_root().join(name);
+    std::fs::write(&file, text).expect("seed");
+    seed_row(state, id, Some(&file.to_string_lossy()));
+    state.record_disk_state_bytes(id, &file, text.as_bytes());
+    file
+}
+
+fn configured_root(state: &AppState) -> Option<String> {
+    state.config.lock().expect("lock").notes.root.clone()
+}
+
+/// The folder each `NotesSwept` names, from here on.
+fn sweeps(state: &AppState) -> Arc<Mutex<Vec<String>>> {
+    let swept: Arc<Mutex<Vec<String>>> = Arc::default();
+    let heard = Arc::clone(&swept);
+    state.event_bus.subscribe(move |event| {
+        if let JotraEvent::NotesSwept { root } = event {
+            heard.lock().expect("lock").push(root.clone());
+        }
+    });
+    swept
+}
+
+fn is_watched(state: &AppState) -> bool {
+    state.notes_watcher.lock().expect("lock").is_some()
+}
+
+/// Watches the notes folder as a launch does.
+fn watch_the_folder_in_use(state: &AppState) {
+    let watcher = start_notes_watcher(
+        state.event_bus.clone(),
+        state.notes_root(),
+        state.watcher_ignore.clone(),
+        state.open_notes(),
+        state.file_tracking(),
+    )
+    .expect("notes watcher");
+    *state.notes_watcher.lock().expect("lock") = Some(watcher);
+}
+
+/// The files the notes watcher says changed, as it says so.
+fn changes_told(state: &AppState) -> mpsc::Receiver<String> {
+    let (heard, changes) = mpsc::channel();
+    let heard = Mutex::new(heard);
+    state.event_bus.subscribe(move |event| {
+        if let JotraEvent::NotesChanged { path, .. } = event {
+            let _ = heard.lock().expect("lock").send(path.clone());
+        }
+    });
+    changes
+}
+
+/// Hands the running notes watcher a change of `path`.
+fn deliver_change(state: &AppState, path: &Path) {
+    let watcher = state.notes_watcher.lock().expect("lock");
+    watcher
+        .as_ref()
+        .expect("the folder in use is watched")
+        .deliver(&[path.to_path_buf()])
+        .expect("deliver");
+}
+
+/// A folder where `config.toml` belongs takes no write, on every platform.
+fn block_the_config(state: &AppState) {
+    std::fs::create_dir_all(state.config_store.path()).expect("config in the way");
+}
+
+const CANNOT_HOLD_FILES: &str = "That folder cannot hold your files.";
+#[cfg(unix)]
+const NAME_CANNOT_BE_SAVED: &str =
+    "Jotra can't save that folder's name. Rename the folder, then pick it again.";
+
+/// What `act` answers on a thread of its own, or `None` when it is still
+/// waiting after five seconds, so waiting without end is a failed test rather
+/// than one that never ends.
+fn in_time<T: Send + 'static>(act: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+    let (done, answered) = mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = done.send(act());
+    });
+    answered.recv_timeout(Duration::from_secs(5)).ok()
+}
+
+fn wait_until_asked(share: &StoppedShare) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while share.waiting() == 0 {
+        assert!(Instant::now() < deadline, "nothing asked the folder");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+#[test]
+fn a_switch_goes_on_without_a_save_that_never_ends() {
+    let dir = TempDir::new().expect("temp");
+    let state = Arc::new(make_state(&dir));
+    open_tab(&state, "open", "Open.md", "typed");
+    let to = another_folder(&dir, "Vault");
+
+    let stuck = state.buffer_writes.turn("open");
+    let answer = {
+        let (state, to) = (Arc::clone(&state), to.clone());
+        in_time(move || use_notes_folder_at(&state, &to))
+    };
+    drop(stuck);
+
+    answer
+        .expect("the switch waited for a save that is stuck")
+        .expect("use");
+    assert_eq!(state.notes_root(), to);
+}
+
+#[test]
+fn a_switch_asks_nothing_of_a_folder_that_stopped_answering() {
+    let dir = TempDir::new().expect("temp");
+    let state = Arc::new(make_state(&dir));
+    let mut watchers = FedWatchers::install(&state);
+    let from = state.notes_root();
+    let note = open_tab(&state, "open", "Open.md", "typed");
+    state.follow_note_path("open", &note);
+    let to = another_folder(&dir, "Vault");
+
+    let stopped = lookup::stop_answering(&from);
+    let answer = {
+        let (state, to) = (Arc::clone(&state), to.clone());
+        in_time(move || use_notes_folder_at(&state, &to))
+    };
+    let watching = {
+        let state = Arc::clone(&state);
+        std::thread::spawn(move || watch_folders_left(&state))
+    };
+    wait_until_asked(&stopped);
+    let new = open_tab(&state, "new", "New.md", "new");
+    let followed = {
+        let state = Arc::clone(&state);
+        in_time(move || state.follow_note_path("new", &new))
+    };
+    drop(stopped);
+    watching.join().expect("it ended once the folder answered");
+
+    answer
+        .expect("the switch waited for the folder it leaves")
+        .expect("use");
+    assert_eq!(state.notes_root(), to);
+    assert!(
+        followed.is_some(),
+        "a file of the folder in use waited for the one left"
+    );
+    assert!(watchers.watches(&from));
+    assert!(hears_of_a_change(&mut watchers, &note, "another program's"));
+}
+
+#[test]
+fn a_name_looked_for_in_a_folder_that_stopped_answering_holds_up_no_switch() {
+    let dir = TempDir::new().expect("temp");
+    let state = Arc::new(make_state(&dir));
+    let from = state.notes_root();
+    let to = another_folder(&dir, "Vault");
+
+    let stopped = lookup::stop_answering(&from);
+    let searching = {
+        let (index, from) = (Arc::clone(&state.notes_index), from.clone());
+        std::thread::spawn(move || index.search_names("plan", &from, 10))
+    };
+    wait_until_asked(&stopped);
+    let answer = {
+        let (state, to) = (Arc::clone(&state), to.clone());
+        in_time(move || use_notes_folder_at(&state, &to))
+    };
+    drop(stopped);
+    searching
+        .join()
+        .expect("it ended once the folder answered")
+        .expect("the names");
+
+    answer
+        .expect("the switch waited for the search")
+        .expect("use");
+    assert_eq!(state.notes_root(), to);
+}
+
+#[test]
+fn a_move_of_a_folder_that_stopped_answering_says_so_and_leaves_the_way_out_open() {
+    let dir = TempDir::new().expect("temp");
+    let state = Arc::new(make_state(&dir));
+    let from = state.notes_root();
+    open_tab(&state, "open", "Open.md", "typed");
+    let to = another_folder(&dir, "Vault");
+
+    let stopped = lookup::stop_answering(&from);
+    let (told, used) = {
+        let (state, to) = (Arc::clone(&state), to.clone());
+        let (done, answered) = mpsc::channel();
+        std::thread::spawn(move || {
+            let told = move_notes_folder_to(&state, &to.join("Moved"));
+            let _ = done.send((told, use_notes_folder_at(&state, &to)));
+        });
+        answered
+            .recv_timeout(Duration::from_secs(30))
+            .expect("the move waited for the folder without end")
+    };
+    drop(stopped);
+
+    assert_eq!(
+        told.expect_err("nothing can move"),
+        "Jotra could not read your folder, so nothing moved."
+    );
+    assert!(!to.join("Moved").exists(), "a folder was made for no files");
+    used.expect("the other folder is used");
+    assert_eq!(state.notes_root(), to);
+}
+
+/// An ejected disk leaves a folder that lists nothing, which is no folder
+/// without files: rows sent after such a move would name files that are not
+/// anywhere.
+#[test]
+fn a_move_of_a_folder_that_is_away_changes_nothing() {
+    let dir = TempDir::new().expect("temp");
+    let state = make_state(&dir);
+    let from = state.notes_root();
+    let file = open_tab(&state, "open", "Open.md", "typed");
+    let aside = dir.path().join("ejected");
+    std::fs::rename(&from, &aside).expect("the disk goes");
+
+    let told = move_notes_folder_to(&state, &dir.path().join("Vault"));
+
+    assert_eq!(
+        told.expect_err("nothing can move"),
+        "Jotra could not read your folder, so nothing moved."
+    );
+    assert_eq!(state.notes_root(), from);
+    assert_eq!(
+        source_path_of(&state, "open").as_deref(),
+        file.to_str(),
+        "the tab went to a folder that holds no file of its name"
+    );
+    assert!(!dir.path().join("Vault").exists());
+}
+
+#[test]
+fn the_read_of_the_new_folder_waits_for_none_of_the_folder_left() {
+    let dir = TempDir::new().expect("temp");
+    let state = make_state(&dir);
+    let old_read = state
+        .notes_reconcile
+        .request()
+        .expect("a read of the old folder runs, and its disk never answers");
+
+    use_notes_folder_at(&state, &another_folder(&dir, "Vault")).expect("use");
+
+    assert!(state.notes_reconcile.request().is_some());
+    assert!(!state.notes_reconcile.finished(old_read));
+    assert!(
+        state.notes_reconcile.is_walking(),
+        "the old read ends and the new one is still the one that runs"
+    );
+}
+
+#[test]
+fn a_move_asks_nothing_of_a_folder_left_before_it() {
+    let dir = TempDir::new().expect("temp");
+    let state = Arc::new(make_state(&dir));
+    let watchers = FedWatchers::install(&state);
+    let left = state.notes_root();
+    let note = open_tab(&state, "left", "Left.md", "typed");
+    state.follow_note_path("left", &note);
+    use_notes_folder_at(&state, &another_folder(&dir, "Vault")).expect("use");
+    let hidden = open_tab(&state, "hidden", ".hidden.md", "stays");
+    state.follow_note_path("hidden", &hidden);
+
+    let stopped = lookup::stop_answering(&left);
+    let watching = {
+        let state = Arc::clone(&state);
+        std::thread::spawn(move || watch_folders_left(&state))
+    };
+    wait_until_asked(&stopped);
+    let moved = {
+        let (state, to) = (Arc::clone(&state), dir.path().join("Moved"));
+        in_time(move || move_notes_folder_to(&state, &to))
+    };
+    let is_hidden_watched = watchers.watches(&dir.path().join("Vault"));
+    drop(stopped);
+    watching.join().expect("it ended once the folder answered");
+
+    moved
+        .expect("the move waited for a folder it has nothing in")
+        .expect("move");
+    assert!(is_hidden_watched, "what the move left behind is watched");
+    assert!(watchers.watches(&left));
+}
+
+#[test]
+fn a_move_goes_on_without_a_save_outside_the_folder() {
+    let dir = TempDir::new().expect("temp");
+    let state = Arc::new(make_state(&dir));
+    open_tab(&state, "open", "Open.md", "typed");
+    let far = another_folder(&dir, "Share").join("Far.md");
+    std::fs::write(&far, "far").expect("seed");
+    seed_row(&state, "far", Some(&far.to_string_lossy()));
+
+    let stuck = state.buffer_writes.turn("far");
+    let moved = {
+        let (state, to) = (Arc::clone(&state), dir.path().join("Moved"));
+        in_time(move || move_notes_folder_to(&state, &to))
+    };
+    drop(stuck);
+
+    let moved = moved
+        .expect("the move waited for a save it takes no part in")
+        .expect("move");
+    assert_eq!(moved.moved, 1);
+    assert!(far.exists());
+}
+
+#[test]
+fn a_switch_waits_for_a_save_that_is_landing() {
+    let dir = TempDir::new().expect("temp");
+    let state = make_state(&dir);
+    let from = state.notes_root();
+    open_tab(&state, "open", "Open.md", "typed");
+    let to = another_folder(&dir, "Vault");
+
+    let saving = state.buffer_writes.turn("open");
+    std::thread::scope(|scope| {
+        let switching = scope.spawn(|| use_notes_folder_at(&state, &to));
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(
+            state.notes_root(),
+            from,
+            "the folder stays while a save of an open tab is landing"
+        );
+        drop(saving);
+        switching.join().expect("the switch thread").expect("use");
+    });
+    assert_eq!(state.notes_root(), to);
+}
+
+#[test]
+fn a_switch_reads_and_watches_the_new_folder() {
+    let dir = TempDir::new().expect("temp");
+    let state = make_state(&dir);
+    let left = state.notes_root().join("Old.md");
+    std::fs::write(&left, "old").expect("seed");
+    let to = another_folder(&dir, "Vault");
+    std::fs::write(to.join("New.md"), "new").expect("seed");
+    let swept = sweeps(&state);
+
+    let in_force = use_notes_folder_at(&state, &to).expect("use");
+    assert_eq!(*swept.lock().expect("lock"), vec![in_force]);
+
+    let changes = changes_told(&state);
+    deliver_change(&state, &left);
+    deliver_change(&state, &to.join("New.md"));
+    assert_eq!(
+        changes
+            .recv_timeout(Duration::from_secs(5))
+            .expect("a change in the new folder is told"),
+        to.join("New.md").to_string_lossy(),
+        "and one in the folder left is not"
+    );
+}
+
+#[test]
+fn a_switch_that_cannot_be_recorded_changes_nothing() {
+    let dir = TempDir::new().expect("temp");
+    let state = make_state(&dir);
+    let from = state.notes_root();
+    let kept = from.join("Kept.md");
+    std::fs::write(&kept, "portable sentence").expect("seed");
+    state.notes_index.index_path(&kept).expect("index");
+    watch_the_folder_in_use(&state);
+    let changes = changes_told(&state);
+    let to = another_folder(&dir, "Vault");
+    block_the_config(&state);
+    let reading = state.notes_index.generation();
+
+    use_notes_folder_at(&state, &to).expect_err("the folder could not be recorded");
+
+    assert_eq!(state.notes_root(), from);
+    assert_eq!(configured_root(&state), None);
+    deliver_change(&state, &kept);
+    assert_eq!(
+        changes
+            .recv_timeout(Duration::from_secs(5))
+            .expect("a change in the folder in use is told"),
+        kept.to_string_lossy()
+    );
+    assert_eq!(
+        state.notes_index.generation(),
+        reading,
+        "a read of the folder that is under way goes on"
+    );
+    assert_eq!(index_paths(&state, "portable").len(), 1);
+}
+
+#[test]
+fn a_move_that_cannot_be_recorded_reads_the_old_folder_again() {
+    let dir = TempDir::new().expect("temp");
+    let state = make_state(&dir);
+    let from = state.notes_root();
+    std::fs::write(from.join("Notes.md"), "mine").expect("seed");
+    block_the_config(&state);
+    let swept = sweeps(&state);
+
+    move_notes_folder_to(&state, &dir.path().join("Elsewhere"))
+        .expect_err("the folder could not be recorded");
+
+    assert_eq!(
+        *swept.lock().expect("lock"),
+        vec![from.to_string_lossy().into_owned()],
+        "the read the move ended starts again"
+    );
+}
+
+#[test]
+fn a_tab_whose_file_was_already_gone_can_put_it_back_after_a_switch() {
+    let dir = TempDir::new().expect("temp");
+    let state = make_state(&dir);
+    let note = open_tab(&state, "open", "Open.md", "text");
+    std::fs::remove_file(&note).expect("delete");
+    let to = another_folder(&dir, "Vault");
+
+    use_notes_folder_at(&state, &to).expect("use");
+
+    restore_note_file_inner(&state, "open", "text").expect("put the file back");
+    assert_eq!(std::fs::read_to_string(&note).expect("read"), "text");
+}
+
+#[test]
+fn a_folder_jotra_cannot_write_to_is_turned_down_and_changes_nothing() {
+    let dir = TempDir::new().expect("temp");
+    let state = make_state(&dir);
+    let from = state.notes_root();
+    let to = another_folder(&dir, "Vault");
+    let locked = LockedFolder::new(&to);
+    let reading = state.notes_index.generation();
+
+    assert_eq!(
+        use_notes_folder_at(&state, &to).expect_err("refused"),
+        CANNOT_HOLD_FILES
+    );
+    assert_eq!(
+        move_notes_folder_to(&state, &to).expect_err("refused with nothing to move"),
+        CANNOT_HOLD_FILES
+    );
+
+    assert_eq!(state.notes_root(), from);
+    assert_eq!(configured_root(&state), None);
+    assert!(!state.config_store.path().exists(), "no settings written");
+    assert_eq!(state.notes_index.generation(), reading);
+    drop(locked);
+    assert_eq!(std::fs::read_dir(&to).expect("list").count(), 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_folder_whose_name_the_settings_cannot_hold_is_turned_down() {
+    let dir = TempDir::new().expect("temp");
+    let state = make_state(&dir);
+    let from = state.notes_root();
+    std::fs::write(from.join("One.md"), "one").expect("seed");
+    let to = another_folder(&dir, "Vault ");
+
+    for error in [
+        use_notes_folder_at(&state, &to).expect_err("refused"),
+        move_notes_folder_to(&state, &to).expect_err("refused"),
+        move_notes_folder_to(&state, &dir.path().join("New ")).expect_err("refused"),
+    ] {
+        assert_eq!(error, NAME_CANNOT_BE_SAVED);
+    }
+
+    assert_eq!(state.notes_root(), from);
+    assert_eq!(configured_root(&state), None);
+    assert!(from.join("One.md").exists(), "nothing moved");
+    assert!(!dir.path().join("New ").exists(), "nothing was created");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_folder_whose_name_is_not_text_is_turned_down() {
+    use std::os::unix::ffi::OsStrExt;
+
+    let dir = TempDir::new().expect("temp");
+    let state = make_state(&dir);
+    let from = state.notes_root();
+    let to = dir.path().join(std::ffi::OsStr::from_bytes(b"caf\xe9"));
+    std::fs::create_dir(&to).expect("folder");
+
+    assert_eq!(
+        use_notes_folder_at(&state, &to).expect_err("refused"),
+        NAME_CANNOT_BE_SAVED
+    );
+    assert_eq!(state.notes_root(), from);
+    assert_eq!(configured_root(&state), None);
+}
+
+/// A launch whose folder was not there, so Jotra uses its own.
+fn fallen_back(dir: &TempDir) -> AppState {
+    let state = make_state_at(
+        dir,
+        "Jotra",
+        Some(NotesRootFallback {
+            from: "/nope/Vault".to_string(),
+            reason: NotesRootFallbackReason::Unusable,
+        }),
+    );
+    state.config.lock().expect("lock").notes.root = Some("/nope/Vault".to_string());
+    state
+}
+
+#[test]
+fn picking_the_folder_jotra_fell_back_to_keeps_it() {
+    for pick in [
+        (|state, folder| use_notes_folder_at(state, folder).map(|_| ()))
+            as fn(&AppState, &Path) -> Result<(), String>,
+        |state, folder| move_notes_folder_to(state, folder).map(|_| ()),
+    ] {
+        let dir = TempDir::new().expect("temp");
+        let state = fallen_back(&dir);
+        let in_force = state.notes_root();
+
+        pick(&state, &in_force).expect("pick the folder in use");
+
+        assert_eq!(
+            configured_root(&state).as_deref(),
+            Some(in_force.to_string_lossy().as_ref()),
+            "the next launch uses it too"
+        );
+        assert_eq!(notes_folder_info(&state).fallback, None);
+        assert_eq!(state.notes_root(), in_force);
+    }
+}
+
+#[test]
+fn a_closed_file_a_move_carried_is_not_writable_once_another_folder_is_used() {
+    let dir = TempDir::new().expect("temp");
+    let state = make_state(&dir);
+    open_tab(&state, "closed", "Closed.md", "closed");
+    open_tab(&state, "open", "Open.md", "open");
+    close_buffer_inner(&state, "closed").expect("close");
+
+    move_notes_folder_to(&state, &dir.path().join("Moved")).expect("move");
+    let moved = state.notes_root();
+    use_notes_folder_at(&state, &another_folder(&dir, "Vault")).expect("use");
+
+    let may_write =
+        |name: &str| authorize_source_write(&state, &moved.join(name).to_string_lossy()).is_ok();
+    assert!(may_write("Open.md"), "its tab is open");
+    assert!(!may_write("Closed.md"), "nothing has it open");
+}
+
+#[test]
+fn a_switch_remembers_where_the_files_of_the_upgrade_are() {
+    let dir = TempDir::new().expect("temp");
+    let state = make_state(&dir);
+    let first = state.notes_root();
+    store_report(&state);
+    let files_folder = |state: &AppState| {
+        notes_migration_report(state)
+            .expect("report")
+            .expect("still shown")
+            .files_folder
+            .map(PathBuf::from)
+    };
+    assert_eq!(files_folder(&state), None);
+
+    use_notes_folder_at(&state, &another_folder(&dir, "Vault")).expect("use");
+    assert_eq!(files_folder(&state), Some(first.clone()));
+    use_notes_folder_at(&state, &another_folder(&dir, "Third")).expect("use");
+    assert_eq!(
+        files_folder(&state),
+        Some(first.clone()),
+        "the first one left"
+    );
+
+    use_notes_folder_at(&state, &first).expect("back to the first");
+    move_notes_folder_to(&state, &dir.path().join("Moved")).expect("move");
+    assert_eq!(
+        files_folder(&state),
+        Some(state.notes_root()),
+        "the files went along"
+    );
+}
+
+#[test]
+fn the_upgrade_notice_names_the_folder_its_files_are_in() {
+    let dir = TempDir::new().expect("temp");
+    let state = make_state(&dir);
+    let first = state.notes_root();
+    std::fs::create_dir_all(first.join("Recovered")).expect("folder");
+    store_report(&state);
+    let named = |state: &AppState| {
+        notes_migration_notice(state)
+            .expect("notice")
+            .expect("still shown")
+            .files_display_path
+    };
+    let shown = notes_folder_info(&state).display_path;
+    assert_eq!(named(&state), shown);
+
+    use_notes_folder_at(&state, &another_folder(&dir, "Vault")).expect("use");
+
+    assert_ne!(notes_folder_info(&state).display_path, shown);
+    assert_eq!(
+        named(&state),
+        shown,
+        "no file of it is in the folder in use"
+    );
+    assert_eq!(migrated_files_to_show(&state, false), Ok(first.clone()));
+    assert_eq!(
+        migrated_files_to_show(&state, true),
+        Ok(first.join("Recovered"))
+    );
+    std::fs::remove_dir(first.join("Recovered")).expect("delete");
+    assert_eq!(migrated_files_to_show(&state, true), Ok(first.clone()));
+
+    let payload =
+        serde_json::to_value(notes_migration_notice(&state).expect("notice")).expect("serialize");
+    assert_eq!(
+        payload["migrated"], 1,
+        "the report's own fields are beside it"
+    );
+    assert_eq!(payload["files_display_path"], shown.as_str());
+}
+
+/// What a tab is told when another program writes `text` to its file.
+fn hears_of_a_change(watchers: &mut FedWatchers, file: &Path, text: &str) -> bool {
+    std::fs::write(file, text).expect("another program writes");
+    watchers
+        .reports(&[file])
+        .iter()
+        .any(|event| matches!(event, JotraEvent::BufferExternal { .. }))
+}
+
+#[test]
+fn a_tab_left_in_the_old_folder_is_watched_without_the_switch_waiting_for_it() {
+    let dir = TempDir::new().expect("temp");
+    let state = Arc::new(make_state(&dir));
+    let mut watchers = FedWatchers::install(&state);
+    let from = state.notes_root();
+    let note = open_tab(&state, "open", "Open.md", "typed");
+    state.follow_note_path("open", &note);
+
+    use_notes_folder_at(&state, &another_folder(&dir, "Vault")).expect("use");
+    assert!(
+        !watchers.watches(&from),
+        "the switch itself asks nothing of the folder left"
+    );
+
+    watch_folders_left(&state);
+    assert!(watchers.watches(&from));
+    assert!(hears_of_a_change(&mut watchers, &note, "another program's"));
+}
+
+#[test]
+fn a_tab_a_move_leaves_behind_is_still_watched() {
+    let dir = TempDir::new().expect("temp");
+    let state = Arc::new(make_state(&dir));
+    let mut watchers = FedWatchers::install(&state);
+    let from = state.notes_root();
+    let hidden = open_tab(&state, "hidden", ".hidden.md", "stays");
+    let note = open_tab(&state, "open", "Open.md", "goes");
+    state.follow_note_path("hidden", &hidden);
+    state.follow_note_path("open", &note);
+
+    move_notes_folder_to(&state, &dir.path().join("Moved")).expect("move");
+
+    assert!(watchers.watches(&from));
+    assert!(
+        !watchers.watches(&state.notes_root()),
+        "the notes watcher has the new folder"
+    );
+    assert!(hears_of_a_change(
+        &mut watchers,
+        &hidden,
+        "another program's"
+    ));
+}
+
+/// The disk said no once, maybe after a long wait, and every opening and
+/// closing tab waits for whoever asks it again.
+#[test]
+fn a_folder_left_that_is_gone_is_not_asked_again() {
+    let dir = TempDir::new().expect("temp");
+    let state = Arc::new(make_state(&dir));
+    let watchers = FedWatchers::install(&state);
+    let from = state.notes_root();
+    let note = open_tab(&state, "open", "Open.md", "typed");
+    state.follow_note_path("open", &note);
+    use_notes_folder_at(&state, &another_folder(&dir, "Vault")).expect("use");
+    std::fs::remove_dir_all(&from).expect("the folder goes");
+
+    watch_folders_left(&state);
+    assert!(!watchers.watches(&from), "no backend was asked to watch it");
+
+    std::fs::create_dir(&from).expect("the folder is back");
+    std::fs::write(&note, "typed").expect("and its file");
+    state.follow_note_path("open", &note);
+    assert!(watchers.watches(&from), "its tab opened again is watched");
+}
+
+/// A move takes over the watch of the folder it goes to, which a tab can be
+/// open in already.
+#[test]
+fn a_move_put_back_leaves_a_tab_in_its_destination_watched() {
+    let dir = TempDir::new().expect("temp");
+    let state = Arc::new(make_state(&dir));
+    let mut watchers = FedWatchers::install(&state);
+    open_tab(&state, "open", "Open.md", "typed");
+    let to = another_folder(&dir, "Elsewhere");
+    let theirs = to.join("Theirs.md");
+    std::fs::write(&theirs, "theirs").expect("seed");
+    seed_row(&state, "theirs", Some(&theirs.to_string_lossy()));
+    state.record_disk_state_bytes("theirs", &theirs, b"theirs");
+    state.follow_note_path("theirs", &theirs);
+    refuse_new_paths(&state);
+
+    move_notes_folder_to(&state, &to).expect_err("the tabs could not follow");
+
+    assert!(watchers.watches(&to));
+    assert!(hears_of_a_change(
+        &mut watchers,
+        &theirs,
+        "another program's"
+    ));
+}
+
+/// A state whose saves keep versions, as the app's do.
+fn make_state_with_versions(dir: &TempDir) -> AppState {
+    AppStateBuilder::new(&dir.path().join("data"))
+        .notes_dir(dir.path().join("Jotra"))
+        .recorded_history()
+        .build()
+}
+
+fn keep_version(state: &AppState, file: &Path, text: &str) {
+    let key = state.note_history.key_for(file).expect("in the folder");
+    state
+        .note_history
+        .capture_replaced(&key, text.as_bytes(), SystemTime::now())
+        .expect("keep");
+}
+
+/// The texts `Revert To` lists for `file`, newest first.
+fn versions_of(state: &AppState, file: &Path) -> Vec<String> {
+    note_versions_inner(&state.note_history, file)
+        .expect("versions")
+        .versions
+        .iter()
+        .map(|version| {
+            note_version_content_inner(&state.note_history, version.id, &|_| None).expect("text")
+        })
+        .collect()
+}
+
+#[test]
+fn two_files_that_share_a_name_never_share_their_versions() {
+    let dir = TempDir::new().expect("temp");
+    let state = make_state_with_versions(&dir);
+    let from = state.notes_root();
+    let mine = from.join("Todo.md");
+    std::fs::write(&mine, "mine now").expect("seed");
+    keep_version(&state, &mine, "mine before");
+    let version = note_versions_inner(&state.note_history, &mine)
+        .expect("versions")
+        .versions[0]
+        .id;
+    let to = another_folder(&dir, "Vault");
+    let theirs = to.join("Todo.md");
+    std::fs::write(&theirs, "theirs").expect("seed");
+
+    use_notes_folder_at(&state, &to).expect("use");
+
+    assert_eq!(versions_of(&state, &theirs), Vec::<String>::new());
+    restore_note_version_for_tab(&state, version).expect_err("another folder's version");
+    assert_eq!(std::fs::read_to_string(&theirs).expect("read"), "theirs");
+    assert_eq!(std::fs::read_to_string(&mine).expect("read"), "mine now");
+
+    use_notes_folder_at(&state, &from).expect("use the first one again");
+    assert_eq!(versions_of(&state, &mine), vec!["mine before"]);
+}
+
+#[test]
+fn a_move_takes_the_versions_of_its_files_along() {
+    let dir = TempDir::new().expect("temp");
+    let state = make_state_with_versions(&dir);
+    let from = state.notes_root();
+    std::fs::create_dir_all(from.join("projects")).expect("subfolder");
+    for name in ["Todo.md", "projects/Deep.md", "Gone.md"] {
+        std::fs::write(from.join(name), "now").expect("seed");
+        keep_version(&state, &from.join(name), name);
+    }
+    std::fs::remove_file(from.join("Gone.md")).expect("delete");
+    // A file of the destination, under the name of one that is gone.
+    let to = another_folder(&dir, "Moved");
+    std::fs::write(from.join("Theirs.md"), "now").expect("seed");
+    keep_version(&state, &from.join("Theirs.md"), "mine");
+    std::fs::remove_file(from.join("Theirs.md")).expect("delete");
+    std::fs::write(to.join("Theirs.md"), "theirs").expect("seed");
+
+    move_notes_folder_to(&state, &to).expect("move");
+
+    for name in ["Todo.md", "projects/Deep.md", "Gone.md"] {
+        assert_eq!(versions_of(&state, &to.join(name)), vec![name]);
+    }
+    assert_eq!(
+        versions_of(&state, &to.join("Theirs.md")),
+        Vec::<String>::new(),
+        "a file that was already there keeps its own past"
+    );
+}
+
+/// Uses a folder that once held a `Todo.md` with a version of its own, then
+/// comes back to the first folder, which holds another `Todo.md`.
+fn with_a_past_at_the_destination(dir: &TempDir, state: &AppState) -> (PathBuf, PathBuf) {
+    let from = state.notes_root();
+    let to = another_folder(dir, "Vault");
+    use_notes_folder_at(state, &to).expect("use");
+    std::fs::write(to.join("Todo.md"), "theirs now").expect("seed");
+    keep_version(state, &to.join("Todo.md"), "theirs");
+    std::fs::remove_file(to.join("Todo.md")).expect("delete");
+    use_notes_folder_at(state, &from).expect("back");
+    std::fs::write(from.join("Todo.md"), "mine now").expect("seed");
+    keep_version(state, &from.join("Todo.md"), "mine");
+    (from, to)
+}
+
+#[test]
+fn a_moved_file_lists_its_own_versions_where_another_file_was() {
+    let dir = TempDir::new().expect("temp");
+    let state = make_state_with_versions(&dir);
+    let (from, to) = with_a_past_at_the_destination(&dir, &state);
+
+    move_notes_folder_to(&state, &to).expect("move");
+
+    assert_eq!(versions_of(&state, &to.join("Todo.md")), vec!["mine"]);
+    use_notes_folder_at(&state, &from).expect("the folder left is still there");
+    assert_eq!(
+        versions_of(&state, &from.join("Todo.md")),
+        vec!["theirs"],
+        "the versions that were there are kept"
+    );
+}
+
+#[test]
+fn a_move_that_does_not_happen_leaves_every_version_where_it_was() {
+    let dir = TempDir::new().expect("temp");
+    let state = make_state_with_versions(&dir);
+    let (from, to) = with_a_past_at_the_destination(&dir, &state);
+    std::fs::remove_file(state.config_store.path()).expect("the settings so far");
+    block_the_config(&state);
+
+    move_notes_folder_to(&state, &to).expect_err("the folder could not be recorded");
+
+    assert_eq!(versions_of(&state, &from.join("Todo.md")), vec!["mine"]);
+    std::fs::remove_dir(state.config_store.path()).expect("out of the way");
+    use_notes_folder_at(&state, &to).expect("use");
+    assert_eq!(versions_of(&state, &to.join("Todo.md")), vec!["theirs"]);
+}
+
+/// Refuses every change of the file a tab is on, the way a full disk would.
+fn refuse_new_paths(state: &AppState) {
+    open_database(&db_path(state))
+        .expect("open db")
+        .execute_batch(
+            "CREATE TRIGGER refuse BEFORE UPDATE OF source_path ON buffers \
+             BEGIN SELECT RAISE(ABORT, 'refused'); END;",
+        )
+        .expect("trigger");
+}
+
+#[test]
+fn a_move_whose_tabs_cannot_follow_is_put_back_whole() {
+    let dir = TempDir::new().expect("temp");
+    let state = fallen_back(&dir);
+    let fallback = state.notes_root_fallback();
+    let from = state.notes_root();
+    let note = open_tab(&state, "open", "Open.md", "typed");
+    let to = dir.path().join("Elsewhere");
+    refuse_new_paths(&state);
+    let swept = sweeps(&state);
+
+    move_notes_folder_to(&state, &to).expect_err("the tabs could not follow");
+
+    assert_eq!(state.notes_root(), from);
+    assert_eq!(configured_root(&state).as_deref(), Some("/nope/Vault"));
+    let saved = state
+        .config_store
+        .read()
+        .expect("read the settings")
+        .notes
+        .root;
+    assert_eq!(saved.as_deref(), Some("/nope/Vault"), "and on disk");
+    assert_eq!(state.notes_root_fallback(), fallback);
+    assert_eq!(std::fs::read_to_string(&note).expect("read"), "typed");
+    assert!(!to.join("Open.md").exists());
+    assert!(is_watched(&state), "the old folder is watched again");
+    assert_eq!(
+        *swept.lock().expect("lock"),
+        vec![from.to_string_lossy().into_owned()]
+    );
+    save_buffer_content_inner(&state, "open", "typed on").expect("save");
+    assert_eq!(std::fs::read_to_string(&note).expect("read"), "typed on");
+}
+
+/// A move of the notes folder to `to` that has moved the files and waits with
+/// the rows, which refuse the new paths once it goes on.
+struct MovedButNotAdopted {
+    moving: std::thread::JoinHandle<Result<(), String>>,
+    stopped: StoppedShare,
+}
+
+impl MovedButNotAdopted {
+    fn of(state: &Arc<AppState>, to: &Path) -> Self {
+        // What names a file that is gone is looked for in the new folder.
+        let gone = state.notes_root().join("Gone.md");
+        seed_row(state, "gone", Some(&gone.to_string_lossy()));
+        refuse_new_paths(state);
+        let stopped = lookup::stop_answering(&to.join("Gone.md"));
+        let (state, to) = (Arc::clone(state), to.to_path_buf());
+        let moving = std::thread::spawn(move || move_notes_folder_to(&state, &to).map(drop));
+        wait_until_asked(&stopped);
+        Self { moving, stopped }
+    }
+
+    /// Lets the move go on, and answers what the person is told once it was
+    /// undone.
+    fn undone(self) -> String {
+        drop(self.stopped);
+        let moved = self.moving.join().expect("the move ended");
+        moved.expect_err("the rows could not follow")
+    }
+}
+
+#[test]
+fn what_cannot_go_back_after_a_move_stays_whole_and_is_named() {
+    let dir = TempDir::new().expect("temp");
+    let state = Arc::new(make_state(&dir));
+    let (from, to) = (state.notes_root(), another_folder(&dir, "Elsewhere"));
+    for name in ["One.md", "Two.md", "Three.md"] {
+        std::fs::write(from.join(name), "mine").expect("seed");
+    }
+    let text_at = |file: PathBuf| std::fs::read_to_string(file).expect("read");
+
+    let moved = MovedButNotAdopted::of(&state, &to);
+    std::fs::write(from.join("Two.md"), "theirs").expect("another program's");
+    let told = moved.undone();
+
+    assert_eq!(state.notes_root(), from);
+    for name in ["One.md", "Three.md"] {
+        assert_eq!(text_at(from.join(name)), "mine");
+        assert!(!to.join(name).exists());
+    }
+    assert_eq!(text_at(from.join("Two.md")), "theirs");
+    assert_eq!(text_at(to.join("Two.md")), "mine");
+    let place = jotra_core::notes::display_path(&to, dirs::home_dir().as_deref());
+    assert_eq!(
+        told,
+        format!("Jotra could not move your folder. \"Two.md\" is still in {place}.")
+    );
+}
+
+/// A folder that takes no new file goes into no other one, which stops the move
+/// once the files ahead of it have gone.
+#[cfg(unix)]
+#[test]
+fn what_cannot_go_back_after_a_move_that_stopped_is_named() {
+    let dir = TempDir::new().expect("temp");
+    let state = Arc::new(make_state(&dir));
+    let (from, to) = (state.notes_root(), another_folder(&dir, "Elsewhere"));
+    for name in ["One.md", "Two.md"] {
+        std::fs::write(from.join(name), "mine").expect("seed");
+    }
+    std::fs::create_dir(from.join("locked")).expect("folder");
+    let locked = LockedFolder::new(&from.join("locked"));
+    let text_at = |file: PathBuf| std::fs::read_to_string(file).expect("read");
+
+    let stopped = lookup::stop_answering(&from.join("One.md"));
+    let moving = {
+        let (state, to) = (Arc::clone(&state), to.clone());
+        std::thread::spawn(move || move_notes_folder_to(&state, &to).map(drop))
+    };
+    wait_until_asked(&stopped);
+    std::fs::write(from.join("Two.md"), "theirs").expect("another program's");
+    drop(stopped);
+    let moved = moving.join().expect("the move ended");
+    drop(locked);
+
+    let told = moved.expect_err("the folder did not move");
+    assert_eq!(state.notes_root(), from);
+    assert_eq!(text_at(from.join("One.md")), "mine");
+    assert_eq!(text_at(from.join("Two.md")), "theirs");
+    assert_eq!(text_at(to.join("Two.md")), "mine");
+    let place = jotra_core::notes::display_path(&to, dirs::home_dir().as_deref());
+    assert_eq!(
+        told,
+        format!("Jotra could not move your folder. \"Two.md\" is still in {place}.")
+    );
+}
+
+#[test]
+fn a_tab_whose_file_is_gone_is_not_moved_onto_another_file() {
+    let dir = TempDir::new().expect("temp");
+    let state = make_state(&dir);
+    let gone = open_tab(&state, "gone", "Plan.md", "mine");
+    std::fs::remove_file(&gone).expect("delete");
+    let hidden = open_tab(&state, "hidden", ".hidden.md", "left behind");
+    let to = another_folder(&dir, "Moved");
+    std::fs::write(to.join("Plan.md"), "theirs").expect("seed");
+
+    move_notes_folder_to(&state, &to).expect("move");
+
+    for (id, file) in [("gone", &gone), ("hidden", &hidden)] {
+        assert_eq!(
+            source_path_of(&state, id).as_deref(),
+            Some(file.to_string_lossy().as_ref())
+        );
+    }
+    save_buffer_content_inner(&state, "hidden", "typed").expect("its tab still saves it");
+    restore_note_file_inner(&state, "gone", "mine").expect("put the file back");
+    assert_eq!(
+        std::fs::read_to_string(to.join("Plan.md")).expect("read"),
+        "theirs"
+    );
+}
+
+/// The folder each `WorkspaceRootChanged` names, from here on.
+fn opened_folders(state: &AppState) -> Arc<Mutex<Vec<Option<String>>>> {
+    let opened: Arc<Mutex<Vec<Option<String>>>> = Arc::default();
+    let heard = Arc::clone(&opened);
+    state.event_bus.subscribe(move |event| {
+        if let JotraEvent::WorkspaceRootChanged { root } = event {
+            heard.lock().expect("lock").push(root.clone());
+        }
+    });
+    opened
+}
+
+#[test]
+fn a_folder_opened_inside_the_notes_folder_moves_with_it() {
+    for inside in [&["Work", "Projects"][..], &["projects"], &[]] {
+        let dir = TempDir::new().expect("temp");
+        let state = make_state(&dir);
+        let opened: PathBuf = std::iter::once(state.notes_root())
+            .chain(inside.iter().map(PathBuf::from))
+            .collect();
+        std::fs::create_dir_all(&opened).expect("folder");
+        std::fs::write(opened.join("Deep.md"), "deep").expect("seed");
+        set_workspace_root_from_path(&state, &opened).expect("open");
+        let told = opened_folders(&state);
+
+        move_notes_folder_to(&state, &dir.path().join("Moved")).expect("move");
+
+        let now: PathBuf = std::iter::once(state.notes_root())
+            .chain(inside.iter().map(PathBuf::from))
+            .collect();
+        let spelled = now.to_string_lossy().into_owned();
+        assert_eq!(
+            state.workspace_root.lock().expect("lock").clone(),
+            Some(now.clone())
+        );
+        assert_eq!(
+            state.config.lock().expect("lock").workspace.root.as_deref(),
+            Some(spelled.as_str()),
+            "the next launch opens it there"
+        );
+        assert_eq!(*told.lock().expect("lock"), vec![Some(spelled.clone())]);
+        let listing = list_workspace_dir_inner(&state, &spelled).expect("list");
+        assert!(listing.entries.iter().any(|entry| entry.name == "Deep.md"));
+        assert!(is_opened_folder_watched(&state));
+    }
+}
+
+/// What starts with a dot stays in the old folder, also where the new one has a
+/// folder of that name.
+#[test]
+fn a_hidden_folder_opened_inside_the_notes_folder_stays_open_where_it_is() {
+    let dir = TempDir::new().expect("temp");
+    let state = make_state(&dir);
+    let opened = state.notes_root().join(".drafts");
+    std::fs::create_dir_all(&opened).expect("folder");
+    set_workspace_root_from_path(&state, &opened).expect("open");
+    let moved = dir.path().join("Moved");
+    std::fs::create_dir_all(moved.join(".drafts")).expect("another folder of that name");
+
+    move_notes_folder_to(&state, &moved).expect("move");
+
+    assert_eq!(
+        state.workspace_root.lock().expect("lock").clone(),
+        Some(opened)
+    );
+}
+
+fn is_opened_folder_watched(state: &AppState) -> bool {
+    state.workspace_watcher.lock().expect("lock").is_some()
+}
+
+/// Opens `Work/Projects` of the notes folder in the sidebar.
+fn open_a_folder_two_levels_down(state: &AppState) -> PathBuf {
+    let opened = state.notes_root().join("Work").join("Projects");
+    std::fs::create_dir_all(&opened).expect("folder");
+    std::fs::write(opened.join("Deep.md"), "deep").expect("seed");
+    set_workspace_root_from_path(state, &opened).expect("open");
+    assert!(is_opened_folder_watched(state));
+    opened
+}
+
+/// Windows renames no folder while something below it is open, and a watch
+/// keeps its folder open.
+#[test]
+fn a_move_stops_the_watch_of_a_folder_opened_inside_before_a_file_moves() {
+    let dir = TempDir::new().expect("temp");
+    let state = make_state(&dir);
+    let opened = open_a_folder_two_levels_down(&state);
+    let to = dir.path().join("Moved");
+
+    // The move stamps what it takes once nothing watches it any more.
+    let stamps = state.watcher_ignore.lock().expect("stamps");
+    std::thread::scope(|scope| {
+        let moving = scope.spawn(|| move_notes_folder_to(&state, &to));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while is_opened_folder_watched(&state) {
+            assert!(Instant::now() < deadline, "the folder is still watched");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(opened.join("Deep.md").exists(), "nothing has moved yet");
+        drop(stamps);
+        moving.join().expect("the move thread").expect("move");
+    });
+}
+
+#[test]
+fn a_move_that_does_not_happen_leaves_a_folder_opened_inside_watched() {
+    let dir = TempDir::new().expect("temp");
+    let state = make_state(&dir);
+    let opened = open_a_folder_two_levels_down(&state);
+    let to = another_folder(&dir, "Elsewhere");
+    std::fs::write(to.join("work"), "theirs").expect("seed");
+    let swept: Arc<Mutex<Vec<String>>> = Arc::default();
+    let heard = Arc::clone(&swept);
+    state.event_bus.subscribe(move |event| {
+        if let JotraEvent::WorkspaceSwept { root, .. } = event {
+            heard.lock().expect("lock").push(root.clone());
+        }
+    });
+
+    let outcome = move_notes_folder_to(&state, &to).expect("move");
+
+    assert_eq!(outcome.collided, vec!["Work".to_string()]);
+    assert!(is_opened_folder_watched(&state));
+    assert_eq!(
+        *swept.lock().expect("lock"),
+        vec![opened.to_string_lossy().into_owned()],
+        "what changed in it meanwhile is looked for"
+    );
+}
+
+#[test]
+fn a_folder_opened_elsewhere_stays_when_the_notes_folder_moves() {
+    let dir = TempDir::new().expect("temp");
+    let state = make_state(&dir);
+    let elsewhere = another_folder(&dir, "Jotra project");
+    set_workspace_root_from_path(&state, &elsewhere).expect("open");
+    let told = opened_folders(&state);
+
+    move_notes_folder_to(&state, &dir.path().join("Moved")).expect("move");
+
+    assert_eq!(
+        state.workspace_root.lock().expect("lock").clone(),
+        Some(elsewhere)
+    );
+    assert!(told.lock().expect("lock").is_empty());
+}
+
+/// Watches `Reports` of the notes folder for new files. `Old.md` is there.
+fn watch_reports(state: &AppState) -> PathBuf {
+    let watched = state.notes_root().join("Reports");
+    std::fs::create_dir_all(&watched).expect("folder");
+    std::fs::write(watched.join("Old.md"), "old").expect("seed");
+    set_inbox_path_from_path(state, &watched).expect("watch");
+    watched
+}
+
+fn watched_folder(state: &AppState) -> Option<PathBuf> {
+    state.inbox_root.lock().expect("lock").clone()
+}
+
+fn is_watched_for_new_files(state: &AppState) -> bool {
+    state.inbox_watcher.lock().expect("lock").is_some()
+}
+
+/// The files that arrived in the watched folder, as the bus says so.
+fn arrivals(state: &AppState) -> Arc<Mutex<Vec<PathBuf>>> {
+    let arrived: Arc<Mutex<Vec<PathBuf>>> = Arc::default();
+    let heard = Arc::clone(&arrived);
+    state.event_bus.subscribe(move |event| {
+        if let JotraEvent::InboxFileArrived { path } = event {
+            heard.lock().expect("lock").push(PathBuf::from(path));
+        }
+    });
+    arrived
+}
+
+#[test]
+fn the_folder_watched_for_new_files_moves_with_the_notes_folder() {
+    for inside in [&["Work", "Reports"][..], &["Reports"], &[]] {
+        let dir = TempDir::new().expect("temp");
+        let state = make_state(&dir);
+        let at = |root: PathBuf| -> PathBuf {
+            std::iter::once(root)
+                .chain(inside.iter().map(PathBuf::from))
+                .collect()
+        };
+        let watched = at(state.notes_root());
+        std::fs::create_dir_all(&watched).expect("folder");
+        std::fs::write(watched.join("Old.md"), "old").expect("seed");
+        set_inbox_path_from_path(&state, &watched).expect("watch");
+        let arrived = arrivals(&state);
+
+        move_notes_folder_to(&state, &dir.path().join("Moved")).expect("move");
+
+        let now = at(state.notes_root());
+        assert_eq!(watched_folder(&state), Some(now.clone()));
+        let saved = state.config_store.read().expect("read the settings").inbox;
+        assert_eq!(saved.path.as_deref(), Some(now.to_string_lossy().as_ref()));
+        assert!(is_watched_for_new_files(&state));
+        assert!(
+            arrived.lock().expect("lock").is_empty(),
+            "a file that was there before has not arrived"
+        );
+    }
+}
+
+/// Runs `meanwhile` once a move to `to` has stopped the watch of the folder
+/// watched for new files and before the first file moves.
+fn while_nothing_watches(
+    state: &AppState,
+    to: &Path,
+    meanwhile: impl FnOnce(),
+) -> Result<MoveNotesOutcome, String> {
+    // The move stamps what it takes once nothing watches it any more.
+    let stamps = state.watcher_ignore.lock().expect("stamps");
+    std::thread::scope(|scope| {
+        let moving = scope.spawn(|| move_notes_folder_to(state, to));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while is_watched_for_new_files(state) {
+            assert!(Instant::now() < deadline, "the folder is still watched");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        meanwhile();
+        drop(stamps);
+        moving.join().expect("the move thread")
+    })
+}
+
+#[test]
+fn a_file_that_lands_in_the_watched_folder_while_it_moves_is_opened_where_it_went() {
+    let dir = TempDir::new().expect("temp");
+    let state = make_state(&dir);
+    let watched = watch_reports(&state);
+    let arrived = arrivals(&state);
+
+    while_nothing_watches(&state, &dir.path().join("Moved"), || {
+        assert!(watched.join("Old.md").exists(), "nothing has moved yet");
+        std::fs::write(watched.join("New.md"), "new").expect("land");
+    })
+    .expect("move");
+
+    let landed = state.notes_root().join("Reports").join("New.md");
+    assert!(landed.exists());
+    assert_eq!(*arrived.lock().expect("lock"), [landed]);
+}
+
+/// A watch tells of a file half a second after it landed.
+#[test]
+fn a_file_that_lands_right_before_the_watched_folder_moves_is_told_once() {
+    let dir = TempDir::new().expect("temp");
+    let state = make_state(&dir);
+    let watched = watch_reports(&state);
+    let arrived = arrivals(&state);
+
+    std::fs::write(watched.join("New.md"), "new").expect("land");
+    move_notes_folder_to(&state, &dir.path().join("Moved")).expect("move");
+
+    let arrived = arrived.lock().expect("lock");
+    assert_eq!(arrived.len(), 1, "{arrived:?}");
+    assert!(arrived[0].ends_with("Reports/New.md"), "{arrived:?}");
+}
+
+#[test]
+fn nothing_arrives_in_a_watched_folder_that_was_moved_by_hand_first() {
+    let dir = TempDir::new().expect("temp");
+    let state = make_state(&dir);
+    let watched = watch_reports(&state);
+    let to = another_folder(&dir, "Moved");
+    let now = to.join("Reports");
+    std::fs::rename(&watched, &now).expect("move by hand");
+    std::fs::write(now.join("Since.md"), "since").expect("land");
+    let arrived = arrivals(&state);
+
+    move_notes_folder_to(&state, &to).expect("move");
+
+    assert_eq!(watched_folder(&state), Some(now));
+    assert!(is_watched_for_new_files(&state));
+    assert_eq!(*arrived.lock().expect("lock"), Vec::<PathBuf>::new());
+}
+
+#[test]
+fn files_the_new_folder_held_before_have_not_arrived() {
+    let dir = TempDir::new().expect("temp");
+    let state = make_state(&dir);
+    let notes = state.notes_root();
+    std::fs::write(notes.join("Old.md"), "old").expect("seed");
+    set_inbox_path_from_path(&state, &notes).expect("watch");
+    let to = another_folder(&dir, "Elsewhere");
+    std::fs::create_dir(to.join("Archive")).expect("folder");
+    for theirs in ["Theirs.md", "Archive/Deep.md"] {
+        std::fs::write(to.join(theirs), "theirs").expect("seed");
+    }
+    let arrived = arrivals(&state);
+
+    while_nothing_watches(&state, &to, || {
+        std::fs::write(notes.join("New.md"), "new").expect("land");
+    })
+    .expect("move");
+
+    assert_eq!(watched_folder(&state), Some(to.clone()));
+    assert_eq!(*arrived.lock().expect("lock"), [to.join("New.md")]);
+}
+
+/// Has the watch of the folder watched for new files hear of `paths`, the last
+/// of them a new file, and waits until it has told of that one.
+fn hear_of(state: &AppState, arrived: &Mutex<Vec<PathBuf>>, paths: &[PathBuf]) {
+    {
+        let watch = state.inbox_watcher.lock().expect("lock");
+        let watch = watch.as_ref().expect("a watch");
+        watch.deliver(paths).expect("it runs");
+    }
+    let last = paths.last().expect("a new file");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !arrived.lock().expect("lock").contains(last) {
+        assert!(Instant::now() < deadline, "the new file never arrived");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// A file Jotra wrote, the files of a folder that came whole, which the
+/// platform does not name, and a file that has arrived.
+#[test]
+fn a_move_tells_of_nothing_the_watch_has_judged() {
+    let dir = TempDir::new().expect("temp");
+    let state = make_state(&dir);
+    let watched = watch_reports(&state);
+    let arrived = arrivals(&state);
+    let own = watched.join("Mine.md");
+    state
+        .watcher_ignore
+        .lock()
+        .expect("stamps")
+        .record(source_key(&own), b"mine", Instant::now());
+    std::fs::write(&own, "mine").expect("save");
+    let batch = another_folder(&dir, "Batch");
+    std::fs::write(batch.join("Inside.md"), "inside").expect("seed");
+    std::fs::rename(&batch, watched.join("Batch")).expect("a folder comes");
+    std::fs::write(watched.join("New.md"), "new").expect("land");
+    let heard = [own, watched.join("Batch"), watched.join("New.md")];
+    hear_of(&state, &arrived, &heard);
+    assert_eq!(*arrived.lock().expect("lock"), [watched.join("New.md")]);
+
+    move_notes_folder_to(&state, &dir.path().join("Moved")).expect("move");
+
+    assert_eq!(*arrived.lock().expect("lock"), [watched.join("New.md")]);
+}
+
+#[test]
+fn a_move_that_does_not_happen_leaves_the_watched_folder_watched() {
+    let dir = TempDir::new().expect("temp");
+    let state = make_state(&dir);
+    let watched = watch_reports(&state);
+    let to = another_folder(&dir, "Elsewhere");
+    std::fs::write(to.join("reports"), "theirs").expect("seed");
+    let arrived = arrivals(&state);
+
+    let outcome = while_nothing_watches(&state, &to, || {
+        std::fs::write(watched.join("New.md"), "new").expect("land");
+    })
+    .expect("move");
+
+    assert_eq!(outcome.collided, vec!["Reports".to_string()]);
+    assert_eq!(watched_folder(&state), Some(watched.clone()));
+    assert!(is_watched_for_new_files(&state));
+    assert_eq!(*arrived.lock().expect("lock"), [watched.join("New.md")]);
+}
+
+#[test]
+fn a_watched_folder_no_move_takes_stays_watched_where_it_is() {
+    let dir = TempDir::new().expect("temp");
+    let state = make_state(&dir);
+    let to = another_folder(&dir, "Moved");
+    for hidden in [state.notes_root(), to.clone()] {
+        std::fs::create_dir(hidden.join(".reports")).expect("folder");
+    }
+    let elsewhere = another_folder(&dir, "Jotra reports");
+
+    for (watched, moved_to) in [
+        (state.notes_root().join(".reports"), to),
+        (elsewhere, dir.path().join("Moved again")),
+    ] {
+        set_inbox_path_from_path(&state, &watched).expect("watch");
+        move_notes_folder_to(&state, &moved_to).expect("move");
+
+        assert_eq!(watched_folder(&state), Some(watched));
+        assert!(is_watched_for_new_files(&state));
+    }
 }

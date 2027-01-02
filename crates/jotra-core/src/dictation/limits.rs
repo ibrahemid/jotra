@@ -72,8 +72,12 @@ impl QuietWatch {
         self.pending.extend_from_slice(samples);
         let whole = self.pending.len() - self.pending.len() % self.frame_len;
         for frame in self.pending[..whole].chunks(self.frame_len) {
-            let (_, speech) = self.detector.classify(frame);
-            self.quiet = if speech { 0 } else { self.quiet + frame.len() };
+            let heard = self.detector.classify(frame);
+            self.quiet = if heard.speech {
+                0
+            } else {
+                self.quiet + frame.len()
+            };
         }
         self.pending.drain(..whole);
         self.quiet >= self.limit

@@ -48,6 +48,33 @@ fn roll_back_048(conn: &rusqlite::Connection) {
         .expect("failed to drop the column 048 added");
 }
 
+/// Takes back what migration 056 added: whether an unsaved text was offered.
+fn roll_back_056(conn: &rusqlite::Connection) {
+    conn.execute("ALTER TABLE unsaved_text DROP COLUMN offered", [])
+        .expect("failed to drop the column 056 added");
+}
+
+/// Takes back what migration 055 added: the digest of the bytes an unsaved text
+/// was typed over. The stamp is the caller's to remove.
+fn roll_back_055(conn: &rusqlite::Connection) {
+    conn.execute("ALTER TABLE unsaved_text DROP COLUMN typed_over", [])
+        .expect("failed to drop the column 055 added");
+}
+
+/// Takes back what migration 054 added: the kept pane layout. The stamp is the
+/// caller's to remove.
+fn roll_back_054(conn: &rusqlite::Connection) {
+    conn.execute("DROP TABLE pane_layout", [])
+        .expect("failed to drop the table 054 added");
+}
+
+/// Takes back what migration 053 added: the short search index. The stamp is
+/// the caller's to remove.
+fn roll_back_053(conn: &rusqlite::Connection) {
+    conn.execute("DROP TABLE files_short", [])
+        .expect("failed to drop the table 053 added");
+}
+
 /// Takes migration 052 back out: no choice of wrapping or highlighting.
 fn roll_back_052(conn: &rusqlite::Connection) {
     conn.execute_batch(
@@ -314,6 +341,10 @@ fn migration_043_leaves_a_row_written_before_it_on_lf() {
 
     // The shape a release before 043 leaves behind: rows with no ending
     // recorded, which the column's default has to answer for.
+    roll_back_056(&conn);
+    roll_back_055(&conn);
+    roll_back_054(&conn);
+    roll_back_053(&conn);
     roll_back_052(&conn);
     roll_back_051(&conn);
     roll_back_050(&conn);
@@ -361,7 +392,7 @@ fn journal_columns(conn: &rusqlite::Connection) -> Vec<String> {
     columns
 }
 
-const JOURNAL_COLUMNS: [&str; 7] = [
+const JOURNAL_COLUMNS: [&str; 9] = [
     "id",
     "buffer_id",
     "path",
@@ -369,6 +400,8 @@ const JOURNAL_COLUMNS: [&str; 7] = [
     "text_hash",
     "recorded_at",
     "in_tab",
+    "typed_over",
+    "offered",
 ];
 
 /// The versions a run of the migrations stamped above 043, in order.
@@ -385,13 +418,13 @@ fn stamps_above_043(conn: &rusqlite::Connection) -> Vec<i32> {
 }
 
 #[test]
-fn a_fresh_database_runs_044_to_052_once_each() {
+fn a_fresh_database_runs_044_to_056_once_each() {
     let (_dir, conn) = setup_temp_db();
     run_migrations(&conn).expect("migrations failed");
 
     assert_eq!(
         stamps_above_043(&conn),
-        vec![44, 45, 46, 47, 48, 49, 50, 51, 52]
+        vec![44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56]
     );
     assert_eq!(journal_columns(&conn), JOURNAL_COLUMNS);
     let name_key: i64 = conn
@@ -406,18 +439,22 @@ fn a_fresh_database_runs_044_to_052_once_each() {
     run_migrations(&conn).expect("second run failed");
     assert_eq!(
         stamps_above_043(&conn),
-        vec![44, 45, 46, 47, 48, 49, 50, 51, 52]
+        vec![44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56]
     );
 }
 
 #[test]
-fn a_database_at_043_runs_044_to_052_with_its_rows_intact() {
+fn a_database_at_043_runs_044_to_056_with_its_rows_intact() {
     let (_dir, conn) = setup_temp_db();
     run_migrations(&conn).expect("migrations failed");
 
     // The shape 0.5 leaves behind: 043 is the last migration it ran, so the
     // language column holds a guess from the file's name, `links` has no name
     // key and there is no journal.
+    roll_back_056(&conn);
+    roll_back_055(&conn);
+    roll_back_054(&conn);
+    roll_back_053(&conn);
     roll_back_052(&conn);
     roll_back_051(&conn);
     roll_back_050(&conn);
@@ -454,7 +491,7 @@ fn a_database_at_043_runs_044_to_052_with_its_rows_intact() {
 
     assert_eq!(
         stamps_above_043(&conn),
-        vec![44, 45, 46, 47, 48, 49, 50, 51, 52]
+        vec![44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56]
     );
     let (title, language): (String, Option<String>) = conn
         .query_row(
@@ -479,12 +516,104 @@ fn a_database_at_043_runs_044_to_052_with_its_rows_intact() {
 }
 
 #[test]
+fn migration_052_leaves_an_existing_row_with_no_choice() {
+    let (_dir, conn) = setup_temp_db();
+    run_migrations(&conn).expect("migrations failed");
+
+    // The shape a release before 052 leaves behind: a buffer row with no
+    // column for what was chosen for its file.
+    roll_back_056(&conn);
+    roll_back_055(&conn);
+    roll_back_054(&conn);
+    roll_back_053(&conn);
+    roll_back_052(&conn);
+    conn.execute("DELETE FROM schema_version WHERE version >= 52", [])
+        .expect("failed to roll the stamp back");
+    conn.execute(
+        "INSERT INTO buffers
+            (id, title, filename, status, cursor_pos, scroll_pos, tab_order,
+             created_at, updated_at, read_only, size_bytes, line_ending)
+         VALUES ('buf-old', 'Old', 'buf-old.txt', 'active', 0, 0, 0,
+                 '2026-12-08T00:00:00Z', '2026-12-08T00:00:00Z', 0, 0, 'lf')",
+        [],
+    )
+    .expect("failed to insert buffer row");
+
+    run_migrations(&conn).expect("migration to 052 failed");
+
+    let choices: (Option<bool>, Option<bool>) = conn
+        .query_row(
+            "SELECT wrap_choice, highlight_choice FROM buffers WHERE id = 'buf-old'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .expect("failed to read the row back");
+    assert_eq!(choices, (None, None));
+}
+
+#[test]
+fn migration_055_keeps_the_texts_it_finds_and_names_no_bytes_for_them() {
+    let (_dir, conn) = setup_temp_db();
+    run_migrations(&conn).expect("migrations failed");
+    roll_back_056(&conn);
+    roll_back_055(&conn);
+    conn.execute("DELETE FROM schema_version WHERE version >= 55", [])
+        .expect("failed to roll the stamp back");
+    conn.execute(
+        "INSERT INTO unsaved_text (buffer_id, path, text, text_hash, recorded_at)
+         VALUES ('buf', '/notes/a.md', 'typed', 'hash', '2026-10-13T00:00:00Z')",
+        [],
+    )
+    .expect("failed to insert the entry");
+
+    run_migrations(&conn).expect("migration to 055 failed");
+
+    let row: (String, Option<String>) = conn
+        .query_row("SELECT text, typed_over FROM unsaved_text", [], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })
+        .expect("failed to read the entry back");
+    assert_eq!(row, ("typed".to_string(), None));
+}
+
+#[test]
+fn migration_056_finds_no_text_offered_yet() {
+    let (_dir, conn) = setup_temp_db();
+    run_migrations(&conn).expect("migrations failed");
+    roll_back_056(&conn);
+    conn.execute("DELETE FROM schema_version WHERE version >= 56", [])
+        .expect("failed to roll the stamp back");
+    conn.execute(
+        "INSERT INTO unsaved_text
+             (buffer_id, path, text, text_hash, recorded_at, in_tab, typed_over)
+         VALUES ('buf', '/notes/a.md', 'typed', 'hash', '2027-01-02T00:00:00Z', 0, 'bytes')",
+        [],
+    )
+    .expect("failed to insert the entry");
+
+    run_migrations(&conn).expect("migration to 056 failed");
+
+    let row: (String, String, bool) = conn
+        .query_row(
+            "SELECT text, typed_over, offered FROM unsaved_text",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .expect("failed to read the entry back");
+    assert_eq!(row, ("typed".to_string(), "bytes".to_string(), false));
+}
+
+#[test]
 fn migration_044_clears_every_language_guessed_from_a_name() {
     let (_dir, conn) = setup_temp_db();
     run_migrations(&conn).expect("migrations failed");
 
     // The shape a release before 044 leaves behind: rows whose language the
     // open path filled in from the extension.
+    roll_back_056(&conn);
+    roll_back_055(&conn);
+    roll_back_054(&conn);
+    roll_back_053(&conn);
     roll_back_052(&conn);
     roll_back_051(&conn);
     roll_back_050(&conn);
@@ -559,6 +688,10 @@ fn migration_047_defaults_an_existing_row_to_scripts_off() {
 
     // The shape a release before 047 leaves behind: a buffer row with no
     // preview-scripts choice. The column's default has to answer for it.
+    roll_back_056(&conn);
+    roll_back_055(&conn);
+    roll_back_054(&conn);
+    roll_back_053(&conn);
     roll_back_052(&conn);
     roll_back_051(&conn);
     roll_back_050(&conn);
@@ -594,6 +727,10 @@ fn migration_048_leaves_an_existing_opt_in_with_no_digest() {
     let (_dir, conn) = setup_temp_db();
     run_migrations(&conn).expect("migrations failed");
 
+    roll_back_056(&conn);
+    roll_back_055(&conn);
+    roll_back_054(&conn);
+    roll_back_053(&conn);
     roll_back_052(&conn);
     roll_back_051(&conn);
     roll_back_050(&conn);
@@ -630,6 +767,10 @@ fn a_database_at_041_gains_the_column_with_its_rows_intact() {
 
     // Roll the database back to the shape the release that ships 040 and 041
     // leaves behind, then migrate it forward again.
+    roll_back_056(&conn);
+    roll_back_055(&conn);
+    roll_back_054(&conn);
+    roll_back_053(&conn);
     roll_back_052(&conn);
     roll_back_051(&conn);
     roll_back_050(&conn);
@@ -841,6 +982,10 @@ fn a_database_at_043_gains_the_name_key_of_every_stored_link() {
     let (_dir, conn) = setup_temp_db();
     run_migrations(&conn).expect("migrations failed");
 
+    roll_back_056(&conn);
+    roll_back_055(&conn);
+    roll_back_054(&conn);
+    roll_back_053(&conn);
     roll_back_052(&conn);
     roll_back_051(&conn);
     roll_back_050(&conn);
@@ -908,6 +1053,10 @@ fn a_database_at_043_that_lost_its_links_table_still_migrates() {
 
     conn.execute("DROP TABLE links", [])
         .expect("failed to drop the table");
+    roll_back_056(&conn);
+    roll_back_055(&conn);
+    roll_back_054(&conn);
+    roll_back_053(&conn);
     roll_back_052(&conn);
     roll_back_051(&conn);
     roll_back_050(&conn);
@@ -942,6 +1091,10 @@ fn a_database_at_044_gains_the_name_key_of_every_stored_link() {
     let (_dir, conn) = setup_temp_db();
     run_migrations(&conn).expect("migrations failed");
 
+    roll_back_056(&conn);
+    roll_back_055(&conn);
+    roll_back_054(&conn);
+    roll_back_053(&conn);
     roll_back_052(&conn);
     roll_back_051(&conn);
     roll_back_050(&conn);
@@ -994,6 +1147,10 @@ fn a_database_whose_links_already_carry_the_name_key_still_migrates() {
     let (_dir, conn) = setup_temp_db();
     run_migrations(&conn).expect("migrations failed");
 
+    roll_back_056(&conn);
+    roll_back_055(&conn);
+    roll_back_054(&conn);
+    roll_back_053(&conn);
     roll_back_052(&conn);
     roll_back_051(&conn);
     roll_back_050(&conn);
@@ -1034,6 +1191,10 @@ fn a_database_whose_links_already_carry_the_name_key_still_migrates() {
 fn migration_050_records_utf8_for_a_text_row_and_nothing_for_a_hex_view() {
     let (_dir, conn) = setup_temp_db();
     run_migrations(&conn).expect("migrations failed");
+    roll_back_056(&conn);
+    roll_back_055(&conn);
+    roll_back_054(&conn);
+    roll_back_053(&conn);
     roll_back_052(&conn);
     roll_back_051(&conn);
     roll_back_050(&conn);
@@ -1093,7 +1254,7 @@ fn a_migration_listed_below_the_highest_recorded_one_still_runs() {
         .expect("failed to query")
         .collect::<Result<_, _>>()
         .expect("failed to read the stamps");
-    assert_eq!(stamps, vec![48, 49, 50, 51, 52]);
+    assert_eq!(stamps, vec![48, 49, 50, 51, 52, 53, 54, 55, 56]);
     let row: (Option<String>, String) = conn
         .query_row(
             "SELECT preview_scripts_hash, encoding FROM buffers WHERE id = 'buf'",

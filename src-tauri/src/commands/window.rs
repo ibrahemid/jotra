@@ -26,6 +26,31 @@ pub fn confirm_quit_flush(state: tauri::State<'_, AppState>) -> Result<(), Strin
     Ok(())
 }
 
+/// The code [`hold_quit`] and [`call_off_quit`] carry when the app is already on
+/// its way out.
+pub const ERR_QUIT_UNDER_WAY: &str = "ERR_QUIT_UNDER_WAY";
+
+/// Has the quit wait while the window asks the person about text that nothing
+/// could keep, and brings the window up for the question: a quit from the Dock
+/// can come while it is hidden ([`crate::quit::QuitState::hold`]).
+#[tauri::command]
+pub fn hold_quit(app: AppHandle) -> Result<(), String> {
+    if !app.state::<AppState>().quit.hold() {
+        return Err(ERR_QUIT_UNDER_WAY.to_string());
+    }
+    crate::instance::bring_forward(&app);
+    Ok(())
+}
+
+/// Ends a held quit because the person stays.
+#[tauri::command]
+pub fn call_off_quit(state: tauri::State<'_, AppState>) -> Result<(), String> {
+    match state.quit.call_off() {
+        true => Ok(()),
+        false => Err(ERR_QUIT_UNDER_WAY.to_string()),
+    }
+}
+
 /// Quits Jotra, on Windows and Linux, where no menu bar has a Quit item.
 ///
 /// The exit is asked for the way the macOS item asks for it, so the exit
@@ -114,6 +139,7 @@ pub enum TitleBarError {
 /// What a title-bar double-click asks of the window. A trait so the command
 /// can be tested without one.
 pub trait TitleBarWindow {
+    fn is_visible(&self) -> Result<bool, TitleBarError>;
     fn is_maximized(&self) -> Result<bool, TitleBarError>;
     fn is_fullscreen(&self) -> Result<bool, TitleBarError>;
     fn maximize(&self) -> Result<(), TitleBarError>;
@@ -122,6 +148,10 @@ pub trait TitleBarWindow {
 }
 
 impl<R: tauri::Runtime> TitleBarWindow for tauri::WebviewWindow<R> {
+    fn is_visible(&self) -> Result<bool, TitleBarError> {
+        tauri::WebviewWindow::is_visible(self).map_err(|e| TitleBarError::State(e.to_string()))
+    }
+
     fn is_maximized(&self) -> Result<bool, TitleBarError> {
         tauri::WebviewWindow::is_maximized(self).map_err(|e| TitleBarError::State(e.to_string()))
     }
@@ -173,6 +203,31 @@ pub fn zoom_main_window(app: &AppHandle) {
     std::thread::spawn(move || {
         if let Err(error) = zoom_window_inner(&window) {
             tracing::warn!(%error, "Window > Zoom left the window as it was");
+        }
+    });
+}
+
+/// Window > Minimize, whatever the system setting names. AppKit's own item
+/// presses the minimize button, which an undecorated window does not have, and
+/// only beeps. A hidden window stays hidden: minimized, it would be in the Dock.
+pub fn minimize_window_inner(
+    window: &impl TitleBarWindow,
+) -> Result<TitleBarEffect, TitleBarError> {
+    if !window.is_visible()? {
+        return Ok(TitleBarEffect::Unchanged);
+    }
+    apply_title_bar_action(window, TitleBarDoubleClick::Minimize)
+}
+
+/// Runs [`minimize_window_inner`] on the main window, off the calling thread.
+/// A failure is logged and leaves the window as it was.
+pub fn minimize_main_window(app: &AppHandle) {
+    let Some(window) = app.get_webview_window("main") else {
+        return;
+    };
+    std::thread::spawn(move || {
+        if let Err(error) = minimize_window_inner(&window) {
+            tracing::warn!(%error, "Window > Minimize left the window as it was");
         }
     });
 }

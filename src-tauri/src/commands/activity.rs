@@ -428,8 +428,8 @@ pub fn dialog_name(name: &str) -> String {
 fn confirm_write_grant(app: &AppHandle, name: &str) -> bool {
     use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
 
-    let (tx, rx) = std::sync::mpsc::channel::<bool>();
-    app.dialog()
+    let question = app
+        .dialog()
         .message("It can write, create and rename files in your folder.")
         .title(format!(
             "Let \u{201c}{}\u{201d} change your files?",
@@ -439,10 +439,19 @@ fn confirm_write_grant(app: &AppHandle, name: &str) -> bool {
         .buttons(MessageDialogButtons::OkCancelCustom(
             "Allow".to_string(),
             "Cancel".to_string(),
-        ))
-        .show(move |allowed| {
-            let _ = tx.send(allowed);
-        });
+        ));
+    // On Windows a dialog with no parent can fall behind the window. macOS
+    // keeps one above every window.
+    let window = app.get_webview_window("main").filter(|_| cfg!(windows));
+    let question = match &window {
+        Some(window) => question.parent(window),
+        None => question,
+    };
+
+    let (tx, rx) = std::sync::mpsc::channel::<bool>();
+    question.show(move |allowed| {
+        let _ = tx.send(allowed);
+    });
     rx.recv().unwrap_or(false)
 }
 
@@ -596,8 +605,6 @@ fn clients_now(state: &AppState, location: &'static str) -> McpClients {
 /// Tells the frontend the settings it holds moved. `persist_config` records the
 /// write in the watcher's ignore set, so the file change never comes back as
 /// external and the frontend's copy of the settings would keep the old list.
-/// The next settings edit sends that copy whole, which would drop the approval
-/// just written.
 fn tell_settings_moved(app: &AppHandle) {
     if let Err(error) = emit_event(
         app,
@@ -697,13 +704,16 @@ pub async fn mcp_server_command() -> Result<McpServerCommand, String> {
 /// The `jotra` this app would have a client launch
 /// ([`jotra_core::cli_install::client_command`]): the copy bundled with the
 /// running build, the installed copy for an AppImage whose own copy is gone
-/// once it quits, and the install target for a development run.
+/// once it quits, the command a Linux package put on the PATH, and the install
+/// target for a development run.
 pub(crate) fn resolved_command() -> McpServerCommand {
     let target = super::cli::install_target();
     let exe = std::env::current_exe().ok();
     let bundled = super::cli::bundled_cli_path();
     let installed = match &target {
-        Some(InstallTarget::Copy(path) | InstallTarget::Link(path)) => path.metadata().is_ok(),
+        Some(
+            InstallTarget::Copy(path) | InstallTarget::Link(path) | InstallTarget::Package(path),
+        ) => path.metadata().is_ok(),
         Some(InstallTarget::ByInstaller) | None => false,
     };
     let client = client_command(ClientCommandFacts {

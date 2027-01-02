@@ -210,10 +210,12 @@ pub fn ls(folder: Option<&str>, json: bool, ctx: &Context) -> Outcome {
         Err(outcome) => return outcome,
     };
     let prefix = folder.map(|folder| folder.trim_start_matches("./"));
-    let notes = match host.list_notes(prefix, usize::MAX) {
+    let mut notes = match host.list_notes(prefix, None, usize::MAX) {
         Ok(notes) => notes,
         Err(error) => return Outcome::failed(host_failure(&error, ctx)),
     };
+    // The host orders a path as `/` spells it, and Windows prints it with `\`.
+    notes.sort_by(|a, b| a.path.cmp(&b.path));
     if json {
         let document = serde_json::json!({
             "notes_folder": host.notes_root().to_string_lossy(),
@@ -459,5 +461,42 @@ mod tests {
         assert!(!is_bare_name("logs/Log.md"));
         assert!(!is_bare_name("..\\Log.md"));
         assert!(!is_bare_name("  "));
+    }
+
+    #[test]
+    fn ls_prints_its_records_in_the_order_of_the_paths_it_prints() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let notes = dir.path().join("notes");
+        for name in [
+            "Projects/Plan.md",
+            "Projects.md",
+            "Projects2.md",
+            "ProjectsA/Plan.md",
+            "apple.md",
+        ] {
+            let file = notes.join(name);
+            std::fs::create_dir_all(file.parent().expect("a parent")).expect("a folder");
+            std::fs::write(&file, "text\n").expect("a file");
+        }
+        let ctx = Context {
+            cwd: notes.clone(),
+            notes_dir: notes,
+            db_path: dir.path().join("jotra.db"),
+            now: chrono::Utc::now(),
+            default_extension: jotra_core::config::FileExtension::Md,
+            jotra_dir: dir.path().to_path_buf(),
+            app_notes_dir: None,
+            stdin: None,
+        };
+
+        let printed = ls(None, false, &ctx);
+
+        let paths: Vec<&str> = printed
+            .stdout
+            .lines()
+            .filter_map(|record| record.split('\t').next())
+            .collect();
+        assert_eq!(paths.len(), 5, "{}", printed.stderr);
+        assert!(paths.is_sorted(), "{paths:?}");
     }
 }

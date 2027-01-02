@@ -821,23 +821,23 @@ impl AiCleanUp {
         }
     }
 
-    fn client(&self, is_private_network: bool) -> Result<reqwest::Client, String> {
+    fn client(&self, direct: bool) -> Result<reqwest::Client, String> {
         let mut cached =
             recover_poison(self.client.lock(), "dictation::session::AiCleanUp::client");
-        if let Some((private, client)) = cached.as_ref() {
-            if *private == is_private_network {
+        if let Some((cached_direct, client)) = cached.as_ref() {
+            if *cached_direct == direct {
                 return Ok(client.clone());
             }
         }
-        let client = build_client_for(is_private_network)?;
-        *cached = Some((is_private_network, client.clone()));
+        let client = build_client_for(direct)?;
+        *cached = Some((direct, client.clone()));
         Ok(client)
     }
 
     fn prepare(&self, text: &str) -> Result<PreparedCleanUp, String> {
         match prepare_clean_up(&self.ai, text, |_| self.key.clone()).map_err(|e| e.to_string())? {
             CleanUpRequest::Hosted(request) => {
-                let client = self.client(request.is_private_network())?;
+                let client = self.client(request.goes_direct())?;
                 Ok(PreparedCleanUp::Hosted(request, client))
             }
             CleanUpRequest::OnDevice(request) => Ok(PreparedCleanUp::OnDevice(request)),
@@ -1968,7 +1968,7 @@ mod tests {
         };
         let prepared = prepare_transcription(&d, &AiConfig::default(), false, |_| None)
             .expect("a local endpoint needs no consent or key");
-        let client = build_client_for(prepared.is_private_network()).expect("client");
+        let client = build_client_for(prepared.goes_direct()).expect("client");
         let (frames, capture) = capture(two_phrases(), false, None);
         let session = ApiSession {
             session_id: 3,

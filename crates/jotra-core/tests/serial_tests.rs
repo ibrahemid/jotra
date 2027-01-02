@@ -144,3 +144,55 @@ fn a_ticket_and_its_turn_name_their_key() {
     drop(turn);
     assert_eq!(queue.outstanding("note-1"), 0);
 }
+
+#[test]
+fn a_turn_that_does_not_come_within_the_limit_is_given_up() {
+    let queue = KeyedQueue::new();
+    let stuck = queue.turn("note");
+    assert!(queue
+        .turn_within("note", Duration::from_millis(30))
+        .is_none());
+    assert_eq!(
+        queue.outstanding("note"),
+        1,
+        "only the stuck turn is left in line"
+    );
+
+    let next = queue.ticket("note");
+    drop(stuck);
+    let (done, finished) = mpsc::channel();
+    thread::spawn(move || {
+        let _turn = next.wait();
+        done.send(()).unwrap();
+    });
+    finished
+        .recv_timeout(Duration::from_secs(5))
+        .expect("the place given up holds nobody up");
+}
+
+#[test]
+fn a_turn_let_go_within_the_limit_is_taken() {
+    let queue = KeyedQueue::new();
+    let held = queue.turn("note");
+    let waiting = queue.clone();
+    let (done, finished) = mpsc::channel();
+    thread::spawn(move || {
+        let turn = waiting.turn_within("note", Duration::from_secs(60));
+        done.send(turn.is_some_and(|turn| turn.key() == "note"))
+            .unwrap();
+    });
+    thread::sleep(Duration::from_millis(20));
+    drop(held);
+    assert!(finished
+        .recv_timeout(Duration::from_secs(5))
+        .expect("the wait ends when the turn comes"));
+}
+
+#[test]
+fn a_free_turn_is_taken_without_any_time_to_wait() {
+    let queue = KeyedQueue::new();
+    let turn = queue.turn_within("note", Duration::ZERO);
+    assert!(turn.is_some());
+    drop(turn);
+    assert_eq!(queue.outstanding("note"), 0);
+}

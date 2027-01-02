@@ -210,7 +210,7 @@ fn the_check_precedes_resolution_the_index_and_the_stat() {
 
     let refusals: Vec<(HostError, Capability)> = vec![
         (
-            nothing.list_notes(None, 10).unwrap_err(),
+            nothing.list_notes(None, None, 10).unwrap_err(),
             Capability::ListNotes,
         ),
         (

@@ -1,6 +1,8 @@
 use chrono::{Duration, Utc};
 use jotra_core::buffer::document::{BufferDocument, BufferStatus};
 use jotra_core::buffer::manager::BufferManager;
+use jotra_core::hash::{sha256_bytes, Sha256Digest};
+use jotra_core::notes::guard::DiskState;
 use jotra_core::notes::line_ending::LineEnding;
 use jotra_core::recovery::{
     journal_step, resolve_recovery, JournalStep, RecoveryResolution, SaveLanding,
@@ -367,6 +369,61 @@ fn clearing_drops_that_note_alone() {
     );
 }
 
+#[test]
+fn a_handover_and_a_drop_are_counted_for_their_note_alone() {
+    let (dir, mut store) = setup_store();
+    note(&store, &dir, "note-1", Some("one"));
+    note(&store, &dir, "note-2", Some("two"));
+    assert_eq!(store.handovers("note-1"), 0);
+
+    assert!(store
+        .hand_over_unsaved_text("note-1", "typed", Utc::now())
+        .expect("handed over"));
+    assert_eq!(store.handovers("note-1"), 1);
+    assert!(store.discard_unsaved_text("note-1").expect("dropped"));
+    assert_eq!(store.handovers("note-1"), 2);
+    assert!(journaled(&store).is_empty());
+
+    store
+        .record_unsaved_text("note-1", "a refused save's", Utc::now())
+        .expect("journal");
+    store.clear_unsaved_text("note-1").expect("clear");
+    assert_eq!(store.handovers("note-1"), 2, "a write is not the editor");
+    assert_eq!(store.handovers("note-2"), 0);
+}
+
+#[test]
+fn clearing_the_text_that_landed_leaves_any_other() {
+    let (dir, store) = setup_store();
+    note(&store, &dir, "note-1", Some("one"));
+    store
+        .record_unsaved_text("note-1", "newer", Utc::now())
+        .expect("journal");
+
+    assert!(!store
+        .clear_unsaved_text_holding("note-1", "older")
+        .expect("compared"));
+    assert_eq!(
+        journaled(&store),
+        vec![("note-1".to_string(), "newer".to_string())]
+    );
+    assert!(store
+        .clear_unsaved_text_holding("note-1", "newer")
+        .expect("compared"));
+    assert!(journaled(&store).is_empty());
+
+    store
+        .record_unsaved_text("note-1", "released", Utc::now())
+        .expect("journal");
+    store.release_unsaved_text().expect("release");
+    assert!(
+        !store
+            .clear_unsaved_text_holding("note-1", "released")
+            .expect("compared"),
+        "an entry released from its tab is no save's to clear"
+    );
+}
+
 /// What the journal holds for `id`, oldest first, with whether a tab holds it.
 fn entries_of(store: &BufferStore, id: &str) -> Vec<(String, bool)> {
     store
@@ -498,6 +555,382 @@ fn an_entry_given_back_to_its_tab_is_the_one_a_save_settles() {
     );
 }
 
+/// Hands the one text the journal holds for `id` back to its tab, as a launch
+/// that could not write it does.
+fn hand_back(store: &BufferStore, id: &str) {
+    store.release_unsaved_text().expect("a launch");
+    let entries = store.unsaved_text().expect("read").entries;
+    let of_note: Vec<_> = entries.iter().filter(|e| e.buffer_id == id).collect();
+    assert_eq!(of_note.len(), 1, "one text for the note");
+    assert!(store.hand_back_unsaved_text(of_note[0]).expect("hand back"));
+    assert_eq!(
+        entries_of(store, id),
+        vec![(of_note[0].text.clone(), true)],
+        "the text is the tab's again"
+    );
+}
+
+/// A tab that came up showing its file carries none of the text handed back to
+/// it, so a save of it that lands is not the end of that text.
+#[test]
+fn text_handed_back_outlives_a_landed_save_of_a_tab_that_never_held_it() {
+    let (dir, store) = setup_store();
+    note(&store, &dir, "note-1", Some("on disk"));
+    store
+        .record_unsaved_text("note-1", "typed", Utc::now())
+        .expect("journal");
+    hand_back(&store, "note-1");
+
+    store.clear_unsaved_text("note-1").expect("a save landed");
+    assert_eq!(
+        entries_of(&store, "note-1"),
+        vec![("typed".to_string(), false)]
+    );
+}
+
+/// Nor is text that tab cannot save a newer version of it.
+#[test]
+fn text_handed_back_stays_beside_the_text_of_a_tab_that_never_held_it() {
+    let (dir, store) = setup_store();
+    note(&store, &dir, "note-1", Some("on disk"));
+    store
+        .record_unsaved_text("note-1", "typed", Utc::now())
+        .expect("journal");
+    hand_back(&store, "note-1");
+
+    for text in ["something else", "something else, and more"] {
+        store
+            .record_unsaved_text("note-1", text, Utc::now())
+            .expect("a save was refused");
+        assert_eq!(
+            entries_of(&store, "note-1"),
+            vec![("typed".to_string(), false), (text.to_string(), true)]
+        );
+    }
+    assert!(store.clear_unsaved_text("note-1").expect("a save landed"));
+    assert_eq!(
+        entries_of(&store, "note-1"),
+        vec![("typed".to_string(), false)],
+        "the tab's own text goes as any other"
+    );
+}
+
+/// The window sends the text back once its tab holds it. From then on the tab
+/// carries it, and its next save settles it.
+#[test]
+fn text_handed_back_is_the_tabs_once_the_tab_holds_it() {
+    let (dir, mut store) = setup_store();
+    note(&store, &dir, "note-1", Some("on disk"));
+    store
+        .record_unsaved_text("note-1", "typed", Utc::now())
+        .expect("journal");
+    hand_back(&store, "note-1");
+
+    assert!(store
+        .hand_over_unsaved_text("note-1", "typed", Utc::now())
+        .expect("the tab holds it"));
+    store
+        .hand_over_unsaved_text("note-1", "typed on", Utc::now())
+        .expect("typed on top of it");
+    assert_eq!(
+        entries_of(&store, "note-1"),
+        vec![("typed on".to_string(), true)]
+    );
+    assert!(store.clear_unsaved_text("note-1").expect("a save landed"));
+    assert_eq!(store.unsaved_text_count().expect("count"), 0);
+}
+
+/// The text in the file is the text in the journal, whoever showed it.
+#[test]
+fn text_handed_back_goes_once_a_file_holds_it() {
+    let (dir, store) = setup_store();
+    note(&store, &dir, "note-1", Some("on disk"));
+    store
+        .record_unsaved_text("note-1", "typed", Utc::now())
+        .expect("journal");
+    hand_back(&store, "note-1");
+
+    assert!(!store
+        .clear_unsaved_text_holding("note-1", "something else")
+        .expect("other text landed"));
+    assert!(store
+        .clear_unsaved_text_holding("note-1", "typed")
+        .expect("the text landed"));
+    assert_eq!(store.unsaved_text_count().expect("count"), 0);
+}
+
+/// The entries of `id` whose text the person has been offered, oldest first.
+fn offered(store: &BufferStore, id: &str) -> Vec<String> {
+    let entries = store.unsaved_text().expect("read the journal").entries;
+    entries
+        .into_iter()
+        .filter(|entry| entry.buffer_id == id && entry.offered)
+        .map(|entry| entry.text)
+        .collect()
+}
+
+/// Offers note `id` its newest text, as a launch that could not write it does.
+fn offer(store: &BufferStore, id: &str) {
+    store.release_unsaved_text().expect("a launch");
+    let newest = store.newest_unsaved_text(id).expect("read");
+    let newest = newest.expect("a text");
+    assert!(store.offer_unsaved_text(&newest).expect("offer"));
+}
+
+/// A text is offered once a tab has shown it, and stays so in the sessions after.
+#[test]
+fn a_text_a_launch_hands_to_a_tab_is_offered_once_the_tab_holds_it() {
+    let (dir, mut store) = setup_store();
+    note(&store, &dir, "note-1", Some("on disk"));
+    store
+        .record_unsaved_text("note-1", "typed", Utc::now())
+        .expect("journal");
+    offer(&store, "note-1");
+    assert!(offered(&store, "note-1").is_empty(), "no tab has shown it");
+    let to_the_next_page = store.newest_unsaved_text("note-1").expect("read");
+    store
+        .hand_back_unsaved_text(&to_the_next_page.expect("the text"))
+        .expect("the page that was offered it died");
+
+    store
+        .hand_over_unsaved_text("note-1", "typed", Utc::now())
+        .expect("the tab holds it");
+    assert_eq!(offered(&store, "note-1"), vec!["typed"]);
+    read_from_disk(&store, "note-1", b"on disk");
+    store
+        .record_unsaved_text("note-1", "typed", Utc::now())
+        .expect("the same text");
+    drop(store);
+    let store = open_store(&dir);
+    store.release_unsaved_text().expect("a launch");
+    assert_eq!(offered(&store, "note-1"), vec!["typed"]);
+
+    offer(&store, "note-1");
+    store
+        .record_unsaved_text("note-1", "typed on", Utc::now())
+        .expect("a tab showing something else");
+    assert_eq!(
+        entries_of(&store, "note-1"),
+        vec![("typed".to_string(), false), ("typed on".to_string(), true)]
+    );
+    store
+        .record_unsaved_text("note-1", "typed on, more", Utc::now())
+        .expect("typed on");
+    assert_eq!(offered(&store, "note-1"), vec!["typed"]);
+}
+
+/// A tab that showed its file has shown nobody the text, and one that is back in
+/// the tab that typed it is no launch's to offer.
+#[test]
+fn a_text_no_launch_has_shown_is_not_offered() {
+    let (dir, store) = setup_store();
+    for id in ["never-held", "handed-back"] {
+        note(&store, &dir, id, Some("on disk"));
+        store
+            .record_unsaved_text(id, "typed", Utc::now())
+            .expect("journal");
+    }
+    offer(&store, "never-held");
+    store
+        .clear_unsaved_text("never-held")
+        .expect("a save landed");
+    assert_eq!(
+        entries_of(&store, "never-held"),
+        vec![("typed".to_string(), false)]
+    );
+    hand_back(&store, "handed-back");
+    store
+        .record_unsaved_text("handed-back", "typed", Utc::now())
+        .expect("the tab holds it");
+
+    for id in ["never-held", "handed-back"] {
+        assert!(offered(&store, id).is_empty(), "{id}");
+    }
+}
+
+/// The copy can be written before the journal has the text, or after.
+#[test]
+fn a_text_the_person_had_copied_counts_as_offered() {
+    let (dir, mut store) = setup_store();
+    for id in ["kept-first", "copied-first", "nothing-kept"] {
+        note(&store, &dir, id, Some("on disk"));
+    }
+    store
+        .record_unsaved_text("kept-first", "typed", Utc::now())
+        .expect("journal");
+    store
+        .record_unsaved_text("copied-first", "typ", Utc::now())
+        .expect("journal");
+    for id in ["kept-first", "copied-first", "nothing-kept"] {
+        store.remember_copied_text(id, "typed").expect("a copy");
+    }
+    assert_eq!(offered(&store, "kept-first"), vec!["typed"]);
+    assert!(offered(&store, "copied-first").is_empty(), "it is older");
+    assert!(
+        entries_of(&store, "nothing-kept").is_empty(),
+        "a saved text that is copied is not one to keep"
+    );
+
+    store
+        .record_unsaved_text("copied-first", "typed", Utc::now())
+        .expect("journal");
+    assert_eq!(offered(&store, "copied-first"), vec!["typed"]);
+    store
+        .record_unsaved_text("copied-first", "typed on", Utc::now())
+        .expect("typed after the copy");
+    assert!(offered(&store, "copied-first").is_empty());
+}
+
+/// Text with no note gets one with the text in it, or stays as it was.
+#[test]
+fn a_tab_opened_for_text_with_no_note_has_the_text() {
+    let (dir, store) = setup_store();
+    let typed_for = note(&store, &dir, "note-1", Some("on disk"));
+    store
+        .record_typed_ahead("part", "note-1", "typed ahead", Utc::now())
+        .expect("journal");
+    store.release_unsaved_text().expect("a launch");
+    let entry = store.newest_unsaved_text("part").expect("read");
+    let entry = entry.expect("the text");
+    assert_eq!(entry.path, typed_for.source_path);
+
+    assert!(
+        store.open_tab_for_unsaved_text(&entry, &typed_for).is_err(),
+        "the row is another note's"
+    );
+    assert_eq!(
+        entries_of(&store, "part"),
+        vec![("typed ahead".to_string(), false)]
+    );
+
+    let tab = BufferManager::new()
+        .create_buffer(Some("note-1 (recovered)".to_string()))
+        .expect("create");
+    let opened = store
+        .open_tab_for_unsaved_text(&entry, &tab)
+        .expect("open")
+        .expect("the text was there");
+    assert_eq!((&opened.id, opened.source_path), (&tab.id, None));
+    let open = store.list_by_status(BufferStatus::Active).expect("tabs");
+    assert_eq!(open.last().map(|doc| &doc.id), Some(&tab.id));
+    assert!(entries_of(&store, "part").is_empty());
+    let moved = store.newest_unsaved_text(&tab.id).expect("read");
+    let moved = moved.expect("the tab's text");
+    assert_eq!(
+        (moved.text.as_str(), moved.path, moved.in_tab, moved.offered),
+        ("typed ahead", None, true, false)
+    );
+    store
+        .record_unsaved_text(&tab.id, "typed ahead", Utc::now())
+        .expect("the tab holds it");
+    assert_eq!(offered(&store, &tab.id), vec!["typed ahead"]);
+
+    assert!(store.clear_unsaved_text(&tab.id).expect("a save landed"));
+    let late = BufferManager::new().create_buffer(None).expect("create");
+    let opened = store.open_tab_for_unsaved_text(&entry, &late);
+    assert!(opened.expect("nothing to show").is_none());
+    assert!(store.find(&late.id).expect("look").is_none());
+}
+
+/// Of a note's texts, the one typed last, whichever tab it is from.
+#[test]
+fn the_newest_text_of_a_note_is_the_one_recorded_last() {
+    let (dir, store) = setup_store();
+    note(&store, &dir, "note-1", Some("on disk"));
+    note(&store, &dir, "note-2", Some("on disk"));
+    let now = Utc::now();
+    store
+        .record_unsaved_text("note-1", "newer", now)
+        .expect("journal");
+    store.close("note-1").expect("close");
+    store.restore("note-1").expect("reopen");
+    store
+        .record_unsaved_text("note-1", "older", now - Duration::seconds(60))
+        .expect("journal");
+    store
+        .record_unsaved_text("note-2", "another note's", now + Duration::seconds(60))
+        .expect("journal");
+
+    let text_of = |id: &str| {
+        let newest = store.newest_unsaved_text(id).expect("read");
+        newest.map(|entry| entry.text)
+    };
+    assert_eq!(text_of("note-1").as_deref(), Some("newer"));
+    assert_eq!(text_of("no-such-note"), None);
+    second_connection(&dir)
+        .execute(
+            "UPDATE unsaved_text SET recorded_at = 'no time' WHERE text <> 'older'",
+            [],
+        )
+        .expect("entries that do not decode");
+    assert_eq!(text_of("note-1").as_deref(), Some("older"));
+    assert_eq!(text_of("note-2"), None);
+}
+
+fn typed_over(store: &BufferStore, id: &str) -> Option<Sha256Digest> {
+    let entries = store.unsaved_text().expect("read the journal").entries;
+    let entry = entries.iter().find(|entry| entry.buffer_id == id);
+    entry.expect("an entry").typed_over
+}
+
+fn read_from_disk(store: &BufferStore, id: &str, bytes: &[u8]) {
+    let read = DiskState {
+        hash: sha256_bytes(bytes),
+        size: bytes.len() as u64,
+        mtime: None,
+    };
+    store.note_synced_from_disk(id, read).expect("a read");
+}
+
+/// What tells the next launch whether the file is still the one the text was
+/// typed over.
+#[test]
+fn an_entry_names_the_bytes_its_text_was_typed_over() {
+    let (dir, store) = setup_store();
+    note(&store, &dir, "note-1", Some("on disk"));
+    store
+        .record_unsaved_text("note-1", "typed", Utc::now())
+        .expect("journal");
+    assert_eq!(typed_over(&store, "note-1"), None, "nothing read the file");
+
+    read_from_disk(&store, "note-1", b"on disk");
+    store
+        .record_unsaved_text("note-1", "typed more", Utc::now())
+        .expect("journal");
+    assert_eq!(typed_over(&store, "note-1"), Some(sha256_bytes(b"on disk")));
+
+    // The next session knows nothing of the file until something reads it.
+    drop(store);
+    let store = open_store(&dir);
+    store
+        .record_unsaved_text("note-1", "typed on", Utc::now())
+        .expect("journal");
+    assert_eq!(
+        typed_over(&store, "note-1"),
+        Some(sha256_bytes(b"on disk")),
+        "what the entry named still holds"
+    );
+
+    read_from_disk(&store, "note-1", b"somebody else's");
+    store
+        .record_unsaved_text("note-1", "typed over that", Utc::now())
+        .expect("journal");
+    assert_eq!(
+        typed_over(&store, "note-1"),
+        Some(sha256_bytes(b"somebody else's"))
+    );
+}
+
+#[test]
+fn an_entry_of_a_note_with_no_file_names_no_bytes() {
+    let (dir, store) = setup_store();
+    note(&store, &dir, "fresh", None);
+    store
+        .record_unsaved_text("fresh", "the first words", Utc::now())
+        .expect("journal");
+    assert_eq!(typed_over(&store, "fresh"), None);
+}
+
 #[test]
 fn a_launch_removes_the_entry_it_put_on_disk_alone() {
     let (dir, store) = setup_store();
@@ -607,6 +1040,60 @@ fn every_entry_outlives_its_notes_row() {
         "each entry still names the file its text belongs to: {:?}",
         read.entries
     );
+}
+
+/// What was typed before its file opened is a part of a note's text. Under the
+/// note's own id it would stand for all of it.
+#[test]
+fn text_typed_before_its_file_opened_is_kept_apart_from_the_notes_own() {
+    let (dir, store) = setup_store();
+    let path = note(&store, &dir, "note-1", Some("on disk")).source_path;
+    store
+        .record_unsaved_text("note-1", "on disk, typed", Utc::now())
+        .expect("journal");
+    for (id, note_id, text) in [
+        ("part-1", "note-1", "a wor"),
+        ("part-1", "note-1", "a word"),
+        ("part-2", "note-1", "typed in the other pane"),
+        ("part-3", "new-file", "its tab has no row yet"),
+    ] {
+        store
+            .record_typed_ahead(id, note_id, text, Utc::now())
+            .expect("kept");
+    }
+
+    assert_eq!(
+        entries_of(&store, "note-1"),
+        vec![("on disk, typed".to_string(), true)]
+    );
+    assert_eq!(
+        entries_of(&store, "part-1"),
+        vec![("a word".to_string(), true)],
+        "the text as it grew, once"
+    );
+    let path_of = |id: &str| {
+        let entries = store.unsaved_text().expect("read the journal").entries;
+        entries.into_iter().find(|entry| entry.buffer_id == id)
+    };
+    assert_eq!(path_of("part-2").expect("kept").path, path);
+    assert_eq!(path_of("part-3").expect("kept").path, None);
+
+    assert!(store.clear_unsaved_text("part-1").expect("drop it"));
+    assert_eq!(store.unsaved_text_count().expect("count"), 3);
+}
+
+#[test]
+fn text_typed_ahead_takes_no_notes_id() {
+    let (dir, store) = setup_store();
+    note(&store, &dir, "note-1", Some("on disk"));
+
+    let refused = store.record_typed_ahead("note-1", "note-1", "typed", Utc::now());
+
+    assert!(
+        matches!(refused, Err(StorageError::Consistency { .. })),
+        "{refused:?}"
+    );
+    assert_eq!(store.unsaved_text_count().expect("count"), 0);
 }
 
 #[test]

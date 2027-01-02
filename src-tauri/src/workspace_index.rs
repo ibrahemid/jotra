@@ -30,7 +30,7 @@ use std::sync::{Arc, RwLock};
 use hashbrown::HashTable;
 use jotra_core::workspace::file_search::{rank_file_hits, FileHit};
 use jotra_storage::workspace_search::{
-    is_rules_file_name, walk_index, walk_index_within, IndexWalk, WorkspaceIgnore,
+    is_listed_path, is_rules_file_name, walk_index, walk_index_within, IndexWalk, WorkspaceIgnore,
 };
 
 /// Upper bound on indexed files; past it the index is marked truncated.
@@ -542,6 +542,10 @@ fn reread_rules_and_rebuild(index: &SharedIndex, root: &Path) {
 /// again and walks the tree, since it can change what every path answers. A
 /// folder, one that went included, and a nested rule file stand for more than
 /// one entry, so they are patched as a sweep of that one path ([`patch_swept`]).
+///
+/// A file renamed only in case is still found under its old name on a disk that
+/// ignores case. Its folder lists the new one, so the old one is dropped
+/// ([`is_listed_path`]).
 pub fn on_workspace_changed(index: &SharedIndex, path: &str, removed: bool) {
     let abs = Path::new(path);
     let (root, ignore) = {
@@ -565,7 +569,7 @@ pub fn on_workspace_changed(index: &SharedIndex, path: &str, removed: bool) {
         return;
     }
 
-    let change = if removed || !abs.exists() {
+    let change = if removed || !is_listed_path(&root, abs) {
         let idx = read(index);
         if !idx.building && idx.position(&rel).is_none() && !idx.holds_under(&rel) {
             return;
@@ -690,6 +694,29 @@ mod tests {
         on_workspace_changed(&index, old.to_str().unwrap(), true);
         on_workspace_changed(&index, new.to_str().unwrap(), false);
         assert_eq!(paths(&write(&index)), vec!["new.rs".to_string()]);
+    }
+
+    #[test]
+    fn a_file_renamed_only_in_case_is_held_under_its_new_name_alone() {
+        let dir = TempDir::new().unwrap();
+        write_file(dir.path(), "readme.md", "x");
+        let index: SharedIndex = Arc::new(RwLock::new(WorkspaceIndex::new(Some(
+            dir.path().to_path_buf(),
+        ))));
+        build_now(&index);
+
+        let old = dir.path().join("readme.md");
+        let new = dir.path().join("README.md");
+        fs::rename(&old, &new).unwrap();
+
+        // The watcher names both paths, in no set order, and a disk that
+        // ignores case finds the file under either.
+        for named in [[&old, &new], [&new, &old]] {
+            for path in named {
+                on_workspace_changed(&index, path.to_str().unwrap(), !path.exists());
+            }
+            assert_eq!(paths(&write(&index)), ["README.md"]);
+        }
     }
 
     #[test]
