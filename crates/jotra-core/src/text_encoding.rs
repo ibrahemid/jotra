@@ -6,18 +6,28 @@
 //! binary, then UTF-8, then chardetng's guess among the legacy encodings. It is
 //! kept beside the line ending, the editor works in UTF-8 whatever the file
 //! holds, and a save writes the file back in its own encoding or not at all.
+//!
+//! Another program can save the file in an encoding of its own while it is
+//! open, so the one on record is weighed against the bytes before each read
+//! ([`TextEncoding::following`]).
 
 use std::borrow::Cow;
 use std::fmt;
 
 use encoding_rs::{EncoderResult, Encoding, UTF_16BE, UTF_16LE, UTF_8, WINDOWS_1252};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use sha2::{Digest, Sha256};
 
-use crate::file_ops::BINARY_CHECK_BYTES;
+use crate::file_ops::{is_binary_bytes, BINARY_CHECK_BYTES};
+use crate::hash::{sha256_bytes, Sha256Digest};
 
 /// How much of a file chardetng is given to guess from. A guess settles well
 /// before this; the cap keeps a 500 MiB file from being scored byte by byte.
 pub const DETECTION_SAMPLE_BYTES: usize = 1024 * 1024;
+
+/// How far before the first byte past ASCII the guess starts reading, which is
+/// all chardetng keeps of an ASCII start.
+const SAMPLE_LEAD_BYTES: usize = 2;
 
 /// How many of the characters a lossy save would drop are named in its
 /// refusal.
@@ -123,6 +133,69 @@ impl TextEncoding {
         }
     }
 
+    /// The encoding a file recorded in this one is read in now that it holds
+    /// `bytes`: this one, until the bytes say they are in another.
+    ///
+    /// A byte order mark says so, and so does the shape of UTF-16 without one
+    /// ([`declared`]), unless what they stand in front of is binary. A file in
+    /// a legacy encoding is in UTF-8 once every byte of it is UTF-8 and some are
+    /// past ASCII: the legacy encoding would show each of those characters as
+    /// two or more and write them back that way. Bytes that are UTF-8 only in
+    /// part stay in the legacy encoding, unlike at an open ([`detect`]), since
+    /// UTF-8 cannot read them: they are the file on record with UTF-8 text put
+    /// in it, or with characters whose bytes are UTF-8 by chance. UTF-16 has a
+    /// zero byte in every space and line break, so bytes without one are not
+    /// UTF-16, though any pair of them still decodes.
+    ///
+    /// Nothing is guessed. Bytes in another legacy encoding are read in the
+    /// one on record, and a UTF-8 or UTF-16 file that came to hold them
+    /// answers UTF-8, whose read refuses them ([`Self::decode`]). An empty
+    /// file says nothing and keeps everything, the mark included.
+    #[must_use]
+    pub fn following(self, bytes: &[u8]) -> Self {
+        if bytes.is_empty() {
+            return self;
+        }
+        if let Some(found) = declared(bytes) {
+            if found.encoding == self.encoding || !is_binary_bytes(bytes) {
+                return found;
+            }
+            return self.with_bom_of(bytes);
+        }
+        let holds = if self.encoding == UTF_8 {
+            true
+        } else if self.encoding == UTF_16LE || self.encoding == UTF_16BE {
+            bytes.contains(&0)
+        } else {
+            bytes.is_ascii() || Encoding::utf8_valid_up_to(bytes) != bytes.len()
+        };
+        if holds {
+            self.with_bom_of(bytes)
+        } else {
+            Self::utf8()
+        }
+    }
+
+    /// [`Self::following`] for a file some of whose bytes are known to be in
+    /// an encoding, whatever they look like.
+    ///
+    /// Text in one encoding can be whole text in another: `模式` in GBK is
+    /// four bytes that are also two characters of UTF-8. The encoding `known`
+    /// names stands for as long as it is about what the file holds.
+    #[must_use]
+    pub fn following_known(self, bytes: &[u8], known: Option<KnownEncoding>) -> Self {
+        let followed = self.following(bytes);
+        match known {
+            Some(known) if known.encoding != followed && known.is_about(bytes) => known.encoding,
+            _ => followed,
+        }
+    }
+
+    /// Whether this is neither UTF-8 nor UTF-16.
+    fn is_legacy(self) -> bool {
+        ![UTF_8, UTF_16LE, UTF_16BE].contains(&self.encoding)
+    }
+
     /// The bytes of this encoding's byte order mark, empty for an encoding
     /// that has none.
     fn mark(self) -> &'static [u8] {
@@ -188,6 +261,23 @@ impl TextEncoding {
         }
         let text = self.decode(&bytes)?.into_owned();
         Ok(OwnedText::Decoded { text, bytes })
+    }
+
+    /// Reads the whole of a file as text in this encoding. `None` when it holds
+    /// none: bytes with no character in this encoding, or a NUL character where
+    /// an open looks for one ([`sniffs_binary`]).
+    #[must_use]
+    pub fn decode_whole(self, file: &[u8]) -> Option<DecodedText<'_>> {
+        let prefix = &file[..file.len().min(BINARY_CHECK_BYTES)];
+        if !self.declared_body_is_text(prefix) {
+            return None;
+        }
+        let text = self.decode(file).ok()?;
+        Some(DecodedText {
+            encoding: self,
+            text,
+            replaced: false,
+        })
     }
 
     /// Whether the text `prefix` declares in this encoding, after its byte
@@ -316,6 +406,69 @@ impl TextEncoding {
             return crate::hash::digest_hex(sha256);
         }
         self.comparison_digest_hex(bytes)
+    }
+}
+
+/// The encoding a file's bytes are known to be in: Jotra read or wrote them in
+/// it, or the person named it for them.
+///
+/// It is about those bytes, and in a legacy encoding about any others whose
+/// bytes past ASCII are the same: converting the file changes them, editing the
+/// text beside them does not.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KnownEncoding {
+    /// The SHA-256 of the bytes this is about.
+    digest: Sha256Digest,
+    /// The encoding those bytes are in.
+    encoding: TextEncoding,
+    /// The SHA-256 of the ones past ASCII among them, for a legacy encoding.
+    past_ascii: Option<Sha256Digest>,
+}
+
+impl KnownEncoding {
+    /// `bytes`, whose SHA-256 is `digest`, are in `encoding`.
+    #[must_use]
+    pub fn of(bytes: &[u8], digest: Sha256Digest, encoding: TextEncoding) -> Self {
+        Self {
+            past_ascii: encoding.is_legacy().then(|| digest_past_ascii(bytes)),
+            ..Self::of_digest(digest, encoding)
+        }
+    }
+
+    /// The bytes whose SHA-256 is `digest` are in `encoding`, for a caller that
+    /// does not hold them any more. Known this way it is about those alone.
+    #[must_use]
+    pub fn of_digest(digest: Sha256Digest, encoding: TextEncoding) -> Self {
+        Self {
+            digest,
+            encoding,
+            past_ascii: None,
+        }
+    }
+
+    /// Whether what is known is about `bytes`. Text with the shape of UTF-16 is
+    /// another matter unless it is the very same: ASCII text converted to it
+    /// gains zero bytes and none past ASCII.
+    fn is_about(&self, bytes: &[u8]) -> bool {
+        self.digest == sha256_bytes(bytes)
+            || self.past_ascii.is_some_and(|known| {
+                utf16_without_bom(bytes).is_none() && known == digest_past_ascii(bytes)
+            })
+    }
+}
+
+/// The SHA-256 of the bytes past ASCII in `bytes`, in the order they come.
+fn digest_past_ascii(bytes: &[u8]) -> Sha256Digest {
+    let mut hasher = Sha256::new();
+    let mut rest = bytes;
+    loop {
+        rest = &rest[Encoding::ascii_valid_up_to(rest)..];
+        if rest.is_empty() {
+            return hasher.finalize().into();
+        }
+        let run = rest.iter().position(u8::is_ascii).unwrap_or(rest.len());
+        hasher.update(&rest[..run]);
+        rest = &rest[run..];
     }
 }
 
@@ -495,37 +648,49 @@ fn is_text_character(character: char) -> bool {
 /// else chardetng's guess.
 #[must_use]
 pub fn detect(bytes: &[u8]) -> TextEncoding {
-    if let Some(declared) = declared(bytes) {
-        return declared;
+    match declared(bytes) {
+        Some(declared) => declared,
+        None if reads_as_utf8(bytes) => TextEncoding::utf8(),
+        None => guess(bytes),
     }
-    let valid_up_to = Encoding::utf8_valid_up_to(bytes);
-    if valid_up_to == bytes.len() {
-        return TextEncoding::utf8();
-    }
-    let sample = &bytes[..bytes.len().min(DETECTION_SAMPLE_BYTES)];
-    if reads_as_damaged_utf8(sample, valid_up_to.min(sample.len())) {
-        return TextEncoding::utf8();
-    }
+}
+
+/// chardetng's guess for bytes that are not UTF-8, from a sample that starts
+/// where they leave ASCII: a file whose start is ASCII says nothing there.
+fn guess(bytes: &[u8]) -> TextEncoding {
+    let start = Encoding::ascii_valid_up_to(bytes).saturating_sub(SAMPLE_LEAD_BYTES);
+    let rest = &bytes[start..];
+    let sample = &rest[..rest.len().min(DETECTION_SAMPLE_BYTES)];
     let mut detector = chardetng::EncodingDetector::new(chardetng::Iso2022JpDetection::Deny);
-    detector.feed(sample, sample.len() == bytes.len());
+    detector.feed(sample, sample.len() == rest.len());
     TextEncoding {
         encoding: detector.guess(None, chardetng::Utf8Detection::Deny),
         bom: false,
     }
 }
 
-/// Whether `sample`, which is UTF-8 up to `valid_up_to` and not at it, is a
+/// Whether `bytes` are UTF-8 text, whole or with some of its sequences damaged
+/// ([`reads_as_damaged_utf8`]).
+fn reads_as_utf8(bytes: &[u8]) -> bool {
+    let valid_up_to = Encoding::utf8_valid_up_to(bytes);
+    valid_up_to == bytes.len() || reads_as_damaged_utf8(bytes, valid_up_to)
+}
+
+/// Whether `bytes`, which are UTF-8 up to `valid_up_to` and not at it, are a
 /// UTF-8 file with damage rather than a file in another encoding: more of its
-/// sequences of two or more bytes are UTF-8 than are broken.
+/// sequences of two or more bytes are UTF-8 than are broken. The whole ones are
+/// counted from the start, and both in the [`DETECTION_SAMPLE_BYTES`] from the
+/// first broken one on.
 ///
 /// The accented letters of a legacy encoding are single high bytes, each a
 /// broken UTF-8 sequence, and they almost never fall into a whole one. A UTF-8
 /// file with one bad byte keeps the rest of its non-ASCII text whole.
-fn reads_as_damaged_utf8(sample: &[u8], valid_up_to: usize) -> bool {
+fn reads_as_damaged_utf8(bytes: &[u8], valid_up_to: usize) -> bool {
     let leads = |valid: &[u8]| valid.iter().filter(|byte| **byte >= 0xC0).count();
-    let mut sequences = leads(&sample[..valid_up_to]);
+    let (whole, damaged) = bytes.split_at(valid_up_to);
+    let mut sequences = leads(whole);
     let mut broken = 0usize;
-    let mut rest = &sample[valid_up_to..];
+    let mut rest = &damaged[..damaged.len().min(DETECTION_SAMPLE_BYTES)];
     loop {
         match std::str::from_utf8(rest) {
             Ok(valid) => {
@@ -556,9 +721,24 @@ fn reads_as_damaged_utf8(sample: &[u8], valid_up_to: usize) -> bool {
 /// strict read refuses it rather than showing it in a guessed encoding. The
 /// open reads through here, and so does every reader of a file Jotra has no
 /// row for ([`decode_file`]), so they all see the same text.
+///
+/// UTF-8 is validated once.
 #[must_use]
 pub fn decode_detected(bytes: &[u8]) -> DecodedText<'_> {
-    let encoding = detect(bytes);
+    let encoding = match declared(bytes) {
+        Some(declared) => declared,
+        None => match std::str::from_utf8(bytes) {
+            Ok(text) => {
+                return DecodedText {
+                    encoding: TextEncoding::utf8(),
+                    text: Cow::Borrowed(text),
+                    replaced: false,
+                }
+            }
+            Err(error) if reads_as_damaged_utf8(bytes, error.valid_up_to()) => TextEncoding::utf8(),
+            Err(_) => guess(bytes),
+        },
+    };
     match encoding.decode(bytes) {
         Ok(text) => DecodedText {
             encoding,
@@ -584,9 +764,16 @@ pub fn decode_detected(bytes: &[u8]) -> DecodedText<'_> {
 /// [`decode_detected`] for bytes the caller is done with: text that is
 /// already UTF-8 takes over their allocation rather than being copied, which
 /// for a file in the large tiers is the difference between holding it once
-/// and holding it twice.
+/// and holding it twice, and is validated once.
 #[must_use]
-pub fn decode_detected_owned(mut bytes: Vec<u8>) -> (TextEncoding, String) {
+pub fn decode_detected_owned(bytes: Vec<u8>) -> (TextEncoding, String) {
+    let mut bytes = match declared(&bytes) {
+        Some(_) => bytes,
+        None => match String::from_utf8(bytes) {
+            Ok(text) => return (TextEncoding::utf8(), text),
+            Err(error) => error.into_bytes(),
+        },
+    };
     let (encoding, decoded) = {
         let decoded = decode_detected(&bytes);
         let text = match decoded.text {
@@ -611,7 +798,23 @@ pub fn decode_detected_owned(mut bytes: Vec<u8>) -> (TextEncoding, String) {
 ///
 /// The one reader for text Jotra has no row for: the notes index the `jotra`
 /// verbs answer from, the MCP server's `read_note`, and text piped to `jotra`.
+/// A file a tab can have open is read through [`decode_file_in`].
 #[must_use]
 pub fn decode_file(bytes: &[u8]) -> Option<DecodedText<'_>> {
     (!crate::file_ops::is_binary_bytes(bytes)).then(|| decode_detected(bytes))
+}
+
+/// [`decode_file`] for a reader beside the tabs, of a file one of them can have
+/// open.
+///
+/// `tab` is the encoding the tab reads these bytes in, weighed against them
+/// already ([`TextEncoding::following_known`]). While they are text in it the
+/// reader sees what the tab shows, and what it writes back in
+/// [`DecodedText::encoding`] is read by the tab as it was written. Bytes that
+/// are not text in it, and a file no tab has open (`None`), are read as an open
+/// would read them.
+#[must_use]
+pub fn decode_file_in(bytes: &[u8], tab: Option<TextEncoding>) -> Option<DecodedText<'_>> {
+    tab.and_then(|encoding| encoding.decode_whole(bytes))
+        .or_else(|| decode_file(bytes))
 }

@@ -11,8 +11,11 @@ use jotra_core::buffer::document::{BufferDocument, BufferStatus};
 use jotra_core::hash::{comparison_digest_hex, sha256_bytes};
 use jotra_core::notes::guard::DiskState;
 use jotra_core::notes::line_ending::LineEnding;
-use jotra_core::text_encoding::TextEncoding;
-use jotra_storage::buffer_store::{read_note_file_state, BufferStore, RecoveredText};
+use jotra_core::text_encoding::{KnownEncoding, TextEncoding};
+use jotra_storage::buffer_store::{
+    read_disk_state, read_doc_text_as_it_is, read_note_file_state, BufferStore, EncodingEvidence,
+    RecoveredText,
+};
 use jotra_storage::database::connection::open_database;
 use jotra_storage::database::migrations::run_migrations;
 use jotra_storage::errors::StorageError;
@@ -311,4 +314,174 @@ fn a_hex_row_of_a_utf16_file_stays_a_hex_view_until_it_is_opened_again() {
 
     store.set_read_only("encoding-1", false).expect("record");
     assert!(!store.get("encoding-1").expect("row").read_only);
+}
+
+/// `模式` in GBK: four bytes that are two characters of UTF-8 as well.
+const GBK: &[u8] = b"\xc4\xa3\xca\xbd\n";
+
+fn gbk() -> TextEncoding {
+    TextEncoding::from_label("GBK").expect("known")
+}
+
+/// The note's text as its file holds it now, and the encoding it was read in.
+fn read_as_it_is(store: &BufferStore) -> (String, Option<TextEncoding>) {
+    let doc = store.get("encoding-1").expect("row");
+    let read = read_doc_text_as_it_is(&doc, store.encoding_evidence("encoding-1")).expect("reads");
+    (read.text, read.encoding)
+}
+
+#[test]
+fn a_file_converted_since_the_row_was_written_is_read_as_it_is() {
+    let (dir, store) = setup();
+    let path = open_note(&store, &dir, CP1252, Some(windows_1252()), LineEnding::CrLf);
+    std::fs::write(&path, "café, thé\n").expect("convert");
+
+    assert_eq!(
+        read_as_it_is(&store),
+        ("café, thé\n".to_string(), Some(TextEncoding::utf8()))
+    );
+    let on_the_row = store.read_text("encoding-1").expect("reads");
+    assert_eq!(
+        on_the_row.encoding,
+        Some(windows_1252()),
+        "a read by the row alone stays in the row's encoding"
+    );
+}
+
+#[test]
+fn a_file_the_row_still_describes_is_read_in_the_rows_encoding() {
+    let (dir, store) = setup();
+    let path = open_note(&store, &dir, GBK, Some(gbk()), LineEnding::Lf);
+    let read = read_disk_state(&path).expect("read").expect("a file");
+    store
+        .note_synced_from_disk("encoding-1", read)
+        .expect("record");
+    assert_eq!(read_as_it_is(&store), ("模式\n".to_string(), Some(gbk())));
+
+    // The same length, written after the row was.
+    std::fs::write(&path, GBK).expect("another program writes it");
+    std::fs::File::options()
+        .write(true)
+        .open(&path)
+        .and_then(|file| file.set_modified((Utc::now() + chrono::Duration::hours(1)).into()))
+        .expect("a later time");
+    assert_eq!(
+        read_as_it_is(&store),
+        ("ģʽ\n".to_string(), Some(TextEncoding::utf8()))
+    );
+}
+
+#[test]
+fn bytes_this_session_knows_the_encoding_of_are_read_in_it() {
+    let (dir, store) = setup();
+    let path = open_note(&store, &dir, CP1252, Some(gbk()), LineEnding::Lf);
+    std::fs::write(&path, GBK).expect("write");
+    assert_eq!(read_as_it_is(&store).1, Some(TextEncoding::utf8()));
+
+    store.remember_encoding("encoding-1", sha256_bytes(GBK), gbk());
+    assert_eq!(read_as_it_is(&store), ("模式\n".to_string(), Some(gbk())));
+
+    std::fs::write(&path, "模式\n").expect("another program converts it");
+    assert_eq!(
+        read_as_it_is(&store),
+        ("模式\n".to_string(), Some(TextEncoding::utf8())),
+        "what was known was about the bytes before"
+    );
+}
+
+#[test]
+fn an_edit_beside_characters_this_session_knows_is_read_in_their_encoding() {
+    let (dir, store) = setup();
+    let path = open_note(&store, &dir, GBK, Some(gbk()), LineEnding::Lf);
+    store.remember_known_encoding(
+        "encoding-1",
+        KnownEncoding::of(GBK, sha256_bytes(GBK), gbk()),
+    );
+
+    std::fs::write(&path, [GBK, b"width=2\n"].concat()).expect("another program edits it");
+    assert_eq!(
+        read_as_it_is(&store),
+        ("模式\nwidth=2\n".to_string(), Some(gbk()))
+    );
+
+    std::fs::write(&path, "模式\nwidth=2\n").expect("another program converts it");
+    assert_eq!(
+        read_as_it_is(&store),
+        ("模式\nwidth=2\n".to_string(), Some(TextEncoding::utf8()))
+    );
+}
+
+#[test]
+fn what_is_known_of_an_encoding_is_read_without_the_store() {
+    let (dir, store) = setup();
+    open_note(&store, &dir, GBK, Some(gbk()), LineEnding::Lf);
+    let record = store.encoding_record();
+    assert_eq!(record.evidence("encoding-1"), EncodingEvidence::Row);
+
+    store.remember_encoding("encoding-1", sha256_bytes(GBK), gbk());
+    let known = record.evidence("encoding-1");
+    assert_eq!(known, store.encoding_evidence("encoding-1"));
+    assert_eq!(known.encoding_since(gbk(), GBK), gbk());
+
+    store.delete("encoding-1").expect("delete");
+    assert_eq!(record.evidence("encoding-1"), EncodingEvidence::Row);
+}
+
+#[test]
+fn a_file_found_at_another_size_is_no_longer_the_one_the_row_describes() {
+    let (dir, store) = setup();
+    let path = open_note(&store, &dir, CP1252, Some(gbk()), LineEnding::Lf);
+    assert_eq!(store.encoding_evidence("encoding-1"), EncodingEvidence::Row);
+    store
+        .record_size("encoding-1", CP1252.len() as u64)
+        .expect("record");
+    assert_eq!(store.encoding_evidence("encoding-1"), EncodingEvidence::Row);
+
+    std::fs::write(&path, GBK).expect("another program writes it");
+    store
+        .record_size("encoding-1", GBK.len() as u64)
+        .expect("record");
+    assert_eq!(
+        store.encoding_evidence("encoding-1"),
+        EncodingEvidence::Resized
+    );
+    assert_eq!(read_as_it_is(&store).1, Some(TextEncoding::utf8()));
+
+    store.remember_encoding("encoding-1", sha256_bytes(GBK), gbk());
+    store.record_size("encoding-1", 1).expect("record");
+    assert!(
+        matches!(
+            store.encoding_evidence("encoding-1"),
+            EncodingEvidence::Bytes(_)
+        ),
+        "a size says less than bytes that are known"
+    );
+}
+
+#[test]
+fn a_deleted_note_leaves_nothing_known_of_its_encoding() {
+    let (dir, store) = setup();
+    open_note(&store, &dir, GBK, Some(gbk()), LineEnding::Lf);
+    store.remember_encoding("encoding-1", sha256_bytes(GBK), gbk());
+
+    store.delete("encoding-1").expect("delete");
+
+    assert_eq!(store.encoding_evidence("encoding-1"), EncodingEvidence::Row);
+}
+
+#[test]
+fn a_planned_write_names_its_bytes_and_the_encoding_they_are_in() {
+    let (dir, store) = setup();
+    open_note(&store, &dir, CP1252, Some(windows_1252()), LineEnding::CrLf);
+
+    let in_the_rows = store
+        .plan_source_write("encoding-1", "café\n")
+        .expect("plans");
+    assert_eq!(in_the_rows.encoding(), windows_1252());
+    assert_eq!(in_the_rows.bytes(), b"caf\xe9\r\n");
+    let in_utf8 = store
+        .plan_source_write_in("encoding-1", "café\n", TextEncoding::utf8())
+        .expect("plans");
+    assert_eq!(in_utf8.encoding(), TextEncoding::utf8());
+    assert_eq!(in_utf8.bytes(), "café\r\n".as_bytes());
 }
