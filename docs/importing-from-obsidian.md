@@ -21,7 +21,7 @@ install: switch on Connections, Tags and Graph under Settings, Apps.
 | `[[Note]]`, `[[Folder/Note]]` | Opens the file. A folder in front of the name picks between files that share it. |
 | `[[Note\|a label]]` | Opens the file, and the label is what the Connections list shows. |
 | `[[Note#Heading]]` | Opens the file at that heading. |
-| A name two files answer to | Both files are offered. Jotra never picks one for you. |
+| A name two files answer to | When two files share a name, the one in the fewest folders opens, then the one nearest the file the link is in. If they still tie, both are offered. |
 | Links pointing at a file | Connections lists them, with the sentence each link sits in. |
 | Frontmatter `key: value` and `key: [a, b]` | Properties, listed in Connections. |
 | A nested frontmatter map | Kept exactly as written and shown as text. |

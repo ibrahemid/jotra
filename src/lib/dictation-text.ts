@@ -1,12 +1,21 @@
 const WORD_CHAR = /[\p{L}\p{N}\p{M}]/u;
 /** Scripts written without spaces between words. */
 const UNSPACED = /[\p{scx=Han}\p{scx=Hiragana}\p{scx=Katakana}]/u;
-const CLOSING = new Set([
-  ".", ",", ";", ":", "!", "?", "،", "؛", "؟", "۔", ")", "]", "}", '"', "'", "”", "’", "»", "…", "%",
+/** What a clause or a sentence ends with. */
+const CLAUSE_ENDS = [".", ",", ";", ":", "!", "?", "…", "،", "؛", "؟", "۔"];
+/** The same in Chinese and Japanese, which set no space behind it. */
+const WIDE_CLAUSE_ENDS = ["，", "。", "、", "！", "？", "：", "；"];
+const CLOSING_QUOTES = ['"', "'", "”", "’", "»"];
+
+/** The marks that end a sentence, a part of one or a quotation, and so are no part of the address before them. */
+export const SENTENCE_MARKS: ReadonlySet<string> = new Set([
+  ...CLAUSE_ENDS,
+  ...WIDE_CLAUSE_ENDS,
+  ...CLOSING_QUOTES,
 ]);
-const NO_SPACE_BEFORE = new Set([
-  ",", ".", ";", ":", "!", "?", "،", "؛", "؟", "۔", ")", "…", "%", "，", "。", "、", "！", "？", "：", "；", "）",
-]);
+
+const CLOSING = new Set([...CLAUSE_ENDS, ...CLOSING_QUOTES, ")", "]", "}", "%"]);
+const NO_SPACE_BEFORE = new Set([...CLAUSE_ENDS, ...WIDE_CLAUSE_ENDS, ")", "）", "%"]);
 
 function lastChar(text: string): string {
   const chars = Array.from(text);

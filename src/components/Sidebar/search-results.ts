@@ -1,5 +1,6 @@
 import type { BufferDocument } from "../../types/buffer";
 import type { ContentHit, SearchHit, SnippetSegment } from "../../types/search";
+import { foldName } from "../../lib/fold-name";
 import { basename, joinPath } from "../../lib/path";
 
 export type SearchRowSource = "active" | "history" | "file" | "other";
@@ -30,7 +31,7 @@ export function buildSearchRows(
   active: readonly BufferDocument[],
   history: readonly BufferDocument[],
 ): SearchRow[] {
-  const q = query.toLowerCase().trim();
+  const q = foldName(query).trim();
   const sourceById = new Map<string, SearchRowSource>();
   for (const b of active) sourceById.set(b.id, "active");
   for (const b of history) if (!sourceById.has(b.id)) sourceById.set(b.id, "history");
@@ -52,7 +53,7 @@ export function buildSearchRows(
 
   const seen = new Set(hits.map((h) => h.buffer_id).filter(Boolean));
   for (const b of [...active, ...history]) {
-    if (seen.has(b.id) || !b.title.toLowerCase().includes(q)) continue;
+    if (seen.has(b.id) || !foldName(b.title).includes(q)) continue;
     seen.add(b.id);
     rows.push({
       id: b.id,
@@ -67,25 +68,43 @@ export function buildSearchRows(
   return rows;
 }
 
-// Splits `text` into matched / unmatched runs around case-insensitive
-// occurrences of the trimmed `query` string. Used for title-only rows the
-// backend never scored; FTS hits arrive pre-segmented from Rust.
+// Splits `text`, in NFC, into matched / unmatched runs around the trimmed
+// `query`, compared as names are. Used for title-only rows the backend never
+// scored; FTS hits arrive pre-segmented from Rust.
 export function highlightLiteral(text: string, query: string): SnippetSegment[] {
-  const needle = query.toLowerCase().trim();
-  if (!needle) return [{ text, matched: false }];
+  const shown = text.normalize("NFC");
+  const needle = foldName(query).trim();
+  if (!needle) return [{ text: shown, matched: false }];
 
-  const lower = text.toLowerCase();
+  const folded = foldName(shown);
+  const letters = foldedLetters(shown);
   const segments: SnippetSegment[] = [];
   let pos = 0;
-  let idx = lower.indexOf(needle, pos);
+  let idx = folded.indexOf(needle);
   while (idx !== -1) {
-    if (idx > pos) segments.push({ text: text.slice(pos, idx), matched: false });
-    segments.push({ text: text.slice(idx, idx + needle.length), matched: true });
-    pos = idx + needle.length;
-    idx = lower.indexOf(needle, pos);
+    const next = idx + needle.length;
+    const from = Math.max(pos, letters[idx].from);
+    const to = letters[next - 1].to;
+    if (from > pos) segments.push({ text: shown.slice(pos, from), matched: false });
+    if (to > from) segments.push({ text: shown.slice(from, to), matched: true });
+    pos = to;
+    idx = folded.indexOf(needle, next);
   }
-  if (pos < text.length) segments.push({ text: text.slice(pos), matched: false });
+  if (pos < shown.length) segments.push({ text: shown.slice(pos), matched: false });
   return segments;
+}
+
+const LETTER_WITH_MARKS = /.\p{M}*/gsu;
+
+// The letter of `shown`, with the marks on it, that each unit of its fold came
+// from. Offsets differ between the two: `İ` lowercases to two units.
+function foldedLetters(shown: string): { from: number; to: number }[] {
+  const letters: { from: number; to: number }[] = [];
+  for (const match of shown.matchAll(LETTER_WITH_MARKS)) {
+    const letter = { from: match.index, to: match.index + match[0].length };
+    for (let unit = foldName(match[0]).length; unit > 0; unit--) letters.push(letter);
+  }
+  return letters;
 }
 
 /** A match the text search found in the folder opened by hand. */

@@ -100,6 +100,11 @@ deliberate: the worst outcome of a miss is a file rendered as text in the
 editor, whereas the worst outcome of a link miss is another application
 launching, and it reuses `open_file`, which enforces its own limits.
 
+A destination that is only a `#name` opens nothing: it moves the caret to that
+heading of the same file. In Markdown a bare `www.` address gets `https://` and
+a bare e-mail address gets `mailto:` in the editor, so `classify_link` judges
+the full address.
+
 ## Decision 5: preview links get a shell-rendered confirmation
 
 The editor can trust its own click. The preview cannot, and no amount of

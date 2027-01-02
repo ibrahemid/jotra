@@ -26,7 +26,7 @@ What Jotra does, at the level of detail that answers "does it do X".
 - An image from a web address shows its host and a Load image button, and nothing is requested until you click it. Settings, Editor, Load web images loads them without the click, except one on this computer or the local network.
 - A heading folds its section from the arrow beside it, and `Cmd+Option+[` and `Cmd+Option+]` (`Ctrl+Shift+[` and `Ctrl+Shift+]` on Windows and Linux) fold and unfold at the cursor. A source file folds from the gutter beside its line numbers.
 - The Inline | Source switch in the status bar shows the raw Markdown instead. Settings, Editor, “Markdown opens in” sets which one a Markdown file opens in.
-- `[[Name]]` links another file by name, completes from the files in the folder, and opens on `Cmd+click` or `Enter`. `[[Name#Heading]]` opens at the heading. A name two files share asks which one is meant.
+- `[[Name]]` links another file by name, completes from the files in the folder, and opens on `Cmd+click` or `Enter`. `[[Name#Heading]]` opens at the heading. When two files share a name, the one in the fewest folders opens, then the nearest; a tie asks which one is meant.
 - `Cmd+B`, `Cmd+I`, `Cmd+Shift+X`, `Cmd+Shift+E` and `Cmd+K` format a selection. Settings, Editor, Markdown shortcuts turns them off.
 - A `.txt` file gets the plain editor, with no link completion.
 
@@ -61,7 +61,8 @@ What Jotra does, at the level of detail that answers "does it do X".
 
 ## Links in any file
 
-- `Cmd+click` (`Ctrl+click` on Windows and Linux) opens `http`, `https` and `mailto` links. Links are underlined only while the modifier is held.
+- `Cmd+click` (`Ctrl+click` on Windows and Linux) opens `http`, `https` and `mailto` links, and in a Markdown file a bare `www.` or e-mail address and a `[text][name]` link too. Links are underlined only while the modifier is held.
+- A link to a heading of the same file, such as `[Install](#install)`, goes to the heading.
 - A relative link such as `[spec](./docs/spec.md)` opens in Jotra when it resolves inside the folder.
 
 ## Window

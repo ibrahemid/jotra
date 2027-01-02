@@ -56,6 +56,7 @@ vi.mock("../../stores/global/window-registry", () => ({
 }));
 
 import { chatStore, chipLabel, chipRows, folderChipLabel } from "../../stores/global/chat";
+import { isAbsolutePath, proposalLabel } from "../../stores/global/chat/attachments";
 import type { ChatConversation, ChatProposal } from "../../services/tauri";
 
 const LAUNCH = "/notes/Ideas/Launch.md";
@@ -453,5 +454,20 @@ describe("what a chip states", () => {
 
     expect(await chatStore.addOpenNote()).toEqual({ ok: false, reason: "unsaved" });
     expect(chatStore.attachments()).toEqual([]);
+  });
+});
+
+describe("the path of a file outside the folder", () => {
+  it.each(["/Users/me/Plan.md", "C:\\notes\\Plan.md", "\\\\server\\share\\Plan.md"])(
+    "is known as whole, and read by its name: %s",
+    (path) => {
+      expect(isAbsolutePath(path)).toBe(true);
+      expect(proposalLabel(path)).toBe("Plan.md");
+    },
+  );
+
+  it("is told apart from a key of the folder", () => {
+    expect(isAbsolutePath("Ideas/Plan.md")).toBe(false);
+    expect(proposalLabel("Ideas/Plan.md")).toBe("Ideas/Plan.md");
   });
 });

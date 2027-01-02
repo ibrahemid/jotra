@@ -245,7 +245,7 @@ function scanSegment(line: BodyLine, offset: number, segment: string, out: RawLi
       const inner = segment.slice(index + 2, found);
       const end = found + 2;
       const target = parseWikilink(inner);
-      if (target.name) out.push(buildRawLink(line, offset, index, end, "wikilink", target));
+      if (target.name) out.push(buildRawLink(line, offset, [index, end], "wikilink", target, out[out.length - 1]));
       index = end;
       continue;
     }
@@ -257,7 +257,7 @@ function scanSegment(line: BodyLine, offset: number, segment: string, out: RawLi
     const [destEnd, [from, to]] = link;
     if (!isImage) {
       const target = parseNoteDestination(segment.slice(from, to));
-      if (target) out.push(buildRawLink(line, offset, index, destEnd, "markdown", target));
+      if (target) out.push(buildRawLink(line, offset, [index, destEnd], "markdown", target, out[out.length - 1]));
     }
     index = destEnd;
   }
@@ -266,10 +266,10 @@ function scanSegment(line: BodyLine, offset: number, segment: string, out: RawLi
 function buildRawLink(
   line: BodyLine,
   offset: number,
-  start: number,
-  end: number,
+  [start, end]: [number, number],
   kind: LinkKind,
   target: WikilinkTarget,
+  previous: RawLink | undefined,
 ): RawLink {
   const inLine = offset + start;
   return {
@@ -278,9 +278,15 @@ function buildRawLink(
     alias: target.alias,
     heading: target.heading,
     line: line.line,
-    col: countChars(line.raw.slice(0, inLine)),
+    col: countColumns(line, inLine, previous),
     range: [line.start + inLine, line.start + offset + end],
   };
+}
+
+/** links::column: characters before `at`, counted on from the link before it on the same line. */
+function countColumns(line: BodyLine, at: number, previous: RawLink | undefined): number {
+  if (previous?.line !== line.line) return countChars(line.raw.slice(0, at));
+  return previous.col + countChars(line.raw.slice(previous.range[0] - line.start, at));
 }
 
 /** links::markdown_link: the end of a `[label](dest)` at `open`, and its destination range. */
@@ -509,23 +515,21 @@ export function slugifyHeading(text: string): string {
   return out;
 }
 
-function disambiguate(slug: string, taken: Set<string>): string {
-  if (!taken.has(slug)) {
-    taken.add(slug);
-    return slug;
+function disambiguate(slug: string, taken: Map<string, number>): string {
+  let suffix = taken.get(slug) ?? 0;
+  let anchor = slug;
+  while (taken.has(anchor)) {
+    suffix += 1;
+    anchor = `${slug}-${suffix}`;
   }
-  for (let suffix = 1; ; suffix += 1) {
-    const candidate = `${slug}-${suffix}`;
-    if (!taken.has(candidate)) {
-      taken.add(candidate);
-      return candidate;
-    }
-  }
+  taken.set(slug, suffix);
+  if (!taken.has(anchor)) taken.set(anchor, 0);
+  return anchor;
 }
 
 /** facts::headings: every ATX heading in the body, with a unique anchor. */
 export function extractHeadings(text: string): Heading[] {
-  const taken = new Set<string>();
+  const taken = new Map<string, number>();
   const out: Heading[] = [];
   for (const line of listBodyLines(text)) {
     const trimmed = line.raw.trimStart();

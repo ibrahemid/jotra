@@ -11,7 +11,7 @@
 //! what was written, because a property the user can see in their editor and
 //! cannot see in Jotra is worse than an ugly one.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 
 use serde_json::Value;
 
@@ -521,7 +521,7 @@ fn repeats(body: &str) -> bool {
 /// A repeated heading text gets the GitHub disambiguator: the first keeps the
 /// bare slug, the second gets `-1`, the third `-2`.
 pub fn headings(text: &str) -> Vec<Heading> {
-    let mut taken = HashSet::new();
+    let mut taken = HashMap::new();
     let mut out = Vec::new();
     for line in body_lines(text) {
         let trimmed = line.raw.trim_start();

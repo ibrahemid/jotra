@@ -336,11 +336,14 @@ impl Conversation {
 
 /// The line an earlier proposal adds to its turn in a request.
 ///
+/// The file is written as the attached list writes it, so one request spells a
+/// file one way and a line break in a name does not split the line.
+///
 /// A file outside the notes folder is named by its folder and its own name,
 /// as its attachment was (ADR-031 rule 2.5, amended 2026-09-19), never by the
 /// absolute path its key holds.
 fn proposal_line(proposal: &StoredProposal) -> String {
-    let name = prompt_name(&proposal.path);
+    let name = write_path_attribute(&prompt_name(&proposal.path));
     let outcome = match proposal.status {
         ProposalStatus::Pending => "not decided",
         ProposalStatus::Applied => "applied",

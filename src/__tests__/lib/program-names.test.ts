@@ -15,8 +15,30 @@ describe("the name a program is shown by", () => {
     expect(displayProgramName("lm-studio")).toBe("LM Studio");
   });
 
+  it("keeps Claude Desktop's agent mode apart from its chat", () => {
+    for (const sent of [
+      "local-agent-mode-jotra",
+      "local-agent-mode-writ",
+      "local-agent-mode-My notes",
+    ]) {
+      expect(displayProgramName(sent)).toBe("Claude Desktop, agent mode");
+    }
+    expect(displayProgramName("claude-ai")).toBe("Claude Desktop");
+  });
+
   it("is the name exactly as sent for any other program", () => {
-    for (const sent of ["Zed", "Claude-Code", " claude-code", "cursor ", "", "Claude Code"]) {
+    for (const sent of [
+      "Zed",
+      "Claude-Code",
+      " claude-code",
+      "cursor ",
+      "",
+      "Claude Code",
+      "local-agent-mode",
+      "Local-agent-mode-jotra",
+      " local-agent-mode-jotra",
+      "my-local-agent-mode-jotra",
+    ]) {
       expect(displayProgramName(sent)).toBe(sent);
     }
   });

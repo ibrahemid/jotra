@@ -97,4 +97,12 @@ describe('docs and guide sentences checked against the app', () => {
       '- In Revert To, Compare with current text shows how a version differs from the file as it is now, and Undo, after a restore, puts back the text the restore replaced.',
     );
   });
+
+  it('says which of two files sharing a name a link opens, the same way everywhere', () => {
+    const texts = [read('docs', 'FEATURES.md'), read('docs', 'importing-from-obsidian.md'), page('guides', 'obsidian-vault-files.astro')];
+    for (const text of texts) {
+      expect(text).toContain('the one in the fewest folders opens, then the');
+      expect(text).not.toContain('never picks');
+    }
+  });
 });

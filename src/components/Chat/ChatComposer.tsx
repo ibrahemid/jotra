@@ -53,6 +53,31 @@ export function chipTitle(note: Attachment): string {
   return note.auto ? `From the tab in front: ${key}` : key;
 }
 
+/** A pick that was refused: the message it is missing from, why, and the file it
+ * named. A folder is refused as one, so its refusal names no file. */
+interface RefusedPick {
+  message: string;
+  reason: string;
+  file?: Attachment;
+}
+
+/** The file a picked row names, as its chip would carry it. */
+function pickedFile(row: Exclude<MentionRow, { kind: "folder" }>): Attachment {
+  if (row.kind === "tab") return { path: row.path, name: row.name, bytes: 0 };
+  const name = noteName(row.hit.path);
+  const key = row.hit.folder ? `${row.hit.folder}/${name}` : name;
+  return { path: row.hit.path, name, bytes: 0, key };
+}
+
+/** Why a file cannot be sent. Most of Rust's reasons name the file, so the
+ * whole path goes in front only where the name is missing or another chip on
+ * the row has it too. */
+function refusedLine(note: Attachment, reason: string, row: readonly Attachment[]): string {
+  const name = chipLabel(note);
+  const isShared = row.some((other) => other.path !== note.path && chipLabel(other) === name);
+  return reason.includes(name) && !isShared ? reason : `${noteKeyLabel(note)}: ${reason}`;
+}
+
 /** One note's chip: what it is, how big it is, and the way back out. */
 function NoteChip(props: { note: Attachment }) {
   return (
@@ -148,7 +173,9 @@ export default function ChatComposer(props: {
   const [mention, setMention] = createSignal<{ query: string; start: number } | null>(null);
   // Whether a lookup has answered since the list opened (CH-17).
   const [answered, setAnswered] = createSignal(false);
-  const [refusal, setRefusal] = createSignal<string | null>(null);
+  const [refused, setRefused] = createSignal<RefusedPick | null>(null);
+  // The picks whose files are still being read.
+  let reading: Promise<unknown> | null = null;
   let debounce: ReturnType<typeof setTimeout> | null = null;
 
   onCleanup(() => {
@@ -162,6 +189,35 @@ export default function ChatComposer(props: {
   const unreadable = createMemo(() =>
     chatStore.attachments().filter((note) => note.state === "unreadable"),
   );
+
+  /** Which message is in the field: the next one of this chat, or the turn being
+   * edited. The row is emptied for another chat, so the count of that tells two
+   * chats apart. */
+  const messageId = () => `${chatStore.attachGeneration()}/${chatStore.editing() ?? "next"}`;
+
+  /** Why the last pick is missing from the message in the field. A file the row
+   * holds after all is spoken for by its chip. */
+  const pickLine = (): string | null => {
+    const pick = refused();
+    if (pick === null || pick.message !== messageId()) return null;
+    if (pick.file === undefined) return pick.reason;
+    if (chatStore.isAttached(pick.file.path)) return null;
+    return refusedLine(pick.file, pick.reason, chatStore.attachments());
+  };
+
+  /** Everything the message goes without: the marked chips, the last pick, and
+   * the row as a whole. */
+  const refusals = createMemo(() => {
+    const row = chatStore.attachments();
+    const lines = [
+      ...unreadable().map((note) =>
+        refusedLine(note, note.reason ?? "This file could not be read.", row),
+      ),
+      pickLine(),
+      chatStore.attachRefusal(),
+    ];
+    return [...new Set(lines.filter((line) => line !== null))];
+  });
 
   function closeMention() {
     if (debounce !== null) {
@@ -201,9 +257,6 @@ export default function ChatComposer(props: {
 
   function onInput(event: InputEvent & { currentTarget: HTMLTextAreaElement }) {
     const el = event.currentTarget;
-    // A refusal answers the pick it was refused for, so the next thing typed
-    // takes it off the screen.
-    setRefusal(null);
     chatStore.setDraft(el.value);
     fit(el);
     const found = mentionQuery(el.value, el.selectionStart);
@@ -251,15 +304,67 @@ export default function ChatComposer(props: {
     input.setSelectionRange(found.start, found.start);
     fit(input);
     closeMention();
-    setRefusal(null);
-    if (row.kind === "folder") {
-      void chatStore.attachFolder(row.hit.folder).then((result) => {
-        if (!result.ok) setRefusal(result.reason);
-      });
-    } else {
-      void chatStore.attachByPath(row.kind === "tab" ? row.path : row.hit.path);
-    }
+    startPick(attachRow(row));
     input.focus();
+  }
+
+  /** Lets Send wait for a pick until its files have been read. */
+  function startPick(attaching: Promise<void>) {
+    const all = Promise.allSettled([reading, attaching]).then(() => {
+      if (reading === all) reading = null;
+    });
+    reading = all;
+  }
+
+  /** Attaches what a picked row names, or says why it was refused. */
+  async function attachRow(row: MentionRow) {
+    setRefused(null);
+    const message = messageId();
+    if (row.kind === "folder") {
+      const attached = await chatStore.attachFolder(row.hit.folder);
+      if (!attached.ok) keepReason({ message, reason: attached.reason });
+      return;
+    }
+    const file = pickedFile(row);
+    const attached = await chatStore.attachByPath(file.path);
+    if (!attached.ok) keepReason({ message, reason: attached.reason, file });
+  }
+
+  /** Attaches the note in front, or says why it was refused. */
+  async function attachOpenNote() {
+    setRefused(null);
+    const message = messageId();
+    const attached = await chatStore.addOpenNote();
+    if (attached.ok || attached.reason !== "refused") return;
+    const file = { path: attached.path, name: noteName(attached.path), bytes: 0 };
+    keepReason({ message, reason: attached.why, file });
+  }
+
+  /** Keeps what a pick was refused for. A file that is on the row all the same
+   * has its chip to say it. */
+  function keepReason(pick: RefusedPick) {
+    if (pick.file && chatStore.isAttached(pick.file.path)) return;
+    setRefused(pick);
+  }
+
+  /** Sends the message, and what a pick was refused for goes with it. A send that
+   * was stopped or not accepted leaves both.
+   *
+   * A file picked just before is in the message or stops it: nobody has read
+   * yet why it was refused. */
+  async function send() {
+    const said = refused();
+    if (reading !== null) {
+      await reading;
+      if (refused() !== said) return;
+    }
+    if ((await sendChatMessage()) && refused() === said) setRefused(null);
+  }
+
+  /** Leaves an edit, whose start replaced the message an earlier pick was for. */
+  function leaveEdit() {
+    setRefused(null);
+    chatStore.cancelEdit();
   }
 
   function onKeyDown(event: KeyboardEvent) {
@@ -294,7 +399,7 @@ export default function ChatComposer(props: {
     if (event.key === "Escape") {
       event.preventDefault();
       if (chatStore.editing() !== null) {
-        chatStore.cancelEdit();
+        leaveEdit();
         return;
       }
       if (busy()) {
@@ -306,7 +411,7 @@ export default function ChatComposer(props: {
     }
     if (event.key !== "Enter" || event.shiftKey) return;
     event.preventDefault();
-    void sendChatMessage();
+    void send();
   }
 
   return (
@@ -334,7 +439,7 @@ export default function ChatComposer(props: {
               class="chat-chip-add"
               disabled={props.openNote() === "unsaved"}
               aria-describedby={props.openNote() === "unsaved" ? ADD_REASON_ID : undefined}
-              onClick={() => void chatStore.addOpenNote()}
+              onClick={() => startPick(attachOpenNote())}
             >
               <Icon name="plus" size={12} />
               Add open file
@@ -349,21 +454,13 @@ export default function ChatComposer(props: {
         </p>
       </Show>
 
-      <For each={unreadable()}>
-        {(note) => (
+      <For each={refusals()}>
+        {(line) => (
           <p class="chat-composer-note" role="status">
-            {noteKeyLabel(note)}: {note.reason ?? "This file could not be read."}
+            {line}
           </p>
         )}
       </For>
-
-      <Show when={refusal() ?? chatStore.attachRefusal()}>
-        {(why) => (
-          <p class="chat-composer-note" role="status">
-            {why()}
-          </p>
-        )}
-      </Show>
 
       <div class="chat-composer-field">
         <Show when={isOpen()}>
@@ -402,7 +499,7 @@ export default function ChatComposer(props: {
       <div class="chat-composer-actions">
         <ChatConnectionControl />
         <Show when={chatStore.editing() !== null}>
-          <Button onClick={() => chatStore.cancelEdit()}>Cancel</Button>
+          <Button onClick={leaveEdit}>Cancel</Button>
         </Show>
         <Show
           when={busy()}
@@ -411,7 +508,7 @@ export default function ChatComposer(props: {
               <Button
                 variant="primary"
                 disabled={chatStore.draft().trim().length === 0 || unreadable().length > 0}
-                onClick={() => void sendChatMessage()}
+                onClick={() => void send()}
               >
                 Send
               </Button>

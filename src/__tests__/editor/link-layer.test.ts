@@ -2,9 +2,11 @@ import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { EditorState } from "@codemirror/state";
 import { EditorView, ViewPlugin, keymap } from "@codemirror/view";
 import { defaultKeymap } from "@codemirror/commands";
+import { syntaxTree } from "@codemirror/language";
 import { markdown, markdownLanguage } from "@codemirror/lang-markdown";
 import {
   findLinkTargets,
+  inlineLinkTargetAt,
   linkClickTarget,
   linkLayer,
   mergeLinkRanges,
@@ -144,6 +146,69 @@ describe("findLinkTargets", () => {
     expect(targets(state)).toEqual([]);
   });
 
+  // GitHub's Markdown links both without a scheme, and neither names a file.
+  it("gives a bare www. address and an e-mail address what they open", () => {
+    const state = markdownState("visit www.example.com or me@example.com");
+    expect(targets(state)).toEqual([
+      { from: 6, to: 21, kind: "url", target: "https://www.example.com" },
+      { from: 25, to: 39, kind: "url", target: "mailto:me@example.com" },
+    ]);
+  });
+
+  it("does not take the port of a www. address for a scheme", () => {
+    const state = markdownState("visit www.example.com:8080/a now");
+    expect(targets(state).map((r) => [r.kind, r.target])).toEqual([
+      ["url", "https://www.example.com:8080/a"],
+    ]);
+  });
+
+  it("gives an e-mail address in angle brackets its scheme", () => {
+    for (const address of ["me@example.com", "me@host1"]) {
+      const state = markdownState(`write to <${address}> now`);
+      expect(targets(state).map((r) => [textOf(state, r), r.kind, r.target])).toEqual([
+        [address, "url", `mailto:${address}`],
+      ]);
+    }
+  });
+
+  // The grammar takes each of these for an e-mail address, which ends in a letter.
+  it.each([
+    "bump react@18.2.0 to react@19.0.0",
+    "needs @astrojs/markdown-remark@5.1.0",
+    "pin pnpm@9.1.0-beta.2 today",
+    "ssh root@192.168.1.10 first",
+    "see [react@18.2.0] now",
+  ])("finds no address in %j", (line) => {
+    expect(targets(markdownState(line))).toEqual([]);
+  });
+
+  it("makes an e-mail address of nothing without an @", () => {
+    const state = markdownState("an odd <foo_bar:baz> here");
+    expect(targets(state).map((r) => [r.kind, r.target])).toEqual([["path", undefined]]);
+  });
+
+  it("links a bare address in the label of a link to where the link leads", () => {
+    const state = markdownState("[see www.example.com now](https://example.com/other)");
+    expect(targets(state).map((r) => destinationOf(state, r))).toEqual([
+      "https://example.com/other",
+      "https://example.com/other",
+    ]);
+  });
+
+  it("links a bare address between brackets that are no link", () => {
+    const state = markdownState("[see www.example.com now]");
+    expect(targets(state).map((r) => [textOf(state, r), r.target])).toEqual([
+      ["www.example.com", "https://www.example.com"],
+    ]);
+  });
+
+  it("keeps a destination written without a scheme a path", () => {
+    for (const doc of ["[site](www.example.com)", "[site]: www.example.com", "[me](me@example.com)"]) {
+      const kinds = targets(markdownState(doc)).map((r) => r.kind);
+      expect(new Set(kinds), doc).toEqual(new Set(["path"]));
+    }
+  });
+
   it("emits one range for a markdown link, not one per source", () => {
     const state = markdownState("[docs](https://example.com/docs)");
     const found = targets(state);
@@ -169,6 +234,46 @@ describe("trimUrlTail", () => {
 
   it("keeps a path that ends in a word character", () => {
     expect(trimUrlTail("https://a.example/x")).toBe("https://a.example/x");
+  });
+
+  // Counted again for each one dropped, this many would outlast the test.
+  it("drops every closing bracket nothing opened, however many there are", () => {
+    const tail = ")".repeat(200_000);
+    expect(trimUrlTail(`https://a.example/Foo_(bar)${tail}`)).toBe("https://a.example/Foo_(bar)");
+    expect(trimUrlTail(`https://a.example/x].)${tail}.`)).toBe("https://a.example/x");
+  });
+
+  it("drops the marks that end a sentence or a quotation in other scripts", () => {
+    for (const mark of ["،", "؛", "؟", "۔", "…", "’", "”", "»", "，", "。", "、", "！", "？", "：", "；", "）"]) {
+      expect(trimUrlTail(`https://example.com/page${mark}`), mark).toBe("https://example.com/page");
+    }
+    expect(trimUrlTail("https://example.com/page»؟!")).toBe("https://example.com/page");
+    expect(trimUrlTail("https://example.com/（a）")).toBe("https://example.com/（a）");
+  });
+});
+
+describe("an address at the end of a sentence in another script", () => {
+  const SENTENCES = [
+    "زر https://example.com/page، ثم عد",
+    "هل زرت https://example.com/page؟",
+    "قال «https://example.com/page»",
+    "请看 https://example.com/page。",
+  ];
+
+  it.each(SENTENCES)("ends before the mark in %j", (doc) => {
+    for (const state of [plainState(doc), markdownState(doc)]) {
+      expect(targets(state).map((r) => destinationOf(state, r))).toEqual(["https://example.com/page"]);
+    }
+  });
+
+  it("is whole where it is set apart from the text", () => {
+    const linked = markdownState("زر [الموقع](https://example.com/page،) الآن");
+    expect(targets(linked).map((r) => destinationOf(linked, r))).toEqual([
+      "https://example.com/page،",
+      "https://example.com/page،",
+    ]);
+    const enclosed = markdownState("زر <https://example.com/page،> الآن");
+    expect(targets(enclosed).map((r) => destinationOf(enclosed, r))).toEqual(["https://example.com/page،"]);
   });
 });
 
@@ -304,6 +409,80 @@ describe("findLinkTargets over wikilinks", () => {
   });
 });
 
+describe("findLinkTargets over reference links", () => {
+  const DEFINITIONS = [
+    "",
+    "",
+    "[home]: https://example.com/home",
+    "[spec]: <./docs/the spec.md>",
+    "[^1]: https://example.com/source",
+  ].join("\n");
+
+  /** The labels of `line` that lead somewhere, each with its kind and target. */
+  function labels(line: string): [string, string, string | undefined][] {
+    const state = markdownState(line + DEFINITIONS);
+    return findLinkTargets(state, 0, line.length).map((r) => [textOf(state, r), r.kind, r.target]);
+  }
+
+  it.each([
+    ["see [Text][home] now", "Text"],
+    ["see [Text][ HOME ] now", "Text"],
+    ["see [home][] now", "home"],
+    ["see [Home] now", "Home"],
+    ["see [www.example.com][home] now", "www.example.com"],
+    ["run `npm`[home] now", "home"],
+    ["run npm (`npm`[home])", "home"],
+    ["> see [home]", "home"],
+  ])("leads %j to the address the label is defined with", (line, label) => {
+    expect(labels(line)).toEqual([[label, "url", "https://example.com/home"]]);
+  });
+
+  it("leads a label defined with a file to the file", () => {
+    expect(labels("see [the spec][spec]")).toEqual([["the spec", "path", "./docs/the spec.md"]]);
+  });
+
+  it.each([
+    ["brackets nothing defines", "Fix [TODO] and a[i][j] today"],
+    ["a full reference nothing defines", "see [Text][gone]"],
+    ["an inline link with no address", "see [home]() now"],
+    ["a footnote", "said so[^1] today"],
+    ["code", "write `[home]` for it"],
+    ["an image", "![home][home]"],
+  ])("finds no link in %s", (_what, line) => {
+    expect(labels(line)).toEqual([]);
+  });
+
+  it("keeps a [[file]] link one where its name is defined too", () => {
+    const line = "see [[home]] now";
+    const state = markdownState(line + DEFINITIONS);
+    expect(labels(line)).toEqual([["home", "wikilink", undefined]]);
+    expect(inlineLinkTargetAt(state, line.indexOf("home") + 1)).toBeNull();
+  });
+
+  it("leaves an example in a Markdown code block alone", () => {
+    const doc = `\`\`\`md\nsee [Text][home] and [home]\n\`\`\`${DEFINITIONS}`;
+    const state = EditorState.create({
+      doc,
+      extensions: [
+        markdown({
+          base: markdownLanguage,
+          codeLanguages: () => markdownLanguage,
+        }),
+      ],
+    });
+    const at = doc.indexOf("Text");
+    // The example is read as Markdown, or the test would say nothing.
+    expect(syntaxTree(state).resolveInner(at, 1).name).toBe("Link");
+    expect(findLinkTargets(state, 0, at)).toEqual([]);
+    expect(inlineLinkTargetAt(state, at)).toBeNull();
+  });
+
+  it("leaves a list in front matter alone", () => {
+    const state = markdownState(`---\ntags: [home]\n---\n\ntext${DEFINITIONS}`);
+    expect(findLinkTargets(state, 0, 18)).toEqual([]);
+  });
+});
+
 // ─── Wiring, on a mounted view ─────────────────────────────────────────────
 
 describe("linkLayer", () => {
@@ -407,6 +586,26 @@ describe("linkLayer", () => {
     expect(deps.openUrl).toHaveBeenCalledTimes(1);
   });
 
+  // In a line of both directions a point can resolve beside the word drawn there.
+  it("opens the link that is pressed where the point resolves beside it", () => {
+    mount("اقرأ [one](https://example.com/1) ثم [two](https://example.com/2)", [
+      markdown({ base: markdownLanguage }),
+    ]);
+    const links = [...view.dom.querySelectorAll(".jotra-link")];
+    const two = links.find((link) => link.textContent === "two")!;
+    const at = view.state.doc.toString().indexOf("[one]");
+    view.posAtCoords = ((): number | null => at) as EditorView["posAtCoords"];
+    const press = new MouseEvent("mousedown", {
+      bubbles: true,
+      cancelable: true,
+      metaKey: IS_MAC,
+      ctrlKey: !IS_MAC,
+    });
+    two.dispatchEvent(press);
+    expect(deps.openUrl.mock.calls).toEqual([["https://example.com/2"]]);
+    expect(press.defaultPrevented).toBe(true);
+  });
+
   it("leaves the modifier click alone off a link", () => {
     mount("go to https://example.com/x now");
     clickAt(2, true);
@@ -436,6 +635,76 @@ describe("linkLayer", () => {
     clickAt(10, true);
     expect(deps.openWorkspaceFile).toHaveBeenCalledWith("./sub/notes.md");
     expect(deps.openUrl).not.toHaveBeenCalled();
+  });
+
+  it("opens a www. address and an e-mail address as addresses", () => {
+    mount("visit www.example.com or me@example.com", [markdown({ base: markdownLanguage })]);
+    clickAt(8, true);
+    clickAt(27, true);
+    expect(deps.openUrl.mock.calls).toEqual([["https://www.example.com"], ["mailto:me@example.com"]]);
+    expect(deps.openWorkspaceFile).not.toHaveBeenCalled();
+  });
+
+  it("opens nothing for a package named with its version", () => {
+    mount("bump react@18.2.0 today", [markdown({ base: markdownLanguage })]);
+    clickAt(8, true);
+    expect(deps.openUrl).not.toHaveBeenCalled();
+    expect(deps.openWorkspaceFile).not.toHaveBeenCalled();
+  });
+
+  it("opens the address a reference link is defined with", () => {
+    mount("[Text][home]\n\n[home]: https://example.com/home\n", [
+      markdown({ base: markdownLanguage }),
+    ]);
+    expect(view.dom.querySelector(".jotra-link")?.textContent).toBe("Text");
+    expect(clickAt(2, true).defaultPrevented).toBe(true);
+    expect(deps.openUrl).toHaveBeenCalledWith("https://example.com/home");
+  });
+
+  const caretLine = () => view.state.doc.lineAt(view.state.selection.main.head).text;
+
+  it.each([
+    ["of its own", "[Install](#install)"],
+    ["by reference", "[Install][i]\n\n[i]: #install"],
+  ])("goes to the heading a link names with an address %s", (_how, link) => {
+    mount(`top\n\n${link}\n\ntext\n\n## Install\n\ntext\n`, [markdown({ base: markdownLanguage })]);
+    expect(clickAt(7, true).defaultPrevented).toBe(true);
+    expect(caretLine()).toBe("## Install");
+    expect(view.state.selection.ranges).toHaveLength(1);
+    expect(view.hasFocus).toBe(true);
+    expect(deps.openWorkspaceFile).not.toHaveBeenCalled();
+  });
+
+  it("stays where it is for a heading the file does not have", () => {
+    mount("top\n\n[Install](#install)\n\n## Other\n", [markdown({ base: markdownLanguage })]);
+    expect(clickAt(7, true).defaultPrevented).toBe(true);
+    expect(view.state.selection.main.head).toBe(0);
+    expect(deps.openWorkspaceFile).not.toHaveBeenCalled();
+  });
+
+  // A file is parsed a little past what is on screen, and both stand at the end
+  // of many.
+  it("finds a definition and a heading the file is not parsed up to yet", () => {
+    const text = "A line of text.\n\n".repeat(600);
+    mount(`[Text][home] and [Install](#install)\n\n${text}## Install\n\n[home]: https://example.com/home\n`, [
+      markdown({ base: markdownLanguage }),
+    ]);
+    clickAt(2, true);
+    expect(deps.openUrl).toHaveBeenCalledWith("https://example.com/home");
+    clickAt(20, true);
+    expect(caretLine()).toBe("## Install");
+  });
+
+  it("does not parse a long file to its end for a [[file]] link or for no link", () => {
+    mount(`[[Plan]] and words\n\n${"A line of text.\n\n".repeat(600)}`, [
+      markdown({ base: markdownLanguage }),
+    ]);
+    const parsed = syntaxTree(view.state).length;
+    expect(parsed).toBeLessThan(view.state.doc.length);
+    clickAt(3, true);
+    clickAt(14, true);
+    expect(deps.openNoteLink).toHaveBeenCalledWith("Plan");
+    expect(syntaxTree(view.state).length).toBe(parsed);
   });
 
   it("routes a rejected scheme to the url dependency, which the policy refuses", () => {

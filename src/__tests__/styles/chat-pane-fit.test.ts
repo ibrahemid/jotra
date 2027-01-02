@@ -38,4 +38,11 @@ describe("the chat pane at a narrow width", () => {
     expect(field).toMatch(/max-height:\s*calc\(var\(--jotra-ui-md-lh\) \* 10/);
     expect(field).toMatch(/overflow-y:\s*auto/);
   });
+
+  it("gives a chip's remove button a 24px box without making the chip taller", () => {
+    const remove = block(".chat-chip-remove");
+    expect(remove).toMatch(/min-width:\s*24px/);
+    expect(remove).toMatch(/min-height:\s*24px/);
+    expect(remove).toMatch(/margin-block:\s*-4px/);
+  });
 });

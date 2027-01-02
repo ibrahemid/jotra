@@ -1,9 +1,10 @@
 //! The conversation document: what a chat file holds and how a turn changes it.
 
+use jotra_core::ai::providers::body_rules;
 use jotra_core::chat::{
-    AssistantReply, AttachmentRef, Conversation, DropReason, DroppedProposal, Proposal,
-    ProposalStatus, RequestIdentity, Role, StoredProposal, StoredTurn, CONVERSATION_SCHEMA_VERSION,
-    TITLE_MAX_CHARS,
+    build_request_body, system_prompt, AssistantReply, AttachedNote, AttachmentRef, Conversation,
+    DropReason, DroppedProposal, Proposal, ProposalStatus, Provider, RequestIdentity, Role,
+    StoredProposal, StoredTurn, CONVERSATION_SCHEMA_VERSION, TITLE_MAX_CHARS,
 };
 
 /// A conversation with nothing in it.
@@ -154,7 +155,7 @@ fn the_request_carries_roles_and_text_and_nothing_else() {
     assert_eq!(turns[0].content, "question");
     assert_eq!(turns[1].role, Role::Assistant);
     assert_eq!(
-        turns[1].content, "answer\n\n[Proposed a change to A.md; not decided.]",
+        turns[1].content, "answer\n\n[Proposed a change to \"A.md\"; not decided.]",
         "the stored reply has its proposal removed, so the request names it in a line"
     );
     assert!(
@@ -197,12 +198,12 @@ fn an_earlier_proposal_reaches_the_request_as_its_summary_and_outcome() {
     .request_turns();
     assert_eq!(
         turns[1].content,
-        "a\n\n[Proposed a change to Ideas/Launch.md: Fold the intros; applied.]"
+        "a\n\n[Proposed a change to \"Ideas/Launch.md\": Fold the intros; applied.]"
     );
     let refused = offered("A.md", "", ProposalStatus::Refused).request_turns();
     assert_eq!(
         refused[1].content,
-        "a\n\n[Proposed a change to A.md; not applied.]"
+        "a\n\n[Proposed a change to \"A.md\"; not applied.]"
     );
 }
 
@@ -217,9 +218,88 @@ fn an_earlier_proposal_for_a_file_outside_the_folder_names_only_its_folder_and_f
     .request_turns();
     assert_eq!(
         turns[1].content,
-        "a\n\n[Proposed a change to repo/README.md: tidy; discarded.]"
+        "a\n\n[Proposed a change to \"repo/README.md\": tidy; discarded.]"
     );
     assert!(!turns[1].content.contains("/Users/someone"));
+}
+
+#[test]
+fn an_earlier_proposal_writes_the_ampersand_in_a_name_as_a_reference() {
+    let turns = offered("R&D.md", "Fold the intros", ProposalStatus::Applied).request_turns();
+    assert_eq!(
+        turns[1].content,
+        "a\n\n[Proposed a change to \"R&amp;D.md\": Fold the intros; applied.]"
+    );
+}
+
+#[test]
+fn an_earlier_proposal_stays_on_one_line_when_its_name_holds_a_line_break() {
+    for (name, written) in [
+        ("two\nlines.md", "two&#10;lines.md"),
+        ("carriage\rreturn.md", "carriage&#13;return.md"),
+    ] {
+        let turns = offered(name, "tidy", ProposalStatus::Applied).request_turns();
+        assert_eq!(
+            turns[1].content,
+            format!("a\n\n[Proposed a change to \"{written}\": tidy; applied.]")
+        );
+    }
+}
+
+/// What the attached list of a request names its one note, quotes included,
+/// and the earlier reply that request carries.
+fn listed_name_and_earlier_reply(name: &str) -> (String, String) {
+    let context = [AttachedNote {
+        path: name.to_string(),
+        prompt_path: name.to_string(),
+        text: "Old.\n".to_string(),
+        before_hash: "abc".to_string(),
+    }];
+    let body = build_request_body(
+        Provider::OpenAiCompatible,
+        body_rules("localhost"),
+        "m",
+        &system_prompt(&context),
+        &offered(name, "tidy", ProposalStatus::Applied).request_turns(),
+        &context,
+    );
+    let message_holding = |marker: &str| {
+        body["messages"]
+            .as_array()
+            .expect("the request holds messages")
+            .iter()
+            .filter_map(|message| message["content"].as_str())
+            .find(|content| content.contains(marker))
+            .expect("the request holds that message")
+            .to_string()
+    };
+    let list = message_holding("<attached-notes");
+    let frame = list.lines().nth(1).expect("the note's frame line");
+    let listed = frame
+        .split_once("path=")
+        .and_then(|(_, value)| value.strip_suffix('>'))
+        .expect("the frame names the note")
+        .to_string();
+    (listed, message_holding("[Proposed a change to"))
+}
+
+#[test]
+fn an_earlier_proposal_spells_its_file_as_the_attached_list_does() {
+    for name in [
+        "Ideas/Launch.md",
+        "R&D.md",
+        "R&amp;D.md",
+        "Don't.md",
+        "Say \"hi\".md",
+        "a'b\"c.md",
+        "two\nlines.md",
+    ] {
+        let (listed, earlier) = listed_name_and_earlier_reply(name);
+        assert_eq!(
+            earlier,
+            format!("a\n\n[Proposed a change to {listed}: tidy; applied.]")
+        );
+    }
 }
 
 #[test]

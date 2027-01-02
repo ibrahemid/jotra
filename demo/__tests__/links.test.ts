@@ -31,6 +31,11 @@ describe("scanLinks", () => {
     expect(text.slice(...link.range)).toBe("[[Note]]");
   });
 
+  it("says the column of a link, however many stand before it on its line", () => {
+    const found = scanLinks("é[[a]] `[[code]]` 😀[[b]]\n[x](c.md) [[d]]\n");
+    expect(found.map((link) => [link.line, link.col])).toEqual([[1, 1], [1, 19], [2, 0], [2, 10]]);
+  });
+
   it("splits the alias and the heading off the target", () => {
     expect(scanLinks("[[Note|the label]]\n")[0]).toMatchObject({ target: "Note", alias: "the label" });
     expect(scanLinks("[[Note#Some Heading]]\n")[0]).toMatchObject({ target: "Note", heading: "Some Heading" });
@@ -235,5 +240,18 @@ describe("rewriteLinks", () => {
   it("names a note by its file name without a note extension", () => {
     expect(getNoteDisplayName("/n/Plan.md")).toBe("Plan");
     expect(getNoteDisplayName("/n/list.txt")).toBe("list.txt");
+  });
+});
+
+describe("the anchors of repeated headings", () => {
+  it("pass over a number an earlier heading holds", () => {
+    const text = ["notes-1", "notes", "notes", "notes-1", "notes"].map((name) => `# ${name}\n`).join("");
+    expect(extractHeadings(text).map((heading) => heading.slug)).toEqual([
+      "notes-1",
+      "notes",
+      "notes-2",
+      "notes-1-1",
+      "notes-3",
+    ]);
   });
 });

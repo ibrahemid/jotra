@@ -72,6 +72,8 @@ docs/importing-from-obsidian.md :text /`~\/\.writ`|\bran Writ\b/ -- kept: data f
 docs/integrations/claude-code.md :text /`(?:writ|writ\.exe|open_in_writ|mcp__writ__open_in_writ)`/ -- kept: command, MCP server name and tool
 docs/perf/toggle-latency-baseline.md :text /`~\/\.writ\/logs\/`|\bran Writ\b/ -- kept: log folder of earlier installs
 docs/threat-model.md :text /`writ:\/\/`/ -- kept: link scheme
+crates/jotra-core/src/activity.rs :text /local-agent-mode-writ/ -- kept: MCP server name of an earlier connection, in agent mode
+src/__tests__/lib/program-names.test.ts :text /local-agent-mode-writ/ -- kept: MCP server name of an earlier connection, in agent mode
 site/src/pages/press.astro :text /It was called Writ through version 1\.0\.1\./ -- former name
 site/src/pages/privacy.astro :text /<code>(?:~\/Writ|~\/\.writ|writ\.db)<\/code>|\bran Writ\b/ -- kept: folders and index of earlier installs
 site/src/pages/docs/cli.astro :text /<code>writ(?::\/\/)?<\/code>/ -- kept: command and link scheme

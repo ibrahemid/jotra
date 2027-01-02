@@ -13,7 +13,7 @@
 //! character offset inside that line. `byte_range` is a byte range into the
 //! whole text, so a caller holding the text can slice the link back out of it.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::OnceLock;
 
@@ -396,7 +396,15 @@ fn scan_segment(line: &BodyLine<'_>, offset: usize, segment: &str, out: &mut Vec
                     let end = index + 2 + found + 2;
                     let target = parse_wikilink(inner);
                     if !target.name.is_empty() {
-                        out.push(build(line, offset, index, end, LinkKind::Wikilink, target));
+                        let link = build(
+                            line,
+                            offset,
+                            index..end,
+                            LinkKind::Wikilink,
+                            target,
+                            out.last(),
+                        );
+                        out.push(link);
                     }
                     index = end;
                 }
@@ -411,31 +419,32 @@ fn scan_segment(line: &BodyLine<'_>, offset: usize, segment: &str, out: &mut Vec
         };
         if !is_image {
             if let Some(target) = note_destination(&segment[dest]) {
-                out.push(build(
+                let link = build(
                     line,
                     offset,
-                    index,
-                    dest_end,
+                    index..dest_end,
                     LinkKind::Markdown,
                     target,
-                ));
+                    out.last(),
+                );
+                out.push(link);
             }
         }
         index = dest_end;
     }
 }
 
-/// Builds a [`RawLink`] for the link occupying `start..end` of a segment that
-/// itself starts at `offset` inside `line`.
+/// Builds a [`RawLink`] for the link occupying `found` of a segment that itself
+/// starts at `offset` inside `line`. `previous` is the link found before it.
 fn build(
     line: &BodyLine<'_>,
     offset: usize,
-    start: usize,
-    end: usize,
+    found: Range<usize>,
     kind: LinkKind,
     target: WikilinkTarget,
+    previous: Option<&RawLink>,
 ) -> RawLink {
-    let in_line = offset + start;
+    let in_line = offset + found.start;
     let mut written = target.name.clone();
     if let Some(folder) = &target.folder {
         written = format!("{folder}/{written}");
@@ -446,9 +455,20 @@ fn build(
         alias: target.alias,
         heading: target.heading,
         line: line.line,
-        col: line.raw[..in_line].chars().count() as u32,
-        byte_range: line.start + in_line..line.start + offset + end,
+        col: column(line, in_line, previous),
+        byte_range: line.start + in_line..line.start + offset + found.end,
     }
+}
+
+/// Characters of `line` before `at`, counted on from the link found before it
+/// on the same line.
+fn column(line: &BodyLine<'_>, at: usize, previous: Option<&RawLink>) -> u32 {
+    let (from, col) = previous
+        .filter(|link| link.line == line.line)
+        .map_or((0, 0), |link| {
+            (link.byte_range.start - line.start, link.col)
+        });
+    col + line.raw[from..at].chars().count() as u32
 }
 
 /// The end offset of a `[label](dest)` starting at `open`, and the byte range
@@ -1027,18 +1047,19 @@ pub fn heading_slug(text: &str) -> String {
 
 /// Turns a run of slugs into the anchors a document actually has: the first of
 /// a repeated slug keeps it, the second gets `-1`, the third `-2`.
-pub(crate) fn disambiguate(slug: &str, taken: &mut HashSet<String>) -> String {
-    if taken.insert(slug.to_string()) {
-        return slug.to_string();
-    }
-    let mut suffix = 1u32;
-    loop {
-        let candidate = format!("{slug}-{suffix}");
-        if taken.insert(candidate.clone()) {
-            return candidate;
-        }
+///
+/// `taken` holds every anchor given so far, each with the last number tried
+/// after it, which is where its next repeat goes on.
+pub(crate) fn disambiguate(slug: &str, taken: &mut HashMap<String, u32>) -> String {
+    let mut suffix = taken.get(slug).copied().unwrap_or(0);
+    let mut anchor = slug.to_string();
+    while taken.contains_key(&anchor) {
         suffix += 1;
+        anchor = format!("{slug}-{suffix}");
     }
+    taken.insert(slug.to_string(), suffix);
+    taken.entry(anchor.clone()).or_insert(0);
+    anchor
 }
 
 #[cfg(test)]
@@ -1411,10 +1432,75 @@ mod tests {
 
     #[test]
     fn a_repeated_slug_gets_a_numeric_suffix_from_the_second_one() {
-        let mut taken = HashSet::new();
+        let mut taken = HashMap::new();
         assert_eq!(disambiguate("notes", &mut taken), "notes");
         assert_eq!(disambiguate("notes", &mut taken), "notes-1");
         assert_eq!(disambiguate("notes", &mut taken), "notes-2");
+    }
+
+    #[test]
+    fn a_number_an_earlier_heading_holds_is_passed_over() {
+        let mut taken = HashMap::new();
+        for (slug, anchor) in [
+            ("notes-1", "notes-1"),
+            ("notes", "notes"),
+            ("notes", "notes-2"),
+            ("notes-1", "notes-1-1"),
+            ("notes", "notes-3"),
+        ] {
+            assert_eq!(disambiguate(slug, &mut taken), anchor);
+        }
+    }
+
+    #[test]
+    fn a_link_says_its_column_however_many_stand_before_it() {
+        let links = scan("é[[a]] `[[code]]` 😀[[b]]\n[x](c.md) [[d]]\n");
+        let found: Vec<(u32, u32)> = links.iter().map(|link| (link.line, link.col)).collect();
+        assert_eq!(found, vec![(1, 1), (1, 19), (2, 0), (2, 10)]);
+    }
+
+    /// The quickest of three runs of `work`, so a pause in one does not count.
+    fn quickest(work: impl Fn()) -> std::time::Duration {
+        (0..3)
+            .map(|_| {
+                let started = std::time::Instant::now();
+                work();
+                started.elapsed()
+            })
+            .min()
+            .expect("three runs")
+    }
+
+    #[test]
+    fn links_on_one_line_and_repeated_headings_are_read_in_linear_time() {
+        // Counting a line from its start for every link, or trying a repeated
+        // heading's numbers from one each time, takes sixty-four times as long
+        // over eight times the text.
+        const SMALL: usize = 2_500;
+        const GROWTH: usize = 8;
+        const MOST_GROWTH: u32 = 24;
+        let links = |n: usize| {
+            let text = "[[1,2],[3,4]], ".repeat(n);
+            quickest(|| assert_eq!(scan(&text).len(), n))
+        };
+        let headings = |n: usize| {
+            quickest(|| {
+                let mut taken = HashMap::new();
+                let last = (0..n).map(|_| disambiguate("returns", &mut taken)).last();
+                assert_eq!(last, Some(format!("returns-{}", n - 1)));
+            })
+        };
+        for (what, time) in [
+            ("links", &links as &dyn Fn(usize) -> std::time::Duration),
+            ("headings", &headings),
+        ] {
+            let small = time(SMALL);
+            let large = time(SMALL * GROWTH);
+            assert!(
+                large < small * MOST_GROWTH,
+                "{what}: {small:?} grew to {large:?}"
+            );
+        }
     }
 
     #[test]

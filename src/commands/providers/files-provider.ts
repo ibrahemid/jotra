@@ -2,6 +2,7 @@ import { workspaceStore } from "../../stores/global/workspace";
 import { workspaceSearchStore } from "../../stores/global/workspace-search";
 import { notesStore } from "../../stores/global/notes";
 import { paletteSearch } from "../../stores/global/palette-search";
+import { foldName } from "../../lib/fold-name";
 import { basename, joinPath, pathKey } from "../../lib/path";
 import { bufferTargets, openTarget, type BufferTarget } from "./open-target";
 import type { FileHit } from "../../types/search";
@@ -16,11 +17,6 @@ export const FILES_DEBOUNCE_MS = 120;
 export interface FilesProviderOptions {
   order?: number;
   cap?: number;
-}
-
-/** NFC, then lowercased: how the file-name index compares names. */
-function foldName(text: string): string {
-  return text.normalize("NFC").toLowerCase();
 }
 
 function matchesBuffer(title: string, sourcePath: string | null, needle: string): boolean {
