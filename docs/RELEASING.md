@@ -341,9 +341,10 @@ job restores or saves an Actions cache: every release build starts cold.
 9. Six upgrade jobs install the previous release, then this build over it:
    `deb-upgrade`, `deb-desktop-upgrade` (the desktop integration through a deb
    update), `install-sh-upgrade`, `aur-upgrade` (`writ-bin` built from this
-   repository's PKGBUILD), `msi-upgrade` (default and custom install folder)
-   and `macos-upgrade` (the updater's swap over a user-owned app from the
-   previous `.app.tar.gz` and an admin-owned app from the previous `.pkg`).
+   repository's PKGBUILD), `msi-upgrade` (default and custom install folder,
+   then an uninstall) and `macos-upgrade` (the updater's swap over a user-owned
+   app from the previous `.app.tar.gz` and an admin-owned app from the previous
+   `.pkg`).
    `PREVIOUS_TAG` in each job names the release it installs first, and
    `.github/scripts/test_release_workflow.py` pins it.
    `.github/workflows/upgrade-checks.yml` runs the same six jobs on a manual

@@ -1,4 +1,4 @@
-"""Install the previous release's MSI, then the new MSI over it with msiexec.
+"""Install the previous release's MSI, then the new MSI over it with msiexec, then uninstall it.
 
 The release workflow runs this as an administrator on a disposable Windows
 runner:
@@ -7,16 +7,18 @@ runner:
         python .github/scripts/test_msi_upgrade_legacy.py
 
 MSI_UPGRADE_INSTALL_DIR installs the previous release into that folder instead
-of its default one. MSI_UPGRADE_LOG_DIR keeps the msiexec logs there.
-MSI_UPGRADE_REQUIRE_WINGET_CORRELATION=1 requires winget to list the install
-under the package id, which needs a published manifest that names the upgrade
-code. Without the first three variables the upgrade tests are skipped. Run as a
+of its default one. MSI_UPGRADE_LOG_DIR keeps the msiexec logs there. Without
+the first three variables the upgrade and uninstall tests are skipped. Run as a
 script, a skipped test fails the run.
 """
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
+import datetime
+import functools
+import io
 import json
 import ntpath
 import os
@@ -29,6 +31,7 @@ import tempfile
 import time
 import unittest
 from collections.abc import Callable
+from unittest import mock
 
 from check_process import ImmediateTextResult, ProcessDeadlineError, prepare_output_streams, run_bounded, start_process
 
@@ -45,12 +48,14 @@ STARTUP_APPROVED_KEY = r"Software\Microsoft\Windows\CurrentVersion\Explorer\Star
 MACHINE_ENVIRONMENT_KEY = r"System\CurrentControlSet\Control\Session Manager\Environment"
 USER_ENVIRONMENT_KEY = "Environment"
 CLASSES_KEY = r"Software\Classes"
+COMMAND_KEY = r"Software\Jotra\Command"
 PROTOCOLS = ("jotra", "writ")
 COMMANDS = ("jotra", "writ")
 LAUNCHER = "jotra-tauri.exe"
 LEGACY_LAUNCHER = "writ-tauri.exe"
 SHORTCUT = f"{PRODUCT}.lnk"
 LEGACY_SHORTCUT = f"{LEGACY_PRODUCT}.lnk"
+OPENED_PROGIDS = (f"{PRODUCT}.txt", f"{LEGACY_PRODUCT}.txt")
 WINGET_PACKAGE = "ibrahemid.Writ"
 SEEDED_APPROVAL = bytes([0x03, 0, 0, 0]) + (133_000_000_000_000_000).to_bytes(8, "little")
 FROM_VARIABLE = "MSI_UPGRADE_FROM"
@@ -59,14 +64,23 @@ VERSION_VARIABLE = "MSI_UPGRADE_VERSION"
 INSTALL_DIR_VARIABLE = "MSI_UPGRADE_INSTALL_DIR"
 LOG_DIR_VARIABLE = "MSI_UPGRADE_LOG_DIR"
 PROGIDS_VARIABLE = "MSI_UPGRADE_PROGIDS"
-WINGET_VARIABLE = "MSI_UPGRADE_REQUIRE_WINGET_CORRELATION"
+DATA_DIR_VARIABLE = "JOTRA_DATA_DIR"
 DEFAULT_PROGIDS = REPO_ROOT / "src-tauri/wix/legacy-progids.wxs"
 MSIEXEC_SUCCESS = {0, 3010}
 ERROR_NO_MORE_ITEMS = 259
+# MsiInstaller events: a feature check found a broken component (1001, 1004), and
+# Windows Installer reconfigured the product (1035).
+REPAIR_EVENTS = {1001, 1004, 1035}
+SEE_MASK_CLASSNAME = 0x1
+SEE_MASK_NOASYNC = 0x100
+SEE_MASK_FLAG_NO_UI = 0x400
+SW_SHOWNORMAL = 1
+OPEN_BY_PROGID = "import sys, test_msi_upgrade_legacy as checks; checks.open_by_progid(*sys.argv[1:])"
 LAUNCH_TIMEOUT = 90.0
 COMMAND_TIMEOUT = 120.0
 MSIEXEC_TIMEOUT = 300.0
 LEGACY_LAUNCHER_TIMEOUT = 60.0
+WINGET_TIMEOUT = 300.0
 STOP_TIMEOUT = 30.0
 OPEN_COMMAND = re.compile(r'"([^"]+)" "%1"')
 SEMVER_IDENTIFIER = r"(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*)"
@@ -99,6 +113,12 @@ class WingetRow:
     version: str
 
 
+@dataclasses.dataclass(frozen=True)
+class InstallerEvent:
+    number: int
+    message: str
+
+
 def get_msi_path(variable: str) -> pathlib.Path | None:
     value = os.environ.get(variable, "")
     if not value:
@@ -107,6 +127,25 @@ def get_msi_path(variable: str) -> pathlib.Path | None:
     if not path.is_file():
         raise MsiCheckError(f"{variable} names {value}, which is not a file")
     return path
+
+
+def require_upgrade_inputs() -> tuple[pathlib.Path, pathlib.Path, str]:
+    """The previous MSI, the new MSI and its version, or a skip where no upgrade can run."""
+    previous = get_msi_path(FROM_VARIABLE)
+    current = get_msi_path(TO_VARIABLE)
+    version = os.environ.get(VERSION_VARIABLE, "")
+    if previous is None or current is None or not version:
+        raise unittest.SkipTest(f"{FROM_VARIABLE}, {TO_VARIABLE} and {VERSION_VARIABLE} are not all set")
+    if sys.platform != "win32":
+        raise unittest.SkipTest("the MSI upgrade runs on Windows only")
+    return previous, current, version
+
+
+@functools.cache
+def get_log_dir() -> pathlib.Path:
+    folder = pathlib.Path(os.environ.get(LOG_DIR_VARIABLE) or tempfile.mkdtemp(prefix="msi-upgrade-"))
+    folder.mkdir(parents=True, exist_ok=True)
+    return folder
 
 
 def run_command(*args: str, env: dict[str, str] | None = None, timeout: float = COMMAND_TIMEOUT) -> subprocess.CompletedProcess[str]:
@@ -140,6 +179,14 @@ def normalize_dir(path: str) -> str:
 
 def parse_progid_extensions(text: str) -> list[str]:
     return re.findall(r'Key="Software\\Classes\\Writ\.([^"\\]+)"', text)
+
+
+def read_progid_extensions() -> list[str]:
+    fragment = pathlib.Path(os.environ.get(PROGIDS_VARIABLE) or DEFAULT_PROGIDS)
+    extensions = parse_progid_extensions(fragment.read_text())
+    if not extensions:
+        raise MsiCheckError(f"{fragment} lists no {LEGACY_PRODUCT}.<ext> ProgIds")
+    return extensions
 
 
 def open_command(install_dir: str) -> str:
@@ -199,6 +246,21 @@ def parse_winget_table(text: str) -> list[WingetRow]:
     return rows
 
 
+def get_winget_problem(rows: list[WingetRow]) -> str | None:
+    """Why the rows do not show one Jotra under the package id, or None when they do."""
+    products = [row for row in rows if row.name in (PRODUCT, LEGACY_PRODUCT)]
+    if [(row.name, row.package_id) for row in products] == [(PRODUCT, WINGET_PACKAGE)]:
+        return None
+    listed = ", ".join(f"{row.name} {row.version} as {row.package_id}" for row in products) or "no entry"
+    return f"winget lists {listed}; expected one {PRODUCT} as {WINGET_PACKAGE}"
+
+
+def parse_repair_events(text: str) -> list[InstallerEvent]:
+    """The broken checks and repairs among events given as one JSON object of Id and Message per line."""
+    rows = [json.loads(line) for line in text.split("\n") if line.strip()]
+    return [InstallerEvent(row["Id"], row["Message"] or "") for row in rows if row["Id"] in REPAIR_EVENTS]
+
+
 def parse_process_list(text: str) -> list[dict[str, object]]:
     if not text.strip():
         return []
@@ -230,6 +292,22 @@ def read_registry_value(root: str, key: str, name: str, view: int | None = None)
             return value
     except FileNotFoundError:
         return None
+
+
+def registry_key_exists(root: str, key: str) -> bool:
+    import winreg
+
+    try:
+        winreg.OpenKey(registry_root(root), key, 0, winreg.KEY_READ | winreg.KEY_WOW64_64KEY).Close()
+    except FileNotFoundError:
+        return False
+    return True
+
+
+def read_path_entries() -> list[str]:
+    machine = read_registry_value("HKLM", MACHINE_ENVIRONMENT_KEY, "Path") or ""
+    user = read_registry_value("HKCU", USER_ENVIRONMENT_KEY, "Path") or ""
+    return expand_path_entries(str(machine), str(user))
 
 
 def write_registry_value(root: str, key: str, name: str, kind: int, value: object) -> None:
@@ -284,17 +362,26 @@ def get_related_products(upgrade_code: str) -> list[str]:
         index += 1
 
 
-def install_msi(msi: pathlib.Path, log: pathlib.Path, install_dir: str | None = None) -> None:
-    command = f'msiexec /i "{msi}" /qn /norestart /l*v "{log}"'
-    if install_dir:
-        command += f' INSTALLDIR="{install_dir}"'
+def run_msiexec(action: str, log: pathlib.Path, properties: str = "") -> int:
+    command = f'msiexec {action} /qn /norestart /l*v "{log}"{properties}'
     try:
         result = run_bounded(command, timeout=MSIEXEC_TIMEOUT)
     except ProcessDeadlineError as error:
         raise MsiCheckError(f"{error}\nlog tail:\n{read_log_tail(log)}") from error
     if result.returncode not in MSIEXEC_SUCCESS:
         raise MsiCheckError(f"{command} exited {result.returncode}; log tail:\n{read_log_tail(log)}")
-    print(f"installed {msi.name} (msiexec exit {result.returncode}, log {log})", flush=True)
+    return result.returncode
+
+
+def install_msi(msi: pathlib.Path, log: pathlib.Path, install_dir: str | None = None) -> None:
+    properties = f' INSTALLDIR="{install_dir}"' if install_dir else ""
+    returncode = run_msiexec(f'/i "{msi}"', log, properties)
+    print(f"installed {msi.name} (msiexec exit {returncode}, log {log})", flush=True)
+
+
+def uninstall_msi(product_code: str, log: pathlib.Path) -> None:
+    returncode = run_msiexec(f"/x {product_code}", log)
+    print(f"uninstalled {product_code} (msiexec exit {returncode}, log {log})", flush=True)
 
 
 def list_processes(image: str) -> list[dict[str, object]]:
@@ -314,6 +401,88 @@ def stop_processes(image: str) -> None:
         remaining = list_processes(image)
     if remaining:
         raise MsiCheckError(f"{image} still runs {STOP_TIMEOUT:.0f}s after taskkill: {remaining}")
+
+
+def open_by_progid(document: str, progid: str) -> None:
+    """Opens the document as a file of that type, as Explorer does for a type's default app."""
+    import ctypes
+    from ctypes import wintypes
+
+    class ShellExecuteInfo(ctypes.Structure):
+        _fields_ = [
+            ("cbSize", wintypes.DWORD),
+            ("fMask", wintypes.ULONG),
+            ("hwnd", wintypes.HWND),
+            ("lpVerb", wintypes.LPCWSTR),
+            ("lpFile", wintypes.LPCWSTR),
+            ("lpParameters", wintypes.LPCWSTR),
+            ("lpDirectory", wintypes.LPCWSTR),
+            ("nShow", ctypes.c_int),
+            ("hInstApp", wintypes.HINSTANCE),
+            ("lpIDList", wintypes.LPVOID),
+            ("lpClass", wintypes.LPCWSTR),
+            ("hkeyClass", wintypes.HKEY),
+            ("dwHotKey", wintypes.DWORD),
+            ("hIcon", wintypes.HANDLE),
+            ("hProcess", wintypes.HANDLE),
+        ]
+
+    info = ShellExecuteInfo(
+        cbSize=ctypes.sizeof(ShellExecuteInfo),
+        fMask=SEE_MASK_CLASSNAME | SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI,
+        lpVerb="open",
+        lpFile=document,
+        nShow=SW_SHOWNORMAL,
+        lpClass=progid,
+    )
+    function = ctypes.WinDLL("shell32", use_last_error=True).ShellExecuteExW
+    function.argtypes = [ctypes.POINTER(ShellExecuteInfo)]
+    function.restype = wintypes.BOOL
+    if not function(ctypes.byref(info)):
+        raise MsiCheckError(f"ShellExecuteExW({document}) as {progid} failed with Windows error {ctypes.get_last_error()}")
+
+
+def open_document(document: pathlib.Path, progid: str, data_dir: pathlib.Path) -> None:
+    """Runs open_by_progid in a process of its own, since a repair it starts can wait on a dialog."""
+    result = run_bounded(
+        [sys.executable, "-c", OPEN_BY_PROGID, str(document), progid],
+        timeout=LAUNCH_TIMEOUT,
+        env={**os.environ, DATA_DIR_VARIABLE: str(data_dir)},
+        cwd=pathlib.Path(__file__).resolve().parent,
+    )
+    require_output(result)
+
+
+def wait_for_opened(document: pathlib.Path) -> list[dict[str, object]]:
+    """The running launchers whose command line names the document, empty when none shows up in time."""
+    deadline = time.monotonic() + LAUNCH_TIMEOUT
+    while True:
+        running = list_processes(LAUNCHER)
+        opened = [p for p in running if str(document).lower() in str(p.get("CommandLine") or "").lower()]
+        if opened or time.monotonic() >= deadline:
+            return opened
+        time.sleep(1)
+
+
+def read_repair_events(since: datetime.datetime) -> list[InstallerEvent]:
+    script = (
+        "$ErrorActionPreference = 'Stop'; $events = @(); "
+        "$since = [datetimeoffset]::Parse($env:EVENTS_SINCE, [cultureinfo]::InvariantCulture).LocalDateTime; "
+        "$filter = @{ LogName = 'Application'; ProviderName = 'MsiInstaller'; StartTime = $since }; "
+        "try { $events = @(Get-WinEvent -FilterHashtable $filter) } "
+        "catch { if ($_.FullyQualifiedErrorId -notlike 'NoMatchingEventsFound,*') { throw } }; "
+        "$events | ForEach-Object { $_ | Select-Object Id, Message | ConvertTo-Json -Compress }"
+    )
+    env = {**os.environ, "EVENTS_SINCE": since.isoformat()}
+    return parse_repair_events(require_output(run_command("powershell", "-NoProfile", "-Command", script, env=env)))
+
+
+def list_winget_rows(winget: str) -> list[WingetRow]:
+    result = run_command(
+        winget, "list", "--name", PRODUCT, "--accept-source-agreements", "--disable-interactivity", timeout=WINGET_TIMEOUT
+    )
+    print(f"winget list --name {PRODUCT} (exit {result.returncode}):\n{result.stdout}", flush=True)
+    return parse_winget_table(result.stdout)
 
 
 def read_shortcut_target(path: pathlib.Path) -> str:
@@ -418,6 +587,59 @@ class ParseTests(unittest.TestCase):
         self.assertEqual(len(SEEDED_APPROVAL), 12)
         self.assertEqual(SEEDED_APPROVAL[0], 0x03)
 
+    def test_winget_has_to_list_one_jotra_under_the_package_id(self) -> None:
+        arp = "ARP\\Machine\\X64\\{0A1B2C3D-0000-0000-0000-000000000000}"
+        listed = WingetRow("Jotra", "ibrahemid.Writ", "1.3.0")
+        self.assertIsNone(get_winget_problem([listed]))
+        self.assertIsNone(get_winget_problem([WingetRow("Jotra Viewer", "someone.Viewer", "2.0"), listed]))
+        cases = {
+            arp: [WingetRow("Jotra", arp, "1.3.0")],
+            "no entry": [],
+            "Writ 1.0.1": [listed, WingetRow("Writ", "ibrahemid.Writ", "1.0.1")],
+            "Writ 1.3.0": [WingetRow("Writ", "ibrahemid.Writ", "1.3.0")],
+        }
+        for named, rows in cases.items():
+            with self.subTest(rows=rows):
+                self.assertIn(named, get_winget_problem(rows) or "")
+
+    def test_the_event_reader_keeps_a_broken_key_path_and_a_repair(self) -> None:
+        broken = (
+            "Detection of product '{0F6AE339-C6D9-4251-8F71-B06C158DC816}', feature 'ShortcutsFeature', component "
+            "'{506C6D36-A18A-508D-A4D6-C9AFEC62C8B7}' failed.  The resource 'HKEY_CURRENT_USER\\Software\\Ibrahem ID"
+            "\\Jotra\\Desktop Shortcut' does not exist."
+        )
+        events = [(1033, "Windows Installer installed the product."), (1004, broken), (1001, None), (1035, "reconfigured")]
+        saved = "".join(json.dumps({"Id": number, "Message": message}) + "\r\n" for number, message in events)
+        self.assertEqual(
+            parse_repair_events(saved),
+            [InstallerEvent(1004, broken), InstallerEvent(1001, ""), InstallerEvent(1035, "reconfigured")],
+        )
+        self.assertEqual(parse_repair_events(""), [])
+
+    def test_a_product_is_removed_by_its_code_and_a_failure_shows_the_log(self) -> None:
+        code = "{0F6AE339-C6D9-4251-8F71-B06C158DC816}"
+        with tempfile.TemporaryDirectory() as folder:
+            log = pathlib.Path(folder, "uninstall.log")
+            command = f'msiexec /x {code} /qn /norestart /l*v "{log}"'
+            log.write_bytes("Action start 1:02:03: RemoveRegistryValues.\r\n".encode("utf-16"))
+            with (
+                mock.patch.object(sys.modules[__name__], "run_bounded") as run,
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                run.return_value = subprocess.CompletedProcess(command, 3010, "", "")
+                uninstall_msi(code, log)
+                run.assert_called_once_with(command, timeout=MSIEXEC_TIMEOUT)
+                run.return_value = subprocess.CompletedProcess(command, 1603, "", "")
+                with self.assertRaisesRegex(MsiCheckError, r"(?s)exited 1603.*RemoveRegistryValues"):
+                    uninstall_msi(code, log)
+                run.side_effect = ProcessDeadlineError("msiexec was still running after 300s")
+                with self.assertRaisesRegex(MsiCheckError, r"(?s)still running after 300s.*RemoveRegistryValues"):
+                    uninstall_msi(code, log)
+
+    def test_the_uninstall_comes_after_every_upgrade_check(self) -> None:
+        classes = [type(next(iter(tests))) for tests in build_suite()]
+        self.assertEqual(classes, [ParseTests, UpgradeTests, UninstallTests])
+
 
 class UpgradeTests(unittest.TestCase):
     version: str
@@ -428,19 +650,12 @@ class UpgradeTests(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls) -> None:
-        previous = get_msi_path(FROM_VARIABLE)
-        current = get_msi_path(TO_VARIABLE)
-        version = os.environ.get(VERSION_VARIABLE, "")
-        if previous is None or current is None or not version:
-            raise unittest.SkipTest(f"{FROM_VARIABLE}, {TO_VARIABLE} and {VERSION_VARIABLE} are not all set")
-        if sys.platform != "win32":
-            raise unittest.SkipTest("the MSI upgrade runs on Windows only")
+        previous, current, version = require_upgrade_inputs()
         import winreg
 
         cls.version = version
         cls.product_version = get_msi_product_version(version)
-        log_dir = pathlib.Path(os.environ.get(LOG_DIR_VARIABLE) or tempfile.mkdtemp(prefix="msi-upgrade-"))
-        log_dir.mkdir(parents=True, exist_ok=True)
+        log_dir = get_log_dir()
         requested = os.environ.get(INSTALL_DIR_VARIABLE, "") or None
 
         install_msi(previous, log_dir / "previous.log", requested)
@@ -493,9 +708,7 @@ class UpgradeTests(unittest.TestCase):
         self.assertFalse(default.exists(), f"the upgrade also created {default}")
 
     def test_both_commands_resolve_in_a_new_shell(self) -> None:
-        machine = read_registry_value("HKLM", MACHINE_ENVIRONMENT_KEY, "Path") or ""
-        user = read_registry_value("HKCU", USER_ENVIRONMENT_KEY, "Path") or ""
-        entries = expand_path_entries(str(machine), str(user))
+        entries = read_path_entries()
         self.assertIn(
             normalize_dir(self.install_dir),
             [normalize_dir(entry) for entry in entries],
@@ -514,6 +727,36 @@ class UpgradeTests(unittest.TestCase):
                 result = run_command("cmd", "/d", "/c", command, "--version", env=env)
                 self.assertEqual(result.returncode, 0, f"{command} --version: {result.stdout}{result.stderr}")
                 self.assertIn(self.version, result.stdout, f"{command} --version printed {result.stdout.strip()!r}")
+
+    def test_the_path_entry_is_there_once_with_a_machine_wide_key(self) -> None:
+        entries = [normalize_dir(entry) for entry in read_path_entries()]
+        self.assertEqual(entries.count(normalize_dir(self.install_dir)), 1, f"PATH after the upgrade: {entries}")
+        self.assertEqual(read_registry_value("HKLM", COMMAND_KEY, "OnPath"), 1)
+
+    def test_opening_a_file_by_type_starts_no_repair(self) -> None:
+        for progid in OPENED_PROGIDS:
+            with (
+                self.subTest(progid=progid),
+                tempfile.TemporaryDirectory(prefix="msi-upgrade-type-", ignore_cleanup_errors=True) as folder,
+            ):
+                root = pathlib.Path(get_long_path(folder))
+                document = root / f"opened as {progid}.txt"
+                document.write_text("check\n")
+                # A data folder of its own: a config these launches leave in the usual one
+                # would make the login item check's launch rewrite the login item.
+                data_dir = root / "data"
+                data_dir.mkdir()
+                since = datetime.datetime.now(datetime.timezone.utc)
+                try:
+                    open_document(document, progid, data_dir)
+                    opened = wait_for_opened(document)
+                finally:
+                    stop_processes(LAUNCHER)
+                    events = read_repair_events(since)
+                    messages = "\n".join(f"{event.number}: {event.message}" for event in events)
+                    print(f"Windows Installer events after opening a file as {progid}:\n{messages or 'none'}", flush=True)
+                self.assertEqual(events, [], f"opening a file as {progid} made Windows Installer report:\n{messages}")
+                self.assertTrue(opened, f"no {LAUNCHER} started with {document} within {LAUNCH_TIMEOUT:.0f}s")
 
     def test_the_start_menu_shortcut_carries_the_new_name(self) -> None:
         programs = get_start_menu_dir()
@@ -572,12 +815,9 @@ class UpgradeTests(unittest.TestCase):
                 )
 
     def test_the_legacy_progids_open_the_new_launcher(self) -> None:
-        fragment = pathlib.Path(os.environ.get(PROGIDS_VARIABLE) or DEFAULT_PROGIDS)
-        extensions = parse_progid_extensions(fragment.read_text())
-        self.assertTrue(extensions, f"{fragment} lists no Writ.<ext> ProgIds")
         expected = open_command(self.install_dir)
         wrong = {}
-        for extension in extensions:
+        for extension in read_progid_extensions():
             key = rf"{CLASSES_KEY}\Writ.{extension}\shell\open\command"
             command = read_registry_value("HKLM", key, "")
             if command != expected:
@@ -613,26 +853,70 @@ class UpgradeTests(unittest.TestCase):
     def test_winget_lists_one_entry(self) -> None:
         winget = shutil.which("winget")
         if winget is None:
-            print("winget is not on this runner; the winget listing is not checked", flush=True)
-            return
-        result = run_command(
-            winget, "list", "--name", PRODUCT, "--accept-source-agreements", "--disable-interactivity", timeout=300
+            self.fail("winget is not on this runner, so its listing cannot be checked")
+        problem = get_winget_problem(list_winget_rows(winget))
+        if problem:
+            print(f"{problem}; updating the winget sources and listing again", flush=True)
+            update = run_command(winget, "source", "update", "--disable-interactivity", timeout=WINGET_TIMEOUT)
+            print(f"winget source update (exit {update.returncode}):\n{update.stdout}{update.stderr}", flush=True)
+            problem = get_winget_problem(list_winget_rows(winget))
+        self.assertIsNone(problem, problem)
+
+
+class UninstallTests(unittest.TestCase):
+    """Uninstalls what UpgradeTests left installed."""
+
+    install_dir: str
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        require_upgrade_inputs()
+        install_dir = read_registry_value("HKCU", INSTALL_DIR_KEY, "InstallDir")
+        if not isinstance(install_dir, str) or not install_dir:
+            raise MsiCheckError(f"no InstallDir under HKCU\\{INSTALL_DIR_KEY} before the uninstall")
+        cls.install_dir = install_dir
+        products = get_related_products(UPGRADE_CODE)
+        if len(products) != 1:
+            raise MsiCheckError(f"expected one product under upgrade code {UPGRADE_CODE} to uninstall, found {products}")
+        uninstall_msi(products[0], get_log_dir() / "uninstall.log")
+
+    def test_no_legacy_progid_is_left(self) -> None:
+        keys = [rf"{CLASSES_KEY}\{LEGACY_PRODUCT}.{extension}" for extension in read_progid_extensions()]
+        left = [key for key in keys if registry_key_exists("HKLM", key)]
+        self.assertEqual(left, [], "ProgId keys still under HKLM after the uninstall")
+
+    def test_no_url_protocol_is_left(self) -> None:
+        keys = [rf"{CLASSES_KEY}\{protocol}" for protocol in PROTOCOLS]
+        left = [key for key in keys if registry_key_exists("HKLM", key)]
+        self.assertEqual(left, [], "protocol keys still under HKLM after the uninstall")
+
+    def test_apps_and_features_lists_no_entry(self) -> None:
+        self.assertEqual(list_uninstall_entries(), [], "Apps and Features entries after the uninstall")
+
+    def test_the_path_key_is_gone(self) -> None:
+        self.assertIsNone(read_registry_value("HKLM", COMMAND_KEY, "OnPath"))
+
+    def test_the_install_folder_is_off_the_path(self) -> None:
+        entries = read_path_entries()
+        self.assertNotIn(
+            normalize_dir(self.install_dir),
+            [normalize_dir(entry) for entry in entries],
+            f"PATH in the registry after the uninstall: {entries}",
         )
-        rows = parse_winget_table(result.stdout)
-        print(f"winget list --name {PRODUCT} (exit {result.returncode}):\n{result.stdout}", flush=True)
-        products = [row for row in rows if row.name in (PRODUCT, LEGACY_PRODUCT)]
-        self.assertEqual([row.name for row in products], [PRODUCT], f"winget rows: {rows}")
-        [row] = products
-        if os.environ.get(WINGET_VARIABLE) == "1":
-            self.assertEqual(row.package_id, WINGET_PACKAGE, f"winget lists the install as {row.package_id}")
-        else:
-            print(f"winget lists the install as {row.package_id}; {WINGET_VARIABLE} is not 1, so {WINGET_PACKAGE} is not required", flush=True)
+
+
+def load_tests(loader: unittest.TestLoader, tests: unittest.TestSuite, pattern: str | None) -> unittest.TestSuite:
+    """The classes in running order; by name, as they load otherwise, the uninstall would come before the upgrade."""
+    return unittest.TestSuite(loader.loadTestsFromTestCase(case) for case in (ParseTests, UpgradeTests, UninstallTests))
+
+
+def build_suite() -> unittest.TestSuite:
+    return unittest.TestLoader().loadTestsFromModule(sys.modules[__name__])
 
 
 def main() -> int:
     prepare_output_streams()
-    suite = unittest.defaultTestLoader.loadTestsFromModule(sys.modules[__name__])
-    result = unittest.TextTestRunner(verbosity=2, resultclass=ImmediateTextResult).run(suite)
+    result = unittest.TextTestRunner(verbosity=2, resultclass=ImmediateTextResult).run(build_suite())
     for test, reason in result.skipped:
         print(f"skipped {test}: {reason}", file=sys.stderr)
     return 0 if result.wasSuccessful() and not result.skipped else 1

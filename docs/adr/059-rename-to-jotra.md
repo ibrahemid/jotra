@@ -528,7 +528,10 @@ The Windows test runs in a VM from a 1.0.1 MSI, with a default and a custom inst
 - the Run value and `StartupApproved`;
 - both URL protocols;
 - `winget upgrade` correlation;
-- the launcher.
+- the launcher;
+- a file opened as `Jotra.txt` and as `Writ.txt`, with no Windows Installer repair;
+- an uninstall, which leaves no `Writ.<ext>` type, URL protocol, Apps and Features
+  entry or `PATH` entry.
 
 **Linux**
 - `xdg-mime query default text/markdown` on GNOME and KDE after a deb update.
