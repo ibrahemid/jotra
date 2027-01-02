@@ -46,7 +46,7 @@
   left: 0;
   bottom: 0;
   width: 4px;
-  z-index: var(--jotra-z-drag);
+  z-index: calc(var(--jotra-z-popover) - 1);
   cursor: col-resize;
   touch-action: none;
   background: transparent;

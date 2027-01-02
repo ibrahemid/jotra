@@ -90,6 +90,18 @@ describe("window lights stacking", () => {
   });
 });
 
+// A strip on a layer above the menus takes the pointer from the menu row under it.
+describe("resize strips stacking", () => {
+  it.each([
+    ["src/components/Sidebar/Sidebar.css", ".sidebar-resizer"],
+    ["src/components/Chat/ChatPane.css", ".chat-pane-resizer"],
+    ["src/components/RightPanel/RightPanel.css", ".right-panel-resizer"],
+  ])("puts the strip in %s right under the menus", (path, selector) => {
+    const css = readFileSync(resolve(process.cwd(), path), "utf8");
+    expect(block(css, selector)).toMatch(/z-index:\s*calc\(var\(--jotra-z-popover\) - 1\)/);
+  });
+});
+
 describe("toolbar compose label", () => {
   it("never wraps to a second line", () => {
     const compose = block(TOOLBAR_CSS, ".jotra-toolbar-compose");

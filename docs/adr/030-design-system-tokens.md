@@ -282,7 +282,7 @@ scale is seven named layers, and a component picks a layer rather than a number:
 | `--writ-z-palette` | 300 | The command palette sheet |
 | `--writ-z-modal` | 400 | Settings, dialogs, the theme editor |
 | `--writ-z-toast` | 500 | Toasts and the update banner |
-| `--writ-z-drag` | 600 | The drag image and the resize handle |
+| `--writ-z-drag` | 600 | The drag image |
 
 ### 4. The platform layer is a token overlay, not a fork
 
