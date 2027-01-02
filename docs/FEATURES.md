@@ -12,7 +12,7 @@ What Jotra does, at the level of detail that answers "does it do X".
 - Tabs, the file list and the palette show a name without its `.md` or `.txt`. Other extensions stay visible.
 - Autosave writes one second after the last keystroke, and at once when the window loses focus or hides. A save that would overwrite a newer version on disk is refused, and your text is written beside the file as a dated conflict copy.
 - When a file changes outside Jotra, a tab with no unsaved edits takes the new text in one undoable step. A tab with unsaved edits asks which side to keep.
-- Jotra keeps a version of a file in its folder when it is saved, for up to 30 days or 200 versions, outside that folder; a run of saves inside ten seconds is one version. A file over 2 MB is not versioned. File > Revert To puts one back and names who wrote each version: Jotra, a connected program, chat or the jotra command.
+- Jotra keeps a version of a file in its folder when it is saved, outside that folder, for up to 30 days after a newer version replaces it, and at most 200 per file; a run of saves inside ten seconds is one version. A file over 2 MB is not versioned. File > Revert To puts one back and names who wrote each version: Jotra, a connected program, chat or the jotra command.
 - In Revert To, Compare with current text shows how a version differs from the file as it is now, and Undo, after a restore, puts back the text the restore replaced.
 - Open tabs and unsaved text come back after a restart or a crash.
 - Binary files open as hex. Large files open with syntax colouring off.

@@ -23,10 +23,11 @@ mod prune;
 
 pub use prune::{prune_plan, PrunePlan, VersionFacts};
 
-/// How long an entry is kept before its age alone retires it.
+/// How long an entry is kept after the next newer entry of its note replaces
+/// it, before age alone retires it. A note's newest entry has no such limit.
 ///
-/// The public copy says "up to 30 days" rather than 30 days, because the two
-/// caps below can retire a younger entry (spec 470).
+/// The public copy says "up to 30 days after a newer version replaces it",
+/// because the two caps below can retire an entry sooner (spec 470).
 pub const RETENTION: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 
 /// How many entries one note keeps.

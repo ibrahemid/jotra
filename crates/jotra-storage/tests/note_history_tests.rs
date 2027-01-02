@@ -682,6 +682,46 @@ fn pruning_gives_back_the_disk_and_not_only_the_rows() {
 }
 
 #[test]
+fn a_text_saved_long_ago_is_kept_for_thirty_days_from_the_edit_that_replaced_it() {
+    let day = Duration::from_secs(24 * 60 * 60);
+    let fixture = Fixture::new();
+    let path = fixture.note("Launch.md", "saved long ago\n");
+    let key = fixture.key(&path);
+    fixture
+        .store
+        .capture(&key, b"saved long ago\n", at(1_000), &WriteOrigin::Editor)
+        .expect("the save long ago");
+
+    let edit = at(1_000) + 40 * day;
+    let replaced = fixture
+        .store
+        .capture_replaced(&key, b"saved long ago\n", edit - Duration::from_millis(1))
+        .expect("what the file held");
+    assert_eq!(
+        replaced,
+        Kept::Nothing,
+        "the store holds the text, so its entry keeps the date it had"
+    );
+    fixture
+        .store
+        .capture(&key, b"edited\n", edit, &WriteOrigin::Editor)
+        .expect("the edit");
+
+    fixture
+        .store
+        .prune(edit + Duration::from_secs(60))
+        .expect("prune");
+    assert!(
+        holds_text(&fixture, &key, b"saved long ago\n"),
+        "the text from before the edit is the one a person wants back"
+    );
+
+    fixture.store.prune(edit + 31 * day).expect("prune");
+    assert!(!holds_text(&fixture, &key, b"saved long ago\n"));
+    assert!(holds_text(&fixture, &key, b"edited\n"));
+}
+
+#[test]
 fn two_entries_holding_one_text_keep_it_until_both_are_gone() {
     let fixture = Fixture::new();
     let path = fixture.note("Launch.md", "one\n");

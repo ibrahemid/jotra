@@ -14,7 +14,8 @@ function VersionsRow() {
   return (
     <SettingsRow id="notes.versions">
       <span class="settings-notes-note" data-notes-retention>
-        Jotra keeps a version each time a file is saved, for up to 30 days or 200 versions.
+        Jotra keeps a version each time a file is saved, for up to 30 days after a newer version
+        replaces it, and at most 200 per file.
       </span>
     </SettingsRow>
   );
