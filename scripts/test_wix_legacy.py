@@ -36,10 +36,14 @@ UPGRADE_CODE = "ab97cc4d-eea3-53ee-90d8-3c2767967676"
 LEGACY_NAME = "Writ"
 LEGACY_LAUNCHER = "writ-tauri.exe"
 OLD_PATH_COMPONENT_ID = "WritCommandOnPath"
-OLD_PATH_COMPONENT_GUID = "E48693D8-AA17-4D27-9EAB-F2A34A39862D"
+# A component GUID keeps the key path it shipped with, so neither of these is used again.
+RETIRED_PATH_COMPONENT_GUIDS = (
+    "E48693D8-AA17-4D27-9EAB-F2A34A39862D",
+    "CED06BBB-8BF4-46A7-9C2F-1B72C3806767",
+)
 FRAGMENT_PATHS = ["wix/cli-path.wxs", "wix/legacy-install.wxs", "wix/legacy-progids.wxs"]
 COMPONENT_GUIDS = {
-    "JotraCommandOnPath": "CED06BBB-8BF4-46A7-9C2F-1B72C3806767",
+    "JotraCommandOnPath": "AAFE7692-0FA6-4BA4-AB22-335458265095",
     "LegacyShortcuts": "BADF7A83-7D05-4999-A072-D039570F8E37",
     "LegacyLauncher": "7E25E986-7C0A-439A-8477-CADA64838A09",
     "LegacyProgIds": "E808E13F-A233-4FE4-929B-FB5AA08886C0",
@@ -157,14 +161,15 @@ class WixFragmentTests(unittest.TestCase):
         for component_id, guid in found.items():
             with self.subTest(component=component_id):
                 self.assertRegex(guid, GUID_PATTERN)
-                self.assertNotEqual(guid.upper(), OLD_PATH_COMPONENT_GUID)
+                self.assertNotIn(guid.upper(), RETIRED_PATH_COMPONENT_GUIDS)
         self.assertEqual(GENERATOR.COMPONENT_GUID, COMPONENT_GUIDS[GENERATOR.COMPONENT_ID])
 
     def test_the_old_path_component_is_gone(self) -> None:
         for path in FRAGMENT_PATHS:
             text = (SRC_TAURI / path).read_text(encoding="utf-8")
             with self.subTest(path=path):
-                self.assertNotIn(OLD_PATH_COMPONENT_GUID.lower(), text.lower())
+                for guid in RETIRED_PATH_COMPONENT_GUIDS:
+                    self.assertNotIn(guid.lower(), text.lower())
                 self.assertNotIn(OLD_PATH_COMPONENT_ID, text)
                 self.assertNotIn(f"Software\\{LEGACY_NAME}\\Command", text)
 
@@ -172,7 +177,7 @@ class WixFragmentTests(unittest.TestCase):
         component = find_one(load_fragment("wix/cli-path.wxs"), "Component", Id="JotraCommandOnPath")
         self.assertEqual(component.get("Guid"), COMPONENT_GUIDS["JotraCommandOnPath"])
         key_path = find_one(component, "RegistryValue", KeyPath="yes")
-        self.assertEqual(key_path.get("Root"), "HKCU")
+        self.assertEqual(key_path.get("Root"), "HKLM")
         self.assertEqual(key_path.get("Key"), "Software\\Jotra\\Command")
         environment = find_one(component, "Environment", Name="PATH")
         self.assertEqual(environment.get("Value"), "[INSTALLDIR]")
