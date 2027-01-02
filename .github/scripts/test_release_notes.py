@@ -63,13 +63,27 @@ class ReleaseNotesRepoTest(unittest.TestCase):
     def setUp(self) -> None:
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        environment = mock.patch.dict(os.environ, ISOLATED_GIT_ENV)
+        # A hook or a gate can name another repository in GIT_DIR.
+        inherited = {name: value for name, value in os.environ.items() if not name.startswith("GIT_")}
+        environment = mock.patch.dict(os.environ, {**inherited, **ISOLATED_GIT_ENV}, clear=True)
         environment.start()
         self.addCleanup(environment.stop)
         self.repo = FixtureRepo(pathlib.Path(tmp.name))
 
     def notes(self, tag: str) -> str:
         return release_notes.release_notes(tag, "ibrahemid/jotra", self.repo.root)
+
+
+class FixtureRepoTests(unittest.TestCase):
+    def test_a_repository_the_environment_names_is_not_written_to(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            named = pathlib.Path(tmp) / "named.git"
+            with mock.patch.dict(os.environ, {"GIT_DIR": str(named)}):
+                case = ReleaseNotesRepoTest()
+                case.setUp()
+                self.addCleanup(case.doCleanups)
+                case.repo.commit("feat: first")
+            self.assertFalse(named.exists())
 
 
 class PreviousTagTests(ReleaseNotesRepoTest):
