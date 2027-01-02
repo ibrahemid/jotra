@@ -98,6 +98,12 @@
   background: var(--jotra-bg-hover);
 }
 
+/* The color input takes the focus and is invisible, so its row draws the ring. */
+.theme-editor-row:has(.theme-editor-picker:focus-visible) {
+  outline: var(--jotra-focus-outline, 2px solid var(--jotra-accent));
+  outline-offset: var(--jotra-focus-offset-inset, -2px);
+}
+
 .theme-editor-swatch {
   width: 18px;
   height: 18px;

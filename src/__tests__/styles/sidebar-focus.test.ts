@@ -90,6 +90,17 @@ describe("the focus ring in the chrome", () => {
     }
   });
 
+  // The color input fills its row at no opacity, so a ring of its own is never
+  // seen.
+  it("draws the theme editor's ring on the row that holds the focused color", () => {
+    const THEME = read("src/components/ThemeEditor/ThemeEditor.css");
+    expect(ruleBody(THEME, ".theme-editor-picker")).toMatch(/opacity:\s*0/);
+    const body = ruleBody(THEME, ".theme-editor-row:has(.theme-editor-picker:focus-visible)");
+    expect(body, "the row that holds the focused color is declared").toBeTruthy();
+    expect(body!).toMatch(/outline:\s*var\(--jotra-focus-outline[,)]/);
+    expect(body!).toMatch(/outline-offset:\s*var\(--jotra-focus-offset-inset[,)]/);
+  });
+
   it("keeps the background that stands in for the ring on a menu item", () => {
     expect(read("src/components/ContextMenu/ContextMenu.css")).toMatch(
       /\.context-menu-item:focus-visible\s*\{[^}]*background:\s*var\(--jotra-bg-hover\)/,
