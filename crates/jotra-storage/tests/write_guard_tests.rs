@@ -7,6 +7,7 @@ use jotra_core::buffer::document::{BufferDocument, BufferStatus};
 use jotra_core::file_ops::THRESHOLD_LARGE_BYTES;
 use jotra_core::hash::{sha256_bytes, sha256_hex};
 use jotra_core::notes::guard::{DiskState, SF_DATALESS};
+use jotra_storage::atomic::write_atomic;
 use jotra_storage::buffer_store::{read_disk_state, BufferStore, RecoveredText};
 use jotra_storage::database::connection::open_database;
 use jotra_storage::database::migrations::run_migrations;
@@ -358,6 +359,9 @@ fn a_file_with_the_longest_name_has_copies_beside_it_too() {
 
         let copy = write_conflict_copy(&path, "the other side", now, None).expect("a copy");
         assert_eq!(find_conflict_copy(&path, &[b"the other side"]), Some(copy));
+
+        write_atomic(&path, b"saved").expect("a save over it");
+        assert_eq!(std::fs::read(&path).unwrap(), b"saved");
     }
 }
 

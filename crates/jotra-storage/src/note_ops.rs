@@ -1330,7 +1330,10 @@ pub(crate) fn rename_no_replace(from: &Path, to: &Path) -> std::io::Result<()> {
             .chain(std::iter::once(0))
             .collect()
     };
-    let (from, to) = (wide(from), wide(to));
+    let (from, to) = (
+        wide(&crate::paths::for_a_direct_call(from)),
+        wide(&crate::paths::for_a_direct_call(to)),
+    );
     crate::atomic::retry_while_in_use(
         || {
             // SAFETY: both buffers are NUL-terminated UTF-16 that outlive the call.

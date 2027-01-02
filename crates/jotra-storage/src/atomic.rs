@@ -36,6 +36,8 @@ use tempfile::{Builder, NamedTempFile};
 use thiserror::Error;
 use tracing::{debug, warn};
 
+use crate::paths::for_a_direct_call;
+
 /// Why [`write_atomic`] would not replace the file it was aimed at.
 ///
 /// The refusals are separate from an I/O failure because they are answers
@@ -642,7 +644,9 @@ mod metadata {
 /// [`TEMP_FILE_PREFIX`], which [`jotra_core::workspace::is_ignored_name`]
 /// answers for.
 pub fn temp_sibling(dir: &Path) -> io::Result<NamedTempFile> {
-    Builder::new().prefix(TEMP_FILE_PREFIX).tempfile_in(dir)
+    Builder::new()
+        .prefix(TEMP_FILE_PREFIX)
+        .tempfile_in(for_a_direct_call(dir))
 }
 
 /// Writes `bytes` to `target` such that observers see either the old
@@ -747,7 +751,7 @@ fn new_temp_sibling(dir: &Path, private: bool) -> io::Result<NamedTempFile> {
     if private {
         return Builder::new()
             .prefix(TEMP_FILE_PREFIX)
-            .make_in(dir, owner_only::create_new);
+            .make_in(for_a_direct_call(dir), owner_only::create_new);
     }
     let _ = private;
     temp_sibling(dir)
@@ -996,7 +1000,7 @@ impl PreparedReplacement {
             #[cfg(unix)]
             dir,
         } = self;
-        match tmp.persist(target) {
+        match tmp.persist(for_a_direct_call(target)) {
             Ok(_) => Ok(PlacedReplacement {
                 #[cfg(unix)]
                 dir,
