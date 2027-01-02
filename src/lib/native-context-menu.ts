@@ -32,8 +32,10 @@ function fieldMenuItems(field: HTMLInputElement | HTMLTextAreaElement): MenuItem
   const selected = field.value.slice(start, end);
   const editable = !field.readOnly && !field.disabled;
 
-  /** Writes through the native setter so Solid's `onInput` binding sees it. */
+  /** Types over the selection: undo takes it back, and a field saved on leaving counts it. */
   function replaceSelection(text: string) {
+    field.focus();
+    if (document.execCommand?.("insertText", false, text)) return;
     const from = field.selectionStart ?? field.value.length;
     const to = field.selectionEnd ?? from;
     field.setRangeText(text, from, to, "end");

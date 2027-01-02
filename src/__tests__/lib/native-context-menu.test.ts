@@ -99,6 +99,51 @@ describe("native context menu suppression", () => {
     ]);
   });
 
+  it("pastes and cuts as typing does, so undo and a field saved on leaving count it", async () => {
+    // jsdom has no execCommand. This one types into the focused field as the
+    // engines do.
+    const typed: unknown[][] = [];
+    const execCommand = (...args: unknown[]): boolean => {
+      typed.push([...args, document.activeElement]);
+      return true;
+    };
+    Object.assign(document, { execCommand });
+    try {
+      dispose = installNativeContextMenuSuppressor();
+      mocks.readClipboardText.mockResolvedValueOnce("18");
+      const size = document.createElement("input");
+      size.type = "number";
+      size.value = "14";
+      document.body.append(size);
+      // WebKit throws here for a number field.
+      size.setRangeText = () => {
+        throw new DOMException("no selection", "InvalidStateError");
+      };
+      rightClick(size);
+      const pick = (label: string): void => {
+        const items = mocks.showContextMenu.mock.lastCall?.[2] as {
+          label: string;
+          action: () => void;
+        }[];
+        items.find((item) => item.label === label)?.action();
+      };
+      pick("Paste");
+      await vi.waitFor(() => expect(typed).toEqual([["insertText", false, "18", size]]));
+
+      const name = document.createElement("input");
+      name.type = "text";
+      name.value = "hello world";
+      document.body.append(name);
+      name.setSelectionRange(0, 5);
+      rightClick(name);
+      pick("Cut");
+      await vi.waitFor(() => expect(typed[1]).toEqual(["insertText", false, "", name]));
+      expect(mocks.writeClipboardText).toHaveBeenLastCalledWith("hello");
+    } finally {
+      Reflect.deleteProperty(document, "execCommand");
+    }
+  });
+
   it("omits cut and copy in a field with no selection", () => {
     dispose = installNativeContextMenuSuppressor();
     const input = document.createElement("input");
