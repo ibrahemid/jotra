@@ -1082,6 +1082,7 @@
   font-size: var(--jotra-ui-xs);
   line-height: var(--jotra-ui-xs-lh);
   color: var(--jotra-fg-muted);
+  overflow-wrap: anywhere;
 }
 
 /* What the connection still needs, between the conversation and the field. */

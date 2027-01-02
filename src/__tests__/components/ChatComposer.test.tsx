@@ -50,6 +50,7 @@ vi.mock("../../stores/global/chat", async () => {
       cancelEdit: mocks.cancelEdit,
       stop: mocks.stop,
       attachRefusal: () => mocks.attachRefusal,
+      attachGeneration: () => 0,
     },
   };
 });
@@ -107,7 +108,7 @@ beforeEach(() => {
   mocks.editingRead = null;
   mocks.setDraft.mockReset();
   mocks.detach.mockReset();
-  mocks.attachByPath.mockReset();
+  mocks.attachByPath.mockReset().mockResolvedValue({ ok: true });
   mocks.attachFolder.mockReset().mockResolvedValue({ ok: true, notes: 2 });
   mocks.detachFolder.mockReset();
   mocks.addOpenNote.mockReset().mockResolvedValue({ ok: true, path: "Launch.md" });
@@ -423,7 +424,7 @@ describe("the mention list", () => {
     );
   });
 
-  it("takes a refusal off the screen when the next word is typed", async () => {
+  it("keeps a refusal on the screen until the message is sent", async () => {
     mocks.folders.mockResolvedValue([{ folder: "Archive", notes: 30 }]);
     mocks.attachFolder.mockResolvedValue({ ok: false, reason: "Archive/Big.md is too large." });
     const view = mount();
@@ -439,7 +440,13 @@ describe("the mention list", () => {
     el.value = "see what";
     fireEvent.input(el);
 
-    expect(view.container.textContent).not.toContain("Archive/Big.md is too large.");
+    expect(view.container.textContent).toContain("Archive/Big.md is too large.");
+
+    mocks.send.mockResolvedValue(true);
+    fireEvent.keyDown(el, { key: "Enter" });
+    await waitFor(() =>
+      expect(view.container.textContent).not.toContain("Archive/Big.md is too large."),
+    );
   });
 
   it("an open tab outside the folder is offered by at", async () => {

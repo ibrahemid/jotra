@@ -177,38 +177,48 @@ export async function clearBlockersBeforeSending(
   return true;
 }
 
-/** Sends the draft after the blockers are cleared.
+/** Sends the draft after the blockers are cleared, and answers whether it went:
+ * a send that was stopped, or not accepted, leaves the words in the composer.
  *
  * The dialog is shown the sizes the files hold now, not the sizes the tabs
  * recorded when they read them, so the number a person agrees to is the number
  * that leaves the machine. The list is read once and handed to the send, so
  * the notes counted in the dialog are the notes the request carries. */
-export async function sendChatMessage() {
-  if (!chatStore.draft().trim()) return;
+export async function sendChatMessage(): Promise<boolean> {
+  if (!chatStore.draft().trim()) return false;
   const attachments = await chatStore.attachedOnDisk();
   chatStore.setAttachedList(attachments);
   const unreadable = attachments.find((note) => note.state === "unreadable");
   if (unreadable) {
     showToast(unreadable.reason ?? `${unreadable.name} could not be read.`, "error");
-    return;
+    return false;
   }
   // Every note reads on its own and the set is still refused: too many notes,
   // or too many bytes between them.
   const refused = chatStore.attachRefusal();
   if (refused) {
     showToast(refused, "error");
-    return;
+    return false;
   }
-  if (!(await clearBlockersBeforeSending(attachments))) return;
+  if (!(await clearBlockersBeforeSending(attachments))) return false;
+  const words = chatStore.draft().trim();
   await chatStore.send(attachments);
+  return chatStore.draft().trim() !== words;
 }
 
 /** Readies a question about a proposal the file has moved past: the file is
  * attached as it stands now, the composer holds the question unless it
  * already holds the person's own words, and the caret is in it. Nothing is
- * sent until the person sends it, through the same blockers as any message. */
+ * sent until the person sends it, through the same blockers as any message.
+ *
+ * A file that cannot be attached leaves nothing to ask about: a toast says
+ * why, and the composer stays as it was. */
 export async function askAgain(proposal: ChatProposal): Promise<void> {
-  await chatStore.attachByPath(proposal.path);
+  const attached = await chatStore.attachByPath(proposal.path);
+  if (!attached.ok) {
+    showToast(attached.reason, "error");
+    return;
+  }
   if (!chatStore.draft().trim()) {
     chatStore.setDraft(
       `${proposalLabel(proposal.path)} changed since your last proposal. Propose the change again against its current text.`,
