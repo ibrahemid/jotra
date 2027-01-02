@@ -46,16 +46,17 @@ panic = "unwind"
 # wry's macOS collect_paths() unwraps the propertyListForType read, which AppKit
 # returns as nil for some drag and trackpad gestures (Jotra #113). The panic
 # unwinds out of an Objective-C callback and aborts the app on drop. Upstream
-# wry still unwraps there as of 0.57.0. This pins a one-commit fork of
-# wry-v0.57.0, the minor tauri-runtime-wry 2.12 requires (^0.57), whose only
-# change is in src/wkwebview/drag_drop.rs: a nil or malformed filenames list
-# yields no paths instead of a panic.
-#   fork:   https://github.com/ibrahemid/wry/tree/fix/dragdrop-nil-pasteboard-0.57
-#   diff:   wry-v0.57.0..8462cabe0c17355ba3ceac9270bc6c161e4c1a1d
+# wry still unwraps there as of 0.58.3. This pins a two-commit fork of
+# wry-v0.58.3, the minor tauri-runtime-wry 2.13 requires (^0.58). In
+# src/wkwebview/drag_drop.rs a nil or malformed filenames list yields no paths
+# instead of a panic, and a drag that offers no files is left to the web view,
+# so text dragged into the editor arrives there.
+#   fork:   https://github.com/ibrahemid/wry/tree/fix/dragdrop-nil-pasteboard-0.58
+#   diff:   wry-v0.58.3..a5b0aade6e4a074bc1aa9c16242e0688f4e9c28d
 # Cargo drops a patch whose version no longer matches what tauri-runtime-wry
 # requires, with only a warning and a [[patch.unused]] lock entry. When a tauri
 # bump moves wry to another minor, rebase the fork onto that wry tag and re-pin;
 # the wry_resolves_to_the_nil_safe_fork test and CI's [[patch.unused]] check
 # fail until then. Delete this patch once a wry release reads the list nil-safe.
 [patch.crates-io]
-wry = { git = "https://github.com/ibrahemid/wry.git", rev = "8462cabe0c17355ba3ceac9270bc6c161e4c1a1d" }
+wry = { git = "https://github.com/ibrahemid/wry.git", rev = "a5b0aade6e4a074bc1aa9c16242e0688f4e9c28d" }

@@ -294,6 +294,15 @@ def read_registry_value(root: str, key: str, name: str, view: int | None = None)
         return None
 
 
+def read_install_dir() -> str | None:
+    """The install folder the MSI recorded: for every account, or for one account as MSIs before Tauri 2.13 do."""
+    for root in ("HKLM", "HKCU"):
+        recorded = read_registry_value(root, INSTALL_DIR_KEY, "InstallDir")
+        if isinstance(recorded, str) and recorded:
+            return recorded
+    return None
+
+
 def registry_key_exists(root: str, key: str) -> bool:
     import winreg
 
@@ -315,6 +324,20 @@ def write_registry_value(root: str, key: str, name: str, kind: int, value: objec
 
     with winreg.CreateKeyEx(registry_root(root), key, 0, winreg.KEY_SET_VALUE) as handle:
         winreg.SetValueEx(handle, name, 0, kind, value)
+
+
+def delete_registry_tree(root: str, key: str) -> None:
+    import winreg
+
+    access = winreg.KEY_READ | winreg.KEY_WRITE | winreg.KEY_WOW64_64KEY
+    try:
+        with winreg.OpenKey(registry_root(root), key, 0, access) as handle:
+            names = [winreg.EnumKey(handle, index) for index in range(winreg.QueryInfoKey(handle)[0])]
+    except FileNotFoundError:
+        return
+    for name in names:
+        delete_registry_tree(root, rf"{key}\{name}")
+    winreg.DeleteKeyEx(registry_root(root), key, winreg.KEY_WOW64_64KEY, 0)
 
 
 def list_uninstall_entries() -> list[UninstallEntry]:
@@ -616,6 +639,20 @@ class ParseTests(unittest.TestCase):
         )
         self.assertEqual(parse_repair_events(""), [])
 
+    def test_the_install_folder_recorded_for_every_account_comes_first(self) -> None:
+        folders = {"HKLM": r"C:\Program Files\Jotra", "HKCU": r"D:\Jotra"}
+        for roots, expected in (
+            (("HKLM", "HKCU"), folders["HKLM"]),
+            (("HKCU",), folders["HKCU"]),
+            ((), None),
+        ):
+            with (
+                self.subTest(roots=roots),
+                mock.patch.object(sys.modules[__name__], "read_registry_value") as read,
+            ):
+                read.side_effect = lambda root, key, name: folders[root] if root in roots else None
+                self.assertEqual(read_install_dir(), expected)
+
     def test_a_product_is_removed_by_its_code_and_a_failure_shows_the_log(self) -> None:
         code = "{0F6AE339-C6D9-4251-8F71-B06C158DC816}"
         with tempfile.TemporaryDirectory() as folder:
@@ -694,8 +731,8 @@ class UpgradeTests(unittest.TestCase):
         )
 
     def test_the_install_folder_is_kept(self) -> None:
-        recorded = read_registry_value("HKCU", INSTALL_DIR_KEY, "InstallDir")
-        self.assertIsInstance(recorded, str, f"HKCU\\{INSTALL_DIR_KEY} InstallDir: {recorded!r}")
+        recorded = read_install_dir()
+        self.assertIsInstance(recorded, str, f"no InstallDir under {INSTALL_DIR_KEY}")
         self.assertEqual(
             normalize_dir(str(recorded)),
             normalize_dir(self.install_dir),
@@ -734,6 +771,14 @@ class UpgradeTests(unittest.TestCase):
         self.assertEqual(read_registry_value("HKLM", COMMAND_KEY, "OnPath"), 1)
 
     def test_opening_a_file_by_type_starts_no_repair(self) -> None:
+        self.check_files_open_without_a_repair()
+
+    def test_opening_a_file_by_type_starts_no_repair_in_another_account(self) -> None:
+        # An account that did not install Jotra has none of the values the MSI writes for one account.
+        delete_registry_tree("HKCU", INSTALL_DIR_KEY)
+        self.check_files_open_without_a_repair()
+
+    def check_files_open_without_a_repair(self) -> None:
         for progid in OPENED_PROGIDS:
             with (
                 self.subTest(progid=progid),
@@ -871,9 +916,9 @@ class UninstallTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         require_upgrade_inputs()
-        install_dir = read_registry_value("HKCU", INSTALL_DIR_KEY, "InstallDir")
-        if not isinstance(install_dir, str) or not install_dir:
-            raise MsiCheckError(f"no InstallDir under HKCU\\{INSTALL_DIR_KEY} before the uninstall")
+        install_dir = read_install_dir()
+        if install_dir is None:
+            raise MsiCheckError(f"no InstallDir under {INSTALL_DIR_KEY} before the uninstall")
         cls.install_dir = install_dir
         products = get_related_products(UPGRADE_CODE)
         if len(products) != 1:
