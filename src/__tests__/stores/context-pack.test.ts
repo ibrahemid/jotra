@@ -11,6 +11,7 @@ const h = vi.hoisted(() => ({
   getNotesRoot: vi.fn(),
   writeClipboardText: vi.fn(),
   collectUnsavedContent: vi.fn(),
+  flushWithin: vi.fn(),
   activeTabs: [] as Array<{ id: string; source_path: string | null }>,
   activeTabId: null as string | null,
   toast: vi.fn(),
@@ -25,6 +26,7 @@ vi.mock("../../services/tauri", () => ({
 }));
 vi.mock("../../services/autosave", () => ({
   collectUnsavedContent: h.collectUnsavedContent,
+  flushWithin: h.flushWithin,
 }));
 vi.mock("../../stores/global/buffer-registry", () => ({
   bufferRegistry: { activeTabs: () => h.activeTabs },
@@ -60,6 +62,7 @@ beforeEach(() => {
     { tag: "draft", count: 1 },
   ]);
   h.collectUnsavedContent.mockReturnValue([]);
+  h.flushWithin.mockResolvedValue(undefined);
   h.writeClipboardText.mockResolvedValue(undefined);
   h.activeTabs = [
     { id: "plan", source_path: "/Users/me/Jotra/work/Plan.md" },
@@ -129,6 +132,44 @@ describe("the context pack", () => {
     s.chooseTag("draft");
     await vi.waitFor(() => expect(h.promptContextPack).toHaveBeenCalledTimes(4));
     expect(h.promptContextPack.mock.calls[3][0]).toEqual({ kind: "tag", tag: "draft" });
+  });
+
+  it("offers a tag typed a moment ago, which the index holds once the files were asked for", async () => {
+    h.promptContextPack.mockImplementation(async () => {
+      h.noteAllTags.mockResolvedValue([
+        { tag: "launch", count: 3 },
+        { tag: "urgent", count: 1 },
+      ]);
+      return pack(["work/Plan.md"]);
+    });
+    const s = store();
+    await s.open();
+
+    await vi.waitFor(() => expect(s.tags()).toEqual(["launch", "urgent"]));
+  });
+
+  it("offers the tags while the files are still being read", async () => {
+    h.promptContextPack.mockImplementation(() => new Promise(() => {}));
+    const s = store();
+    void s.open();
+
+    await vi.waitFor(() => expect(s.tags()).toEqual(["launch", "draft"]));
+    expect(s.busy()).toBe(true);
+  });
+
+  it("packs the first tag once the tags arrive, when Files tagged was chosen before", async () => {
+    let answerTags!: (value: Array<{ tag: string; count: number }>) => void;
+    h.noteAllTags.mockImplementationOnce(() => new Promise((r) => (answerTags = r)));
+    h.promptContextPack.mockImplementationOnce(() => new Promise(() => {}));
+    const s = store();
+    void s.open();
+    await vi.waitFor(() => expect(h.promptContextPack).toHaveBeenCalledTimes(1));
+
+    s.choose("tag");
+    answerTags([{ tag: "launch", count: 3 }]);
+
+    await vi.waitFor(() => expect(h.promptContextPack).toHaveBeenCalledTimes(2));
+    expect(h.promptContextPack.mock.calls[1][0]).toEqual({ kind: "tag", tag: "launch" });
   });
 
   it("keeps the answer of the last choice when an earlier one arrives late", async () => {

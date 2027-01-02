@@ -15,6 +15,7 @@ import {
   onAutosaveError,
   onAutosaveSuccess,
   flushAutosave,
+  flushWithin,
   hasPendingAutosave,
   saveNow,
   saveNowInPlace,
@@ -472,6 +473,42 @@ describe("autosave", () => {
       await flushAutosave();
       await flushAutosave("nobody");
       expect(mockedSave).not.toHaveBeenCalled();
+    });
+  });
+
+  describe("flushWithin", () => {
+    it("resolves once every pending save has answered, not at the deadline", async () => {
+      debouncedSave("buf-a", "a", 300);
+      debouncedSave("buf-b", "b", 300);
+
+      await flushWithin(1000);
+
+      expect(mockedSave).toHaveBeenCalledWith("buf-a", "a");
+      expect(mockedSave).toHaveBeenCalledWith("buf-b", "b");
+      expect(vi.getTimerCount()).toBe(0);
+    });
+
+    it("stops waiting at the deadline on a save that never answers", async () => {
+      mockedSave.mockImplementationOnce(() => new Promise(() => {}));
+      debouncedSave("buf-stalled", "typed", 300);
+      const resolved = vi.fn();
+      void flushWithin(1000).then(resolved);
+
+      await vi.advanceTimersByTimeAsync(999);
+      expect(resolved).not.toHaveBeenCalled();
+
+      await vi.advanceTimersByTimeAsync(1);
+      expect(resolved).toHaveBeenCalledOnce();
+      expect(collectUnsavedContent()).toEqual([{ id: "buf-stalled", content: "typed" }]);
+    });
+
+    it("resolves when a file refuses its save, with the text still held", async () => {
+      mockedSave.mockRejectedValueOnce(new Error("ERR_FILE_CHANGED_ON_DISK: /notes/a.md"));
+      debouncedSave("buf-refused", "typed", 300);
+
+      await expect(flushWithin(1000)).resolves.toBeUndefined();
+
+      expect(collectUnsavedContent()).toEqual([{ id: "buf-refused", content: "typed" }]);
     });
   });
 

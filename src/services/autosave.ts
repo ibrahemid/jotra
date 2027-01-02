@@ -641,6 +641,24 @@ export async function flushAutosave(bufferId?: string): Promise<SaveResult> {
   return mergeResults(results);
 }
 
+/**
+ * [`flushAutosave`] for a caller that goes on whether or not the text landed:
+ * resolves once every pending save has answered, or after `ms`, since a save
+ * to a share that stopped answering never does. Text that did not land is
+ * still in [`collectUnsavedContent`].
+ */
+export async function flushWithin(ms: number): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const deadline = new Promise<void>((resolve) => {
+    timer = setTimeout(resolve, ms);
+  });
+  try {
+    await Promise.race([flushAutosave().then(() => undefined, () => undefined), deadline]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 // Writes the buffer now whether or not an edit is pending: an explicit save is
 // a deterministic "it is on disk" action, so it must not fall through to a
 // no-op the way flushing an empty queue does. Reports through the same success

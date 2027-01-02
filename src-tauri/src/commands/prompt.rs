@@ -7,6 +7,7 @@ use jotra_storage::notes_index::NotesIndexStore;
 use tauri::{AppHandle, Runtime};
 
 use crate::commands::offload::{run_blocking, ERR_COMMAND_STOPPED};
+use crate::commands::pending_reindex::{reindex_pending_within, PENDING_REINDEX_LIMIT};
 
 /// Off the main thread: the estimate walks the whole document, which can be a
 /// file in the large tiers (EP-14).
@@ -28,12 +29,17 @@ pub fn prompt_fill_placeholders(text: String, values: HashMap<String, String>) -
 /// Several files as one prompt (a context pack): `source`'s files, with the
 /// text the open tabs in `live` hold in place of what their files hold. Off
 /// the main thread: it reads up to a hundred files.
+///
+/// The index names those files, so the notes saved in the last debounce window
+/// are reindexed first ([`reindex_pending_within`]): a link or a tag typed a
+/// moment ago brings its files.
 #[tauri::command]
 pub async fn prompt_context_pack<R: Runtime>(
     app: AppHandle<R>,
     source: PackSource,
     live: Vec<LiveText>,
 ) -> Result<ContextPack, String> {
+    reindex_pending_within(&app, PENDING_REINDEX_LIMIT).await;
     run_blocking(app, ERR_COMMAND_STOPPED, move |state| {
         prompt_context_pack_inner(&state.notes_index, &state.notes_root(), &source, &live)
     })
