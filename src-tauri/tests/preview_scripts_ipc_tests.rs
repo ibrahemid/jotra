@@ -12,6 +12,8 @@ mod app_state;
 
 use app_state::AppStateBuilder;
 use std::path::Path;
+use std::sync::{mpsc, Arc, PoisonError};
+use std::time::Duration;
 
 use chrono::Utc;
 use jotra_core::buffer::document::{BufferDocument, BufferStatus};
@@ -23,7 +25,9 @@ use jotra_tauri_lib::commands::preview::{
     CachedRender, InlineImageResult,
 };
 use jotra_tauri_lib::preview::csp::build_document_csp;
-use jotra_tauri_lib::preview::handler::{resolve_cached, RenderCache};
+use jotra_tauri_lib::preview::handler::{
+    resolve_cached, resolve_for_app, RenderCache, ResolvedResponse,
+};
 use jotra_tauri_lib::preview::renderers::HtmlRenderer;
 use jotra_tauri_lib::state::AppState;
 use tauri::Manager;
@@ -151,19 +155,23 @@ fn html_request() -> RenderRequest {
     }
 }
 
-/// The CSP the protocol handler serves a buffer's cached document under.
-fn served_csp(cache: &RenderCache, buffer_id: &str) -> String {
-    let resolved = resolve_cached(
-        &format!("jotra-preview://document/{buffer_id}?v=1"),
-        cache,
-        &|_: &Path| false,
-    );
+/// The CSP a document was answered under.
+fn csp_of(resolved: &ResolvedResponse) -> String {
     resolved
         .headers
         .iter()
         .find(|(name, _)| *name == "Content-Security-Policy")
         .map(|(_, value)| value.clone())
         .expect("the document response carries a CSP")
+}
+
+/// The CSP the protocol handler serves a buffer's cached document under.
+fn served_csp(cache: &RenderCache, buffer_id: &str) -> String {
+    csp_of(&resolve_cached(
+        &format!("jotra-preview://document/{buffer_id}?v=1"),
+        cache,
+        &|_: &Path| false,
+    ))
 }
 
 /// Whether a render answered that it cached the document with its scripts on.
@@ -277,6 +285,65 @@ fn the_preview_keeps_its_scripts_off_after_a_save_takes_the_poisoned_store_back(
         html_request()
     )));
     preview_set_scripts_inner(&state, "buf-1", false).expect("turning them off still works");
+}
+
+/// A document rendered before the panic, with no render since.
+#[test]
+fn a_document_already_rendered_loses_its_scripts_when_the_poisoned_store_is_taken_back() {
+    let dir = TempDir::new().expect("temp dir");
+    let state = state_with(&dir, "buf-1", None);
+    let cache = &state.preview_render_cache;
+    preview_set_scripts_inner(&state, "buf-1", true).expect("on");
+    assert!(rendered_with_scripts(render_into_cache(
+        &state,
+        "buf-1",
+        html_request()
+    )));
+    assert_eq!(served_csp(cache, "buf-1"), build_document_csp(true));
+    panic_while_holding_the_store(&state);
+
+    drop(state.lock_store());
+
+    assert_eq!(served_csp(cache, "buf-1"), build_document_csp(false));
+}
+
+/// The frame can load its document again before any command takes the store
+/// back, and while another thread holds it.
+#[test]
+fn a_frame_reloaded_before_the_store_is_taken_back_runs_no_scripts_and_waits_for_nobody() {
+    let dir = TempDir::new().expect("temp dir");
+    let state = Arc::new(state_with(&dir, "buf-1", None));
+    preview_set_scripts_inner(&state, "buf-1", true).expect("on");
+    assert!(rendered_with_scripts(render_into_cache(
+        &state,
+        "buf-1",
+        html_request()
+    )));
+    panic_while_holding_the_store(&state);
+
+    let held = state.store.lock().unwrap_or_else(PoisonError::into_inner);
+    let (answer, answered) = mpsc::channel();
+    let reloading = Arc::clone(&state);
+    std::thread::spawn(move || {
+        let served = resolve_for_app(
+            &reloading,
+            "jotra-preview://document/buf-1?v=1",
+            &|_: &Path| false,
+            &|| None,
+        );
+        let _ = answer.send(csp_of(&served));
+    });
+    let csp = answered
+        .recv_timeout(Duration::from_secs(30))
+        .expect("the reload waited for the store");
+    drop(held);
+
+    assert_eq!(csp, build_document_csp(false));
+    drop(state.lock_store());
+    assert_eq!(
+        served_csp(&state.preview_render_cache, "buf-1"),
+        build_document_csp(false)
+    );
 }
 
 #[test]

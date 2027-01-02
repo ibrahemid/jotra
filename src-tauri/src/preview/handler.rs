@@ -73,6 +73,16 @@ pub struct RenderedDoc {
     pub scripts_enabled: bool,
 }
 
+/// The rendered documents, and whether any of them may still run its own
+/// scripts. One lock holds both, so a request that finds the buffer store's
+/// poison cleared finds the scripts closed.
+#[derive(Default)]
+struct Documents {
+    rendered: HashMap<String, Arc<RenderedDoc>>,
+    /// Set by [`RenderCache::close_scripts`] and never cleared.
+    scripts_closed: bool,
+}
+
 /// Per-buffer cache of the most recently rendered document, and of the asset
 /// scope the note-asset route serves each buffer's images under.
 ///
@@ -90,7 +100,7 @@ pub struct RenderedDoc {
 /// served from the same scheme under the scope of each tab that asked.
 #[derive(Default)]
 pub struct RenderCache {
-    docs: Mutex<HashMap<String, Arc<RenderedDoc>>>,
+    docs: Mutex<Documents>,
     scopes: Mutex<HashMap<String, AssetScope>>,
     remote_images: Mutex<RemoteImageStore>,
     renders: KeyedQueue,
@@ -111,12 +121,14 @@ impl RenderCache {
                 .insert(buffer_id.clone(), scope.clone());
         }
         recover_poison(self.docs.lock(), "preview::render_cache::put")
+            .rendered
             .insert(buffer_id, Arc::new(doc));
     }
 
     /// Fetch the rendered document for `buffer_id`.
     pub fn get(&self, buffer_id: &str) -> Option<Arc<RenderedDoc>> {
         recover_poison(self.docs.lock(), "preview::render_cache::get")
+            .rendered
             .get(buffer_id)
             .cloned()
     }
@@ -208,7 +220,9 @@ impl RenderCache {
     /// forgotten, never after.
     pub fn release_buffer(&self, buffer_id: &str) {
         let _turn = self.renders.turn(buffer_id);
-        recover_poison(self.docs.lock(), "preview::render_cache::release_buffer").remove(buffer_id);
+        recover_poison(self.docs.lock(), "preview::render_cache::release_buffer")
+            .rendered
+            .remove(buffer_id);
         recover_poison(
             self.scopes.lock(),
             "preview::render_cache::release_buffer_scope",
@@ -220,17 +234,26 @@ impl RenderCache {
     /// Drop the cached document for `buffer_id` (on preview close). Its asset
     /// scope stays for the editor.
     pub fn evict(&self, buffer_id: &str) {
-        recover_poison(self.docs.lock(), "preview::render_cache::evict").remove(buffer_id);
+        recover_poison(self.docs.lock(), "preview::render_cache::evict")
+            .rendered
+            .remove(buffer_id);
     }
 
     /// Whether the cached document for `buffer_id` may run its own scripts.
     ///
-    /// Fails closed: a lock poisoned by a panic in another holder may hold a
+    /// Fails closed: off for every document once [`RenderCache::close_scripts`]
+    /// was called, and a lock poisoned by a panic in another holder may hold a
     /// document whose opt-in lapsed half-way, so it answers off rather than
     /// trust what the lock recovered (ADR-045).
     pub fn scripts_enabled(&self, buffer_id: &str) -> bool {
         match self.docs.lock() {
-            Ok(docs) => docs.get(buffer_id).is_some_and(|doc| doc.scripts_enabled),
+            Ok(docs) => {
+                !docs.scripts_closed
+                    && docs
+                        .rendered
+                        .get(buffer_id)
+                        .is_some_and(|doc| doc.scripts_enabled)
+            }
             Err(_) => {
                 error!(
                     location = "preview::render_cache::scripts_enabled",
@@ -247,10 +270,19 @@ impl RenderCache {
     pub fn turn_scripts_off(&self, buffer_id: &str) {
         if let Some(doc) =
             recover_poison(self.docs.lock(), "preview::render_cache::turn_scripts_off")
+                .rendered
                 .get_mut(buffer_id)
         {
             Arc::make_mut(doc).scripts_enabled = false;
         }
+    }
+
+    /// Serve every document with its scripts off from now on, whatever its
+    /// render recorded, until Jotra restarts: a panic was held through the
+    /// buffer store, and no opt-in is taken from it after that (ADR-045).
+    pub fn close_scripts(&self) {
+        recover_poison(self.docs.lock(), "preview::render_cache::close_scripts").scripts_closed =
+            true;
     }
 }
 
@@ -728,10 +760,9 @@ pub fn serve<R: Runtime>(
     let url = request.uri().to_string();
     tauri::async_runtime::spawn_blocking(move || {
         responder.respond(respond_contained(|| {
-            let state = app.state::<AppState>();
-            let resolved = resolve_cached_with(
+            let resolved = resolve_for_app(
+                &app.state::<AppState>(),
                 &url,
-                &state.preview_render_cache,
                 &jotra_storage::notes_index::is_dataless,
                 &|| mermaid_runtime::for_app(&app),
             );
@@ -752,10 +783,28 @@ pub fn respond_contained(
         .unwrap_or_else(|_| failure_response())
 }
 
-/// Resolve a request against the render cache, the way [`serve`] does: the
-/// document's scripts opt-in is the one its render carried, read from the
-/// buffer row when it rendered. Free of Tauri, so the engine probe serves
-/// documents through exactly this path.
+/// Resolve a request over the app's state, the way [`serve`] does.
+///
+/// A panic that left the buffer store poisoned closes every document's scripts
+/// here, when a frame reloads before a command has taken the store back
+/// ([`AppState::lock_store`]). The poison is read without the lock, so no
+/// request waits on whoever holds the store.
+pub fn resolve_for_app(
+    state: &AppState,
+    url: &str,
+    is_dataless: &dyn Fn(&Path) -> bool,
+    mermaid: MermaidReader<'_>,
+) -> ResolvedResponse {
+    if state.store.is_poisoned() {
+        state.preview_render_cache.close_scripts();
+    }
+    resolve_cached_with(url, &state.preview_render_cache, is_dataless, mermaid)
+}
+
+/// Resolve a request against the render cache, for a caller with no app: the
+/// tests and the engine probe, which serve documents through the handler's own
+/// path. The document's scripts opt-in is the one its render carried, read
+/// from the buffer row when it rendered.
 pub fn resolve_cached(
     url: &str,
     cache: &RenderCache,
@@ -1335,6 +1384,32 @@ mod tests {
         assert!(!cache.scripts_enabled("on"));
         assert_eq!(csp_of(&served), build_document_csp(false));
         assert_eq!(served.body.as_ref(), b"<p>on</p>");
+    }
+
+    #[test]
+    fn closed_scripts_stay_off_for_a_document_cached_before_or_after() {
+        let cache = RenderCache::new();
+        let with_scripts = || RenderedDoc {
+            html: "<p>on</p>".to_string(),
+            assets: None,
+            scripts_enabled: true,
+        };
+        cache.put("before", with_scripts());
+        assert!(cache.scripts_enabled("before"));
+
+        cache.close_scripts();
+        cache.put("after", with_scripts());
+
+        for id in ["before", "after"] {
+            let served = resolve_cached(
+                &format!("jotra-preview://document/{id}"),
+                &cache,
+                &|_: &Path| false,
+            );
+            assert_eq!(csp_of(&served), build_document_csp(false), "{id}");
+            assert_eq!(served.body.as_ref(), b"<p>on</p>", "{id}");
+            assert!(!cache.scripts_enabled(id), "{id}");
+        }
     }
 
     const MERMAID_ROUTE: &str = "jotra-preview://document/_assets/mermaid/mermaid.min.js";
