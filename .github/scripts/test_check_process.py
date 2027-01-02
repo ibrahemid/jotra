@@ -3,11 +3,14 @@ from __future__ import annotations
 import io
 import os
 import pathlib
+import subprocess
 import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 
+import check_process
 from check_process import ImmediateTextResult, ProcessDeadlineError, prepare_output_streams, run_bounded, start_process
 
 POSIX_ONLY = unittest.skipIf(sys.platform == "win32", "process groups are POSIX")
@@ -110,6 +113,28 @@ class StopProcessTreeTests(unittest.TestCase):
         started.process.wait(timeout=10)
         stdout, stderr = started.stop()
         self.assertEqual((stdout, stderr), ("one\ntwo\n", ""))
+
+
+@POSIX_ONLY
+class WindowsStopTests(unittest.TestCase):
+    """The Windows branch, run on a POSIX child with the platform and taskkill replaced."""
+
+    def test_a_taskkill_that_hangs_still_ends_the_process_and_reports_its_output(self) -> None:
+        marker = make_folder(self) / "child.pid"
+        taskkill = mock.Mock(side_effect=subprocess.TimeoutExpired("taskkill", check_process.TASKKILL_TIMEOUT))
+        with (
+            mock.patch.object(check_process.sys, "platform", "win32"),
+            mock.patch.object(check_process.subprocess, "run", taskkill),
+            self.assertRaises(ProcessDeadlineError) as raised,
+        ):
+            run_bounded(["sh", "-c", f'echo $$ > "{marker}"; echo before-the-wait; exec sleep 30'], timeout=1)
+        message = str(raised.exception)
+        self.assertIn("was still running after 1s", message)
+        self.assertIn("before-the-wait", message)
+        child = read_pid(marker, 5)
+        self.assertTrue(wait_for_exit(child, 5), "the process outlived the taskkill that hung")
+        self.assertEqual([call.args[0][0] for call in taskkill.call_args_list], ["taskkill"])
+        self.assertEqual(taskkill.call_args.args[0][-1], str(child))
 
 
 class ImmediateTextResultTests(unittest.TestCase):
