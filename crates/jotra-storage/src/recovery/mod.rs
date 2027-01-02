@@ -7,19 +7,23 @@
 //!    tab whose save did not land into [`journal::UnsavedJournal`] as the save
 //!    command returns, as that tab's entry, and the next save of that tab that
 //!    lands clears it. The quit and the closing of a tab hand over what the
-//!    editor still holds the same way (`record_unsaved_notes`). Reopening a
-//!    closed note releases its entry from the tab (`BufferStore::restore`), so
-//!    no save of the new tab, which shows the file, clears that text.
+//!    editor still holds the same way (`record_unsaved_notes`), and so does
+//!    the editor for text that waits longer than a few seconds for its write.
+//!    Reopening a closed note releases its entry from the tab
+//!    (`BufferStore::restore`), so no save of the new tab, which shows the
+//!    file, clears that text.
 //! 2. **Restore**: `src-tauri/src/state.rs` reads the journal on every
 //!    launch, after [`legacy::carry_over_legacy_snapshots`] has moved in
 //!    whatever a 0.5 snapshot was holding, and releases every entry first.
 //!    Each entry is written through `BufferStore::restore_recovered_content`
 //!    and removed once it is in a file; one whose file was deleted outside
-//!    Jotra stays, and its tab is handed the newest such text. A row that does
-//!    not decode is logged and kept.
+//!    Jotra, or whose text could be written nowhere, stays, and its tab is
+//!    handed the newest such text. A row that does not decode is logged and
+//!    kept.
 //! 3. **Pull surface**: the frontend asks for what the launch restored
 //!    through the `get_recovered_buffers` IPC command (`src/App.tsx` on boot)
-//!    and shows a toast. Recovery is pull-based by design: the frontend reads
+//!    and shows a toast. A page that loads again asks the same way, and is
+//!    answered with the text its tabs held. Recovery is pull-based by design: the frontend reads
 //!    the list when it is ready, which is deterministic and carries the buffer
 //!    detail a fire-and-forget startup event cannot.
 //! 4. **Markers**: `src-tauri/src/heartbeat.rs` records an unclean marker

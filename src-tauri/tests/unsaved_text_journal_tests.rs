@@ -19,23 +19,27 @@ use std::sync::{Arc, Mutex};
 use jotra_core::buffer::document::{BufferDocument, BufferStatus};
 use jotra_core::events::bus::JotraEvent;
 use jotra_core::file_ops::{FileOpenMode, ERR_OPEN_TOO_LARGE, THRESHOLD_MAX_BYTES};
+use jotra_core::notes::line_ending::LineEnding;
 use jotra_core::notes::reload::ChangeChoice;
-use jotra_core::recovery::UnmadeFile;
+use jotra_core::recovery::{RecoveredBuffer, UnmadeFile};
 use jotra_storage::database::connection::open_database;
 use jotra_storage::notes_index::{self};
 use jotra_tauri_lib::commands::buffer::{
-    close_buffer_inner, delete_buffer_inner, discard_unsaved_text_inner, list_active_buffers_inner,
-    read_buffer_content_inner, record_unsaved_notes_inner, resolve_external_change_inner,
-    restore_note_file_inner, save_buffer_content_inner, save_note_to_inner, UnsavedNote,
-    ERR_FILE_CHANGED_ON_DISK, ERR_FILE_REMOVED_ON_DISK, ERR_NOTE_READ_ONLY,
-    ERR_READ_ONLY_DESTINATION, ERR_WRITE_FAILED,
+    close_buffer_inner, delete_buffer_inner, discard_unsaved_text_inner, keep_typed_ahead_inner,
+    list_active_buffers_inner, read_buffer_content_inner, record_unsaved_notes_inner,
+    resolve_external_change_inner, restore_note_file_inner, save_buffer_content_inner,
+    save_note_copy_to_inner, save_note_to_inner, suggest_copy_name, UnsavedNote,
+    ERR_FILE_CHANGED_NO_COPY, ERR_FILE_CHANGED_ON_DISK, ERR_FILE_REMOVED_ON_DISK,
+    ERR_NOTE_READ_ONLY, ERR_READ_ONLY_DESTINATION, ERR_WRITE_FAILED,
 };
 use jotra_tauri_lib::commands::file::{
     accept_note_save_path, open_file_from_path, suggest_note_save_path,
 };
-use jotra_tauri_lib::commands::history::restore_buffer_inner;
+use jotra_tauri_lib::commands::history::{reopen_with_its_text, restore_buffer_inner};
+use jotra_tauri_lib::commands::notes::save_note_copy_inner;
+use jotra_tauri_lib::commands::recovery::recovered_notes_inner;
 use jotra_tauri_lib::security::{canonicalize_for_authorization, resolve_for_containment};
-use jotra_tauri_lib::state::{restore_unsaved_text, AppState};
+use jotra_tauri_lib::state::{restore_unsaved_text, AppState, RestoredText};
 use tempfile::TempDir;
 
 fn make_state(dir: &TempDir) -> AppState {
@@ -332,9 +336,13 @@ fn the_journal_commands_are_in_the_invoke_handler() {
 
     for command in [
         "commands::buffer::record_unsaved_notes,",
+        "commands::buffer::keep_typed_ahead,",
         "commands::buffer::discard_unsaved_text,",
         "commands::buffer::save_note_to,",
+        "commands::buffer::save_note_copy_as,",
         "commands::file::pick_note_save_path,",
+        "commands::recovery::get_recovered_buffers,",
+        "commands::recovery::get_replaced_databases,",
     ] {
         assert!(
             LIB_RS.contains(command),
@@ -460,18 +468,17 @@ fn a_new_note_whose_first_file_cannot_be_made_gets_one_from_the_next_save() {
     assert_eq!(journaled(&state, "fresh"), None);
 }
 
+/// A tab may write the file minted for it, so the gate refuses one only when it
+/// cannot tell where the path leads. Here the path goes through a file.
+#[cfg(unix)]
 #[test]
 fn a_new_notes_first_save_the_write_gate_refuses_gives_back_the_path_it_minted() {
     let dir = TempDir::new().unwrap();
     let state = make_state(&dir);
-    let notes = state.notes_root();
+    let in_its_place = state.notes_root().join("Notes");
+    std::fs::write(&in_its_place, "no folder").expect("seed");
     insert_new_note(&state, "fresh", "Fresh");
-    // A spelling of the folder the gate's containment check does not match.
-    state.set_notes_root(
-        notes
-            .join("..")
-            .join(notes.file_name().expect("the notes folder has a name")),
-    );
+    state.set_notes_root(in_its_place.clone());
 
     let refused = save_buffer_content_inner(&state, "fresh", "the first words")
         .expect_err("the write gate refused the minted path");
@@ -490,9 +497,8 @@ fn a_new_notes_first_save_the_write_gate_refuses_gives_back_the_path_it_minted()
         "the note names a file the gate kept it from making"
     );
     assert_eq!(
-        std::fs::read_dir(&notes).expect("read_dir").count(),
-        0,
-        "the refused save made no file"
+        std::fs::read_to_string(&in_its_place).expect("read"),
+        "no folder"
     );
 }
 
@@ -752,8 +758,10 @@ fn the_restore_logs_and_keeps_an_entry_it_cannot_decode() {
     );
 }
 
+/// Neither the file nor a copy beside it can be written, so the text goes to
+/// its tab, whose next save tries again.
 #[test]
-fn a_restore_that_cannot_write_keeps_the_entry_and_is_not_counted() {
+fn a_restore_that_cannot_write_hands_the_text_to_its_tab() {
     let dir = TempDir::new().unwrap();
     let state = make_state(&dir);
     let notes = state.notes_root();
@@ -776,15 +784,987 @@ fn a_restore_that_cannot_write_keeps_the_entry_and_is_not_counted() {
     };
     drop(locked);
 
+    let handed = handed_to_a_tab(&restored, &id);
+    assert_eq!(handed.content, "typed\n");
     assert!(
-        restored.recovered.is_empty(),
-        "the toast would claim a restore that did not happen"
+        handed.not_saved && !handed.removed_on_disk,
+        "the file is there, and the toast claims no restore: {handed:?}"
     );
+    assert_eq!(handed.copies, Vec::<String>::new());
     assert_eq!(
         journaled(&state, &id).as_deref(),
         Some("typed\n"),
-        "the next launch tries again"
+        "the journal keeps it until a save lands"
     );
+}
+
+/// The one thing the launch says about note `id`.
+fn handed_to_a_tab(restored: &RestoredText, id: &str) -> RecoveredBuffer {
+    let mut of_note = restored.recovered.iter().filter(|note| note.id == id);
+    let handed = of_note.next().expect("the launch lists the note").clone();
+    assert!(of_note.next().is_none(), "the note is listed twice");
+    handed
+}
+
+/// A launch run against this state's store, as [`relaunch`], whose record of
+/// the files is the one the saves after it are guarded with.
+fn relaunch_into(state: &AppState) -> RestoredText {
+    let restored = relaunch(state);
+    let mut record = state.last_disk_hash.lock().expect("the record");
+    record.clear();
+    record.extend(
+        restored
+            .disk_states
+            .iter()
+            .map(|(id, disk)| (id.clone(), *disk)),
+    );
+    drop(record);
+    restored
+}
+
+/// A note in a folder of its own whose file refused a save, closed or still
+/// open, as the next launch finds it with the folder taking no new file.
+fn refused_in_a_locked_folder(state: &AppState, closed: bool) -> (String, PathBuf, LockedFolder) {
+    let folder = state.notes_root().join("Locked");
+    std::fs::create_dir_all(&folder).expect("folder");
+    let (id, path) = open_note_at(state, &folder.join("Note.md"), "on disk\n");
+    set_read_only(&path, true);
+    save_buffer_content_inner(state, &id, "typed\n").expect_err("read-only");
+    if closed {
+        close_tab_handing_over(state, &id, "typed\n");
+    }
+    (id, path, LockedFolder::new(&folder))
+}
+
+/// The save the tab makes of the text it was handed writes the file the text
+/// was typed in, as the refused save would have.
+#[test]
+fn text_a_launch_hands_to_a_tab_is_saved_once_its_file_can_be_written() {
+    let dir = TempDir::new().unwrap();
+    let state = make_state(&dir);
+    let (id, path, locked) = refused_in_a_locked_folder(&state, false);
+
+    let handed = handed_to_a_tab(&relaunch_into(&state), &id);
+    hand_over(&state, &id, &handed.content);
+    let refused =
+        save_buffer_content_inner(&state, &id, &handed.content).expect_err("still read-only");
+    assert!(
+        refused.starts_with(ERR_READ_ONLY_DESTINATION),
+        "the file did not change, so that is not what the bar says: {refused}"
+    );
+    assert_eq!(journaled(&state, &id).as_deref(), Some("typed\n"));
+
+    drop(locked);
+    set_read_only(&path, false);
+    save_buffer_content_inner(&state, &id, &handed.content).expect("the file takes the text");
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "typed\n");
+    assert_eq!(copy_texts(path.parent().unwrap(), "conflict").len(), 0);
+    assert_eq!(journal_count(&state), 0);
+}
+
+/// A file another program changed while Jotra was down is not the one the text
+/// was typed in, so the same save leaves it alone.
+#[test]
+fn text_a_launch_hands_to_a_tab_is_not_written_over_a_file_that_changed() {
+    let dir = TempDir::new().unwrap();
+    let state = make_state(&dir);
+    let (id, path, locked) = refused_in_a_locked_folder(&state, false);
+    set_read_only(&path, false);
+    std::fs::write(&path, "theirs\n").expect("external write");
+
+    let handed = handed_to_a_tab(&relaunch_into(&state), &id);
+    assert!(handed.not_saved);
+    drop(locked);
+    hand_over(&state, &id, &handed.content);
+    let refused =
+        save_buffer_content_inner(&state, &id, &handed.content).expect_err("the file changed");
+    assert!(refused.starts_with(ERR_FILE_CHANGED_ON_DISK), "{refused}");
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "theirs\n");
+    assert_eq!(
+        copy_texts(path.parent().unwrap(), "conflict"),
+        vec!["typed\n"]
+    );
+    assert_eq!(journal_count(&state), 0, "the copy holds the text");
+}
+
+/// Whether note `id` is open, and the last of the open tabs.
+fn is_last_open_tab(state: &AppState, id: &str) -> bool {
+    let store = state.store.lock().expect("store");
+    let open = store.list_by_status(BufferStatus::Active).expect("tabs");
+    open.last().is_some_and(|doc| doc.id == id)
+}
+
+/// Nothing shows the text of a closed note, so its tab comes back with it.
+#[test]
+fn a_closed_note_whose_text_can_be_written_nowhere_comes_back_with_its_tab() {
+    let dir = TempDir::new().unwrap();
+    let state = make_state(&dir);
+    let (id, _, locked) = refused_in_a_locked_folder(&state, true);
+    open_note_at(&state, &state.notes_root().join("Open.md"), "another tab\n");
+
+    let restored = relaunch(&state);
+    drop(locked);
+    let handed = handed_to_a_tab(&restored, &id);
+    assert!(handed.not_saved);
+    assert_eq!(handed.content, "typed\n");
+    assert!(is_last_open_tab(&state, &id), "its tab stayed closed");
+    assert_eq!(journaled(&state, &id).as_deref(), Some("typed\n"));
+}
+
+/// The tab of a file deleted outside Jotra, closed with text typed after the
+/// delete: the next launch opens it again under the bar that offers the ways
+/// out, and putting the file back is the end of it.
+#[test]
+fn a_closed_note_whose_file_is_gone_comes_back_with_its_tab() {
+    let dir = TempDir::new().unwrap();
+    let state = make_state(&dir);
+    let notes = state.notes_root();
+    let (id, path) = open_note_at(&state, &notes.join("Gone.md"), "start\n");
+    open_note_at(&state, &notes.join("Open.md"), "another tab\n");
+    delete_outside_jotra(|| std::fs::remove_file(&path));
+    state.mark_removed_on_disk(&id);
+    close_tab_handing_over(&state, &id, "start, typed\n");
+
+    let handed = handed_to_a_tab(&relaunch_into(&state), &id);
+    assert!(handed.removed_on_disk && !handed.not_saved, "{handed:?}");
+    assert_eq!(handed.content, "start, typed\n");
+    assert!(is_last_open_tab(&state, &id), "its tab stayed closed");
+
+    restore_note_file_inner(&state, &id, "start, typed\n").expect("put the file back");
+    save_buffer_content_inner(&state, &id, "start, typed on\n").expect("the save lands");
+    assert_eq!(journal_count(&state), 0, "the text is in its file");
+
+    let again = relaunch(&state);
+    assert!(again.recovered.is_empty(), "nothing was left to restore");
+    assert_eq!(copy_texts(&notes, "recovered"), Vec::<String>::new());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "start, typed on\n");
+}
+
+/// Whether note `id` is in the history, where no tab shows it.
+fn is_closed(state: &AppState, id: &str) -> bool {
+    let row = state.store.lock().expect("store").get(id).expect("the row");
+    row.status == BufferStatus::History
+}
+
+/// What the editor holds of note `id`'s file: its text, with LF line breaks.
+fn text_in_the_editor(state: &AppState, id: &str) -> String {
+    let read = read_buffer_content_inner(state, id).expect("the tab reads its file");
+    LineEnding::normalise(&String::from_utf8(read).expect("text")).into_owned()
+}
+
+/// A bar holds the text of a deleted file's tab, and the journal gets it, typed
+/// in or not. With nothing typed, closing the tab is the end of it: no launch
+/// opens it again. The text is kept for whoever opens the file from Recent.
+#[test]
+fn a_closed_tab_nobody_typed_in_stays_closed_once_its_file_is_gone() {
+    let dir = TempDir::new().unwrap();
+    let state = make_state(&dir);
+    let notes = state.notes_root();
+    let files = [
+        ("Lf.md", b"start\nof it\n".as_slice()),
+        ("CrLf.md", b"start\r\nof it\r\n"),
+        ("Latin.txt", b"caf\xe9 au lait, na\xefve, d\xe9j\xe0 vu\r\n"),
+        ("Bom.txt", b"\xef\xbb\xbfstart\n"),
+    ];
+    let closed = files.map(|(name, on_disk)| {
+        std::fs::write(notes.join(name), on_disk).expect("what the file holds");
+        let path = canonicalize_for_authorization(&notes.join(name)).expect("canonical");
+        let path = PathBuf::from(path);
+        let id = reopen_at(&state, &path);
+        let text = text_in_the_editor(&state, &id);
+        delete_outside_jotra(|| std::fs::remove_file(&path));
+        state.mark_removed_on_disk(&id);
+        hand_over(&state, &id, &text);
+        close_tab_handing_over(&state, &id, &text);
+        (id, text)
+    });
+
+    for launch in ["first", "second"] {
+        let restored = relaunch(&state);
+        assert!(
+            restored.recovered.is_empty(),
+            "{launch} launch: {:?}",
+            restored.recovered
+        );
+        for (id, text) in &closed {
+            assert!(is_closed(&state, id), "the {launch} launch opened {text:?}");
+        }
+    }
+    for (id, text) in closed {
+        let reopened = reopen_with_its_text(&state, &id).expect("an answer");
+        assert_eq!(reopened.unsaved_text, Some(text));
+    }
+    assert_eq!(copy_texts(&notes, "recovered"), Vec::<String>::new());
+}
+
+/// A launch brings a closed tab back for its text once. Closed again, it stays
+/// closed, and the journal keeps the text for whoever opens the file from Recent.
+#[test]
+fn a_closed_tab_comes_back_for_its_text_once() {
+    let dir = TempDir::new().unwrap();
+    let state = make_state(&dir);
+    let notes = state.notes_root();
+    let (gone, path) = open_note_at(&state, &notes.join("Gone.md"), "start\n");
+    delete_outside_jotra(|| std::fs::remove_file(&path));
+    state.mark_removed_on_disk(&gone);
+    close_tab_handing_over(&state, &gone, "start, typed\n");
+    let (refused, _, locked) = refused_in_a_locked_folder(&state, true);
+
+    let first = relaunch_into(&state);
+    for (id, text) in [(&gone, "start, typed\n"), (&refused, "typed\n")] {
+        assert_eq!(handed_to_a_tab(&first, id).content, text);
+        assert!(!is_closed(&state, id), "{text}: its tab stayed closed");
+        hand_over(&state, id, text);
+        close_tab_handing_over(&state, id, text);
+    }
+
+    for launch in ["second", "third"] {
+        let again = relaunch_into(&state);
+        assert!(
+            again.recovered.is_empty(),
+            "{launch}: {:?}",
+            again.recovered
+        );
+        assert!(again.disk_states.is_empty(), "{launch}");
+        for id in [&gone, &refused] {
+            assert!(is_closed(&state, id), "the {launch} launch opened it again");
+        }
+    }
+    assert_eq!(journaled(&state, &refused).as_deref(), Some("typed\n"));
+    let reopened = reopen_with_its_text(&state, &gone).expect("an answer");
+    assert_eq!(reopened.unsaved_text.as_deref(), Some("start, typed\n"));
+
+    // A folder that takes files again gets the text, whoever closed its tab.
+    drop(locked);
+    let last = relaunch(&state);
+    assert_eq!(handed_to_a_tab(&last, &refused).copies.len(), 1);
+    assert_eq!(
+        copy_texts(&notes.join("Locked"), "recovered"),
+        vec!["typed\n"]
+    );
+    assert!(is_closed(&state, &refused));
+}
+
+/// The same for a tab that was still open when a launch handed it its text.
+#[test]
+fn a_tab_a_launch_handed_its_text_stays_closed_once_it_is_closed() {
+    let dir = TempDir::new().unwrap();
+    let state = make_state(&dir);
+    let (id, path) = open_note_at(&state, &state.notes_root().join("Gone.md"), "start\n");
+    delete_outside_jotra(|| std::fs::remove_file(&path));
+    state.mark_removed_on_disk(&id);
+    hand_over(&state, &id, "start, typed\n");
+
+    for launch in ["first", "second"] {
+        let handed = handed_to_a_tab(&relaunch_into(&state), &id);
+        assert_eq!(
+            handed.content, "start, typed\n",
+            "{launch}: its tab is open"
+        );
+        hand_over(&state, &id, "start, typed\n");
+    }
+    close_tab_handing_over(&state, &id, "start, typed\n");
+    assert!(relaunch(&state).recovered.is_empty());
+    assert!(is_closed(&state, &id));
+}
+
+/// Words typed in the tab a launch opened have come back to nobody yet.
+#[test]
+fn more_typing_in_a_tab_a_launch_opened_brings_it_back_once_more() {
+    let dir = TempDir::new().unwrap();
+    let state = make_state(&dir);
+    let (id, path) = open_note_at(&state, &state.notes_root().join("Gone.md"), "start\n");
+    delete_outside_jotra(|| std::fs::remove_file(&path));
+    state.mark_removed_on_disk(&id);
+    close_tab_handing_over(&state, &id, "start, typed\n");
+    relaunch_into(&state);
+    hand_over(&state, &id, "start, typed\n");
+    close_tab_handing_over(&state, &id, "start, typed on\n");
+
+    let handed = handed_to_a_tab(&relaunch_into(&state), &id);
+    assert_eq!(handed.content, "start, typed on\n");
+    hand_over(&state, &id, "start, typed on\n");
+    close_tab_handing_over(&state, &id, "start, typed on\n");
+    assert!(relaunch(&state).recovered.is_empty());
+}
+
+/// A window that never put the text into the tab has shown it to nobody, so the
+/// close of that tab is no answer to it.
+#[test]
+fn a_tab_that_never_showed_the_text_it_was_handed_comes_back_again() {
+    let dir = TempDir::new().unwrap();
+    let state = make_state(&dir);
+    let (id, path) = open_note_at(&state, &state.notes_root().join("Gone.md"), "start\n");
+    delete_outside_jotra(|| std::fs::remove_file(&path));
+    state.mark_removed_on_disk(&id);
+    close_tab_handing_over(&state, &id, "start, typed\n");
+
+    for launch in ["first", "second"] {
+        let handed = handed_to_a_tab(&relaunch_into(&state), &id);
+        assert_eq!(handed.content, "start, typed\n", "{launch} launch");
+        close_buffer_inner(&state, &id).expect("close");
+    }
+}
+
+/// A new note whose first file no launch could make comes back once as well, and
+/// keeps no path that would read as a deleted file.
+#[test]
+fn a_closed_note_with_no_file_comes_back_for_its_text_once() {
+    let dir = TempDir::new().unwrap();
+    let state = make_state(&dir);
+    let notes = state.notes_root();
+    insert_new_note(&state, "fresh", "Fresh");
+    let locked = LockedFolder::new(&notes);
+    save_buffer_content_inner(&state, "fresh", "the first words").expect_err("no new file");
+    close_tab_handing_over(&state, "fresh", "the first words");
+
+    let handed = handed_to_a_tab(&relaunch_into(&state), "fresh");
+    assert_eq!(handed.unmade_file, Some(unmade(&state, "Fresh")));
+    hand_over(&state, "fresh", "the first words");
+    close_tab_handing_over(&state, "fresh", "the first words");
+    assert!(relaunch(&state).recovered.is_empty());
+    assert!(is_closed(&state, "fresh"));
+    assert_eq!(row_path(&state, "fresh"), None);
+
+    drop(locked);
+    relaunch(&state);
+    let path = row_path(&state, "fresh").expect("the folder takes its file by now");
+    assert_eq!(std::fs::read_to_string(path).unwrap(), "the first words");
+    assert_eq!(journal_count(&state), 0);
+}
+
+/// "Save As…" put the text in a file the person named, so closing the tab after
+/// that is the end of it too. Text typed after the copy is in no file.
+#[test]
+fn a_closed_tab_whose_text_is_in_a_copy_stays_closed() {
+    let dir = TempDir::new().unwrap();
+    let state = make_state(&dir);
+    let notes = state.notes_root();
+    let mut closed = Vec::new();
+    for (name, held) in [("Copied.md", "typed\n"), ("TypedOn.md", "typed on\n")] {
+        let (id, path) = open_note_at(&state, &notes.join(name), "start\n");
+        delete_outside_jotra(|| std::fs::remove_file(&path));
+        state.mark_removed_on_disk(&id);
+        hand_over(&state, &id, "typed\n");
+        let picked = dir.path().join(format!("Picked {name}"));
+        save_note_copy_to_inner(&state, &id, "typed\n", &picked).expect("a copy");
+        close_tab_handing_over(&state, &id, held);
+        closed.push(id);
+    }
+
+    let restored = relaunch(&state);
+    assert_eq!(restored.recovered.len(), 1, "{:?}", restored.recovered);
+    assert_eq!(handed_to_a_tab(&restored, &closed[1]).content, "typed on\n");
+    assert!(is_closed(&state, &closed[0]), "the launch opened it again");
+    assert_eq!(journal_texts(&state, &closed[0]), vec!["typed\n"]);
+}
+
+/// "Save a copy…" puts it in the notes folder, which is no different.
+#[test]
+fn a_closed_tab_whose_text_is_in_a_copy_in_the_notes_folder_stays_closed() {
+    let dir = TempDir::new().unwrap();
+    let state = make_state(&dir);
+    let (id, path) = open_note_at(&state, &dir.path().join("Outside.md"), "start\n");
+    delete_outside_jotra(|| std::fs::remove_file(&path));
+    state.mark_removed_on_disk(&id);
+    hand_over(&state, &id, "typed\n");
+    save_note_copy_inner(&state, &id, "typed\n").expect("a copy");
+    close_tab_handing_over(&state, &id, "typed\n");
+
+    let restored = relaunch(&state);
+    assert!(restored.recovered.is_empty(), "{:?}", restored.recovered);
+    assert!(is_closed(&state, &id));
+    assert_eq!(journal_texts(&state, &id), vec!["typed\n"]);
+}
+
+/// The file is there and no launch opens the tab again, so reopening it from
+/// Recent is the way to the text, and its save is guarded as a launch's is.
+#[test]
+fn reopening_a_note_whose_text_a_launch_has_shown_answers_it_over_its_file() {
+    let dir = TempDir::new().unwrap();
+    let state = make_state(&dir);
+    let (id, path, locked) = refused_in_a_locked_folder(&state, true);
+    relaunch_into(&state);
+    hand_over(&state, &id, "typed\n");
+    close_tab_handing_over(&state, &id, "typed\n");
+    assert!(relaunch_into(&state).recovered.is_empty());
+
+    let reopened = reopen_with_its_text(&state, &id).expect("an answer");
+    assert_eq!(reopened.unsaved_text, None, "its file was not deleted");
+    let answer = serde_json::to_value(&reopened).expect("encode");
+    assert_eq!(answer["unsaved_over_file"], "typed\n");
+
+    drop(locked);
+    set_read_only(&path, false);
+    std::fs::write(&path, "theirs\n").expect("external write");
+    hand_over(&state, &id, "typed\n");
+    let refused = save_buffer_content_inner(&state, &id, "typed\n").expect_err("it changed");
+    assert!(refused.starts_with(ERR_FILE_CHANGED_ON_DISK), "{refused}");
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "theirs\n");
+    assert_eq!(
+        journal_count(&state),
+        0,
+        "the copy beside it holds the text"
+    );
+}
+
+/// The launch says which files hold the text it could not put where it was
+/// typed, newest text first.
+#[test]
+fn a_restore_names_the_copies_it_wrote() {
+    let dir = TempDir::new().unwrap();
+    let state = make_state(&dir);
+    let notes = state.notes_root();
+    let (twice, twice_path) = open_note_at(&state, &notes.join("Twice.md"), "on disk\n");
+    let (same, _) = open_note_at(&state, &notes.join("Same.md"), "already there\n");
+    let (removed, _) = open_note_at(&state, &notes.join("Removed.md"), "on disk\n");
+    insert_new_note(&state, "fresh", "Fresh");
+    hand_over(&state, &same, "already there\n");
+    hand_over(&state, "fresh", "the first words\n");
+    hand_over(&state, &removed, "typed in a removed note\n");
+    close_buffer_inner(&state, &removed).expect("close");
+    delete_buffer_inner(&state, &removed).expect("remove from history");
+    close_tab_handing_over(&state, &twice, "typed before the close\n");
+    assert_eq!(reopen_at(&state, &twice_path), twice);
+    hand_over(&state, &twice, "typed after the reopen\n");
+
+    let restored = relaunch(&state);
+    let texts_of = |id: &str| -> Vec<String> {
+        handed_to_a_tab(&restored, id)
+            .copies
+            .iter()
+            .map(|copy| std::fs::read_to_string(copy).expect("the copy it names"))
+            .collect()
+    };
+    assert_eq!(
+        texts_of(&twice),
+        vec!["typed after the reopen\n", "typed before the close\n"]
+    );
+    assert_eq!(texts_of(&removed), vec!["typed in a removed note\n"]);
+    for id in [same.as_str(), "fresh"] {
+        let restored = handed_to_a_tab(&restored, id);
+        assert_eq!(restored.copies, Vec::<String>::new(), "{id}");
+        assert!(!restored.not_saved && !restored.removed_on_disk, "{id}");
+    }
+}
+
+/// A page that loads after the first took what the launch restored: macOS
+/// loads a page again in the same process when the one before it died.
+fn load_page_again(state: &AppState) -> Vec<RecoveredBuffer> {
+    recovered_notes_inner(state)
+}
+
+/// What a page is told of note `id`, when it is told of it.
+fn told_of(listed: &[RecoveredBuffer], id: &str) -> Option<RecoveredBuffer> {
+    listed.iter().find(|note| note.id == id).cloned()
+}
+
+/// The page before held text no file does, in tabs that are still open. The
+/// next one is told all of it: what its bar says of a file is for it to find
+/// out, apart from a file that is gone.
+#[test]
+fn a_page_that_loads_again_is_told_the_text_its_tabs_hold() {
+    let dir = TempDir::new().unwrap();
+    let state = make_state(&dir);
+    let notes = state.notes_root();
+    let (refused, refused_path) = open_note_at(&state, &notes.join("Refused.md"), "on disk\n");
+    let (gone, gone_path) = open_note_at(&state, &notes.join("Gone.md"), "start\n");
+    let (closed, closed_path) = open_note_at(&state, &notes.join("Closed.md"), "on disk\n");
+    open_note_at(&state, &notes.join("Saved.md"), "saved\n");
+    insert_new_note(&state, "fresh", "Fresh");
+    assert!(
+        recovered_notes_inner(&state).is_empty(),
+        "the launch restored nothing"
+    );
+
+    for (id, path, text) in [
+        (&refused, &refused_path, "typed\n"),
+        (&closed, &closed_path, "typed in a closed tab\n"),
+    ] {
+        set_read_only(path, true);
+        save_buffer_content_inner(&state, id, text).expect_err("read-only");
+    }
+    close_tab_handing_over(&state, &closed, "typed in a closed tab\n");
+    delete_outside_jotra(|| std::fs::remove_file(&gone_path));
+    state.mark_removed_on_disk(&gone);
+    hand_over(&state, &gone, "start, typed\n");
+    let locked = LockedFolder::new(&notes);
+    save_buffer_content_inner(&state, "fresh", "the first words\n").expect_err("no new file");
+
+    for asked in ["the page after", "one more page"] {
+        let listed = load_page_again(&state);
+        let of = |id: &str| told_of(&listed, id).unwrap_or_else(|| panic!("{asked}: {id}"));
+        assert_eq!(listed.len(), 3, "{asked}: {listed:?}");
+        for (id, text) in [
+            (refused.as_str(), "typed\n"),
+            ("fresh", "the first words\n"),
+        ] {
+            assert_eq!(of(id).content, text, "{asked}");
+            assert!(of(id).not_saved && !of(id).removed_on_disk, "{asked}");
+        }
+        assert_eq!(of(&gone).content, "start, typed\n", "{asked}");
+        assert!(of(&gone).removed_on_disk && !of(&gone).not_saved, "{asked}");
+    }
+    drop(locked);
+    assert_eq!(copy_texts(&notes, "recovered"), Vec::<String>::new());
+    assert_eq!(journal_count(&state), 4, "every text is still kept");
+}
+
+/// The next page can come up without its answer. Its tab then shows the file,
+/// and nothing typed in it is the end of the text it was not shown.
+#[test]
+fn text_a_page_was_told_of_outlives_the_saves_of_a_page_that_never_showed_it() {
+    let dir = TempDir::new().unwrap();
+    let state = make_state(&dir);
+    let notes = state.notes_root();
+    let (id, path) = open_note_at(&state, &notes.join("Refused.md"), "on disk\n");
+    set_read_only(&path, true);
+    save_buffer_content_inner(&state, &id, "a page of notes\n").expect_err("read-only");
+    assert!(told_of(&load_page_again(&state), &id).is_some());
+
+    set_read_only(&path, false);
+    save_buffer_content_inner(&state, &id, "x\n").expect("the save lands");
+    assert_eq!(journal_texts(&state, &id), vec!["a page of notes\n"]);
+    relaunch(&state);
+    assert_eq!(copy_texts(&notes, "recovered"), vec!["a page of notes\n"]);
+}
+
+/// Text typed before its file opened is part of a text, and the next page has no
+/// tab to show it in, so it goes to a file of its own.
+#[test]
+fn a_page_that_loads_again_is_told_which_file_has_what_was_typed_ahead() {
+    let dir = TempDir::new().unwrap();
+    let elsewhere = TempDir::new().unwrap();
+    let state = make_state(&dir);
+    let (id, path) = open_note_at(&state, &elsewhere.path().join("Slow.md"), "on disk\n");
+    keep_typed_ahead_inner(&state, "part", &id, "typed ahead").expect("kept");
+
+    let listed = load_page_again(&state);
+    let told = told_of(&listed, "part").expect("the page is told");
+    assert!(!told.not_saved && !told.removed_on_disk, "{told:?}");
+    assert_eq!(told.copies.len(), 1, "{told:?}");
+    open_file_from_path(&state, &told.copies[0]).expect("the message opens it");
+    assert_eq!(
+        copy_texts(path.parent().unwrap(), "recovered"),
+        vec!["typed ahead"]
+    );
+    assert!(told_of(&listed, &id).is_none(), "its tab shows the file");
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "on disk\n");
+    assert_eq!(journal_count(&state), 0);
+    assert!(load_page_again(&state).is_empty());
+}
+
+/// The page that does show it hands it over, and its next save is the end of
+/// it, as of any text a tab holds.
+#[test]
+fn a_page_that_shows_the_text_it_was_told_of_saves_it() {
+    let dir = TempDir::new().unwrap();
+    let state = make_state(&dir);
+    let notes = state.notes_root();
+    let (id, path) = open_note_at(&state, &notes.join("Refused.md"), "on disk\n");
+    set_read_only(&path, true);
+    save_buffer_content_inner(&state, &id, "typed\n").expect_err("read-only");
+    let told = told_of(&load_page_again(&state), &id).expect("the page is told");
+
+    hand_over(&state, &id, &told.content);
+    set_read_only(&path, false);
+    save_buffer_content_inner(&state, &id, "typed on\n").expect("the save lands");
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "typed on\n");
+    assert_eq!(journal_count(&state), 0);
+    assert!(load_page_again(&state).is_empty());
+}
+
+/// A save the page before sent can still be on its way to the file, and what
+/// the journal holds is settled only when it ends.
+#[test]
+fn a_page_that_loads_again_waits_for_the_saves_of_the_one_before() {
+    let dir = TempDir::new().unwrap();
+    let state = make_state(&dir);
+    let (id, path) = open_note_at(&state, &state.notes_root().join("Slow.md"), "on disk\n");
+    hand_over(&state, &id, "typed\n");
+
+    let listed = std::thread::scope(|scope| {
+        let record = state.last_disk_hash.lock().expect("the record");
+        let saving = scope.spawn(|| save_buffer_content_inner(&state, &id, "typed\n"));
+        let began = wait_until(|| state.buffer_writes.outstanding(&id) == 1);
+        let asking = scope.spawn(|| load_page_again(&state));
+        wait_until(|| state.buffer_writes.outstanding(&id) == 2);
+        drop(record);
+        saving.join().expect("the save ran").expect("it lands");
+        assert!(began, "the save never began");
+        asking.join().expect("an answer")
+    });
+    assert!(listed.is_empty(), "the file holds the text: {listed:?}");
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "typed\n");
+}
+
+/// One that never ends does not keep the window empty.
+#[test]
+fn a_page_that_loads_again_does_not_wait_for_a_save_that_never_ends() {
+    let dir = TempDir::new().unwrap();
+    let state = Arc::new(make_state(&dir));
+    let (id, _) = open_note_at(&state, &state.notes_root().join("Hung.md"), "on disk\n");
+    hand_over(&state, &id, "typed\n");
+
+    let hung = state.buffer_writes.turn(&id);
+    let (answered, answer) = std::sync::mpsc::channel();
+    let page = Arc::clone(&state);
+    std::thread::spawn(move || {
+        let _ = answered.send(load_page_again(&page));
+    });
+    let listed = answer
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("the page waited for the save");
+    drop(hung);
+    assert_eq!(
+        told_of(&listed, &id).expect("the page is told").content,
+        "typed\n"
+    );
+}
+
+/// A copy beside a file outside the folders Jotra opens from is a file nobody
+/// picked, so naming it allows opening it, once.
+#[test]
+fn a_copy_the_launch_names_can_be_opened_outside_the_notes_folder() {
+    let dir = TempDir::new().unwrap();
+    let elsewhere = TempDir::new().unwrap();
+    let state = make_state(&dir);
+    let (id, path) = open_note_at(&state, &elsewhere.path().join("hosts"), "on disk\n");
+    set_read_only(&path, true);
+    save_buffer_content_inner(&state, &id, "typed\n").expect_err("read-only");
+    set_read_only(&path, false);
+    *state.recovered_buffers.lock().expect("the list") = relaunch(&state).recovered;
+
+    let listed = recovered_notes_inner(&state);
+    let copies = told_of(&listed, &id).expect("the note").copies;
+    assert_eq!(copies.len(), 1);
+    let opened = open_file_from_path(&state, &copies[0]).expect("the copy opens");
+    let doc = opened.doc.expect("a tab");
+    assert_eq!(
+        read_buffer_content_inner(&state, &doc.id).expect("its text"),
+        b"typed\n"
+    );
+}
+
+/// Cmd+W on the tab of a deleted file, then Cmd+Shift+T: the file is still
+/// gone, and the journal has the words the tab held.
+#[test]
+fn reopening_a_note_whose_file_is_gone_answers_the_text_its_tab_held() {
+    let dir = TempDir::new().unwrap();
+    let state = make_state(&dir);
+    let notes = state.notes_root();
+    let (id, path) = open_note_at(&state, &notes.join("Gone.md"), "text b\n");
+    delete_outside_jotra(|| std::fs::remove_file(&path));
+    state.mark_removed_on_disk(&id);
+    close_tab_handing_over(&state, &id, "text b\ntyped after the delete");
+
+    let reopened = reopen_with_its_text(&state, &id).expect("an answer");
+    assert_eq!(
+        reopened.unsaved_text.as_deref(),
+        Some("text b\ntyped after the delete")
+    );
+    assert_eq!(reopened.opened.doc.expect("the tab is back").id, id);
+
+    restore_note_file_inner(&state, &id, "text b\ntyped after the delete")
+        .expect("put the file back");
+    assert_eq!(journal_count(&state), 0, "the text is in its file");
+    relaunch(&state);
+    assert_eq!(copy_texts(&notes, "recovered"), Vec::<String>::new());
+}
+
+/// The same for a note no folder would take a first file for.
+#[test]
+fn reopening_a_note_that_never_had_a_file_answers_the_text_its_tab_held() {
+    let dir = TempDir::new().unwrap();
+    let state = make_state(&dir);
+    insert_new_note(&state, "fresh", "Fresh");
+    let locked = LockedFolder::new(&state.notes_root());
+    save_buffer_content_inner(&state, "fresh", "the first words\n").expect_err("no new file");
+    close_tab_handing_over(&state, "fresh", "the first words\n");
+    drop(locked);
+
+    let reopened = reopen_with_its_text(&state, "fresh").expect("an answer");
+    assert_eq!(reopened.unsaved_text.as_deref(), Some("the first words\n"));
+    save_buffer_content_inner(&state, "fresh", "the first words\n").expect("it gets its file");
+    assert_eq!(journal_count(&state), 0);
+}
+
+/// A tab whose file is there shows the file, and the next launch has the text.
+#[test]
+fn reopening_a_note_whose_file_is_there_answers_no_text() {
+    let dir = TempDir::new().unwrap();
+    let state = make_state(&dir);
+    let (id, path) = open_note_at(&state, &state.notes_root().join("There.md"), "on disk\n");
+    set_read_only(&path, true);
+    save_buffer_content_inner(&state, &id, "typed\n").expect_err("read-only");
+    close_tab_handing_over(&state, &id, "typed\n");
+
+    let reopened = reopen_with_its_text(&state, &id).expect("an answer");
+    set_read_only(&path, false);
+    assert_eq!(reopened.unsaved_text, None);
+    assert_eq!(journal_texts(&state, &id), vec!["typed\n"]);
+}
+
+/// A save stopped over a file that changed sets its text aside beside it. A
+/// folder that takes no new file leaves no copy to tell the person of, so the
+/// refusal says that apart.
+#[test]
+fn a_save_stopped_over_a_changed_file_says_when_no_copy_could_be_made() {
+    let dir = TempDir::new().unwrap();
+    let state = make_state(&dir);
+    let folder = state.notes_root().join("Locked");
+    std::fs::create_dir_all(&folder).expect("folder");
+    let (id, path) = open_note_at(&state, &folder.join("Note.md"), "on disk\n");
+    std::fs::write(&path, "theirs\n").expect("external write");
+
+    let locked = LockedFolder::new(&folder);
+    let refused = save_buffer_content_inner(&state, &id, "mine\n").expect_err("it changed");
+    drop(locked);
+    assert!(refused.starts_with(ERR_FILE_CHANGED_NO_COPY), "{refused}");
+    assert_eq!(journaled(&state, &id).as_deref(), Some("mine\n"));
+
+    let refused = save_buffer_content_inner(&state, &id, "mine\n").expect_err("it changed");
+    assert!(refused.starts_with(ERR_FILE_CHANGED_ON_DISK), "{refused}");
+    assert_eq!(copy_texts(&folder, "conflict"), vec!["mine\n"]);
+    assert_eq!(journaled(&state, &id), None, "the copy holds the text");
+}
+
+/// Text whose note is gone from the history goes to the notes folder when the
+/// folder of its file takes no new one.
+#[test]
+fn removed_text_whose_folder_takes_no_file_goes_to_the_notes_folder() {
+    let dir = TempDir::new().unwrap();
+    let state = make_state(&dir);
+    let notes = state.notes_root();
+    let (id, _, locked) = refused_in_a_locked_folder(&state, true);
+    delete_buffer_inner(&state, &id).expect("remove from history");
+
+    let restored = relaunch(&state);
+    drop(locked);
+    assert_eq!(copy_texts(&notes, "recovered"), vec!["typed\n"]);
+    assert_eq!(handed_to_a_tab(&restored, &id).copies.len(), 1);
+    assert_eq!(journal_count(&state), 0);
+}
+
+/// A tab whose file never opened holds what was typed for it. Over that file it
+/// would stand for the whole text, so the next launch writes it beside.
+#[test]
+fn what_was_typed_before_a_file_opened_gets_a_file_of_its_own_at_the_next_launch() {
+    let dir = TempDir::new().unwrap();
+    let state = make_state(&dir);
+    let notes = state.notes_root();
+    let (id, path) = open_note_at(&state, &notes.join("Slow.md"), "on disk\n");
+    keep_typed_ahead_inner(&state, "part", &id, "typed").expect("kept");
+    keep_typed_ahead_inner(&state, "part", &id, "typed ahead").expect("kept");
+
+    let restored = relaunch(&state);
+    assert_eq!(copy_texts(&notes, "recovered"), vec!["typed ahead"]);
+    assert_eq!(handed_to_a_tab(&restored, "part").copies.len(), 1);
+    assert_eq!(restored.recovered.len(), 1, "its tab shows the file");
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "on disk\n");
+    assert_eq!(journal_count(&state), 0);
+}
+
+/// The text of a tab whose file never opened was most likely typed for a share
+/// that stopped answering, and the next launch finds it no better.
+#[cfg(unix)]
+#[test]
+fn text_with_no_tab_goes_to_the_notes_folder_while_its_file_does_not_answer() {
+    let dir = TempDir::new().unwrap();
+    let share = TempDir::new().unwrap();
+    let state = Arc::new(make_state(&dir));
+    let notes = state.notes_root();
+    let (id, path) = open_note_at(&state, &share.path().join("Slow.md"), "on disk\n");
+    keep_typed_ahead_inner(&state, "part", &id, "typed ahead").expect("kept");
+
+    let stopped = jotra_core::notes::containment::lookup::stop_answering(path.parent().unwrap());
+    let restored = restored_in_time(&state);
+    drop(stopped);
+    let (restored, _) = restored.expect("the launch waited for the share");
+    assert_eq!(copy_texts(&notes, "recovered"), vec!["typed ahead"]);
+    assert_eq!(handed_to_a_tab(&restored, "part").copies.len(), 1);
+    assert_eq!(journal_count(&state), 0);
+}
+
+/// The one thing a launch or a page is told of `text`, which has a tab of its own
+/// under the bar that offers Save As….
+fn opened_for(listed: &[RecoveredBuffer], text: &str) -> RecoveredBuffer {
+    let mut with_text = listed.iter().filter(|note| note.content == text);
+    let opened = with_text
+        .next()
+        .unwrap_or_else(|| panic!("nothing is said of {text:?}: {listed:?}"))
+        .clone();
+    assert!(with_text.next().is_none(), "{text:?} is listed twice");
+    assert!(opened.removed_on_disk && !opened.not_saved, "{opened:?}");
+    assert!(opened.copies.is_empty(), "{opened:?}");
+    opened
+}
+
+/// Text with no note to go back to is on screen when no folder takes a file for
+/// it, and gets its file once one does.
+#[test]
+fn text_with_no_note_gets_a_tab_of_its_own_when_no_folder_takes_a_file() {
+    let dir = TempDir::new().unwrap();
+    let state = make_state(&dir);
+    let notes = state.notes_root();
+    let (slow, path) = open_note_at(&state, &notes.join("Slow.md"), "on disk\n");
+    keep_typed_ahead_inner(&state, "part", &slow, "typed ahead").expect("kept");
+    keep_typed_ahead_inner(&state, "another", "no row yet", "typed anew").expect("kept");
+    let locked = LockedFolder::new(&notes);
+
+    let first = relaunch_into(&state);
+    assert_eq!(first.recovered.len(), 2, "{:?}", first.recovered);
+    let today = jotra_core::notes::date_stem(chrono::Utc::now());
+    let mut opened = Vec::new();
+    for (text, file) in [("typed ahead", "Slow"), ("typed anew", today.as_str())] {
+        let tab = opened_for(&first.recovered, text);
+        let named = tab.unmade_file.clone().expect("the bar names its file");
+        assert!(
+            named.name.starts_with(&format!("{file} (recovered ")),
+            "{named:?}"
+        );
+        assert_eq!(named, unmade(&state, title_of(&state, &tab.id).as_str()));
+        assert!(!is_closed(&state, &tab.id));
+        assert_eq!(row_path(&state, &tab.id), None);
+        assert_eq!(journal_texts(&state, &tab.id), vec![text]);
+        hand_over(&state, &tab.id, text);
+        opened.push((tab.id, text, file));
+    }
+    assert_eq!(journal_count(&state), 2, "each text is kept once");
+
+    let second = relaunch_into(&state);
+    assert_eq!(second.recovered.len(), 2, "its tab comes up, not one more");
+    for (id, text, _) in &opened {
+        assert_eq!(handed_to_a_tab(&second, id).content, *text);
+    }
+
+    drop(locked);
+    relaunch(&state);
+    for (id, text, file) in &opened {
+        let own = PathBuf::from(row_path(&state, id).expect("the folder takes its file"));
+        let name = own.file_name().expect("a name").to_string_lossy();
+        assert!(name.starts_with(&format!("{file} (recovered ")), "{name}");
+        assert_eq!(std::fs::read_to_string(&own).unwrap(), *text);
+    }
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "on disk\n");
+    assert_eq!(journal_count(&state), 0);
+}
+
+/// Every text of a note taken out of Recent is one nothing else shows, so each
+/// gets a tab, and a tab that is closed again stays closed.
+#[test]
+fn every_text_of_a_removed_note_gets_a_tab_once() {
+    let dir = TempDir::new().unwrap();
+    let state = make_state(&dir);
+    let notes = state.notes_root();
+    let (id, _, folder) = refused_in_a_locked_folder(&state, true);
+    state.store.lock().unwrap().restore(&id).expect("reopen");
+    save_buffer_content_inner(&state, &id, "typed after the reopen\n").expect_err("read-only");
+    close_tab_handing_over(&state, &id, "typed after the reopen\n");
+    delete_buffer_inner(&state, &id).expect("remove from history");
+    let locked = LockedFolder::new(&notes);
+
+    let restored = relaunch_into(&state);
+    assert_eq!(restored.recovered.len(), 2, "{:?}", restored.recovered);
+    for text in ["typed\n", "typed after the reopen\n"] {
+        let tab = opened_for(&restored.recovered, text);
+        assert_ne!(tab.id, id, "the note it was typed in is gone");
+        hand_over(&state, &tab.id, text);
+        close_tab_handing_over(&state, &tab.id, text);
+    }
+    assert!(relaunch(&state).recovered.is_empty());
+    assert_eq!(journal_count(&state), 2, "every text is still kept");
+    drop((locked, folder));
+}
+
+/// The notes folder is on a share that stopped answering.
+#[cfg(unix)]
+#[test]
+fn text_with_no_note_gets_a_tab_of_its_own_while_the_notes_folder_does_not_answer() {
+    let dir = TempDir::new().unwrap();
+    let state = Arc::new(make_state(&dir));
+    let notes = state.notes_root();
+    keep_typed_ahead_inner(&state, "part", "no row yet", "typed ahead").expect("kept");
+
+    let stopped = jotra_core::notes::containment::lookup::stop_answering(&notes);
+    let restored = restored_in_time(&state);
+    drop(stopped);
+    let (restored, _) = restored.expect("the launch waited for the share");
+    let tab = opened_for(&restored.recovered, "typed ahead");
+    assert!(is_last_open_tab(&state, &tab.id));
+    assert_eq!(journal_texts(&state, &tab.id), vec!["typed ahead"]);
+}
+
+/// A page that loads again has listed its tabs by the time it asks, so it is told
+/// the row of the one opened for the text.
+#[test]
+fn a_page_that_loads_again_is_given_a_tab_for_text_no_folder_takes() {
+    let dir = TempDir::new().unwrap();
+    let state = make_state(&dir);
+    let notes = state.notes_root();
+    let (slow, _) = open_note_at(&state, &notes.join("Slow.md"), "on disk\n");
+    keep_typed_ahead_inner(&state, "part", &slow, "typed ahead").expect("kept");
+
+    let locked = LockedFolder::new(&notes);
+    let listed = load_page_again(&state);
+    assert_eq!(listed.len(), 1, "{listed:?}");
+    let tab = opened_for(&listed, "typed ahead");
+    assert!(is_last_open_tab(&state, &tab.id));
+    let row = state.store.lock().unwrap().get(&tab.id).expect("its row");
+    assert_eq!(
+        serde_json::to_value(&tab).expect("encode")["tab"],
+        serde_json::to_value(&row).expect("encode")
+    );
+
+    let next = load_page_again(&state);
+    assert_eq!(next.len(), 1, "the next page shows the same tab: {next:?}");
+    assert_eq!(
+        told_of(&next, &tab.id).expect("its tab").content,
+        "typed ahead"
+    );
+    drop(locked);
+    hand_over(&state, &tab.id, "typed ahead");
+    save_buffer_content_inner(&state, &tab.id, "typed ahead").expect("the folder takes its file");
+    let own = row_path(&state, &tab.id).expect("its file");
+    assert_eq!(std::fs::read_to_string(own).unwrap(), "typed ahead");
+    assert_eq!(journal_count(&state), 0);
+}
+
+/// A note that is read-only by now has a tab that takes no text, so its text goes
+/// where the text of a removed one does.
+#[test]
+fn text_whose_note_is_read_only_by_now_is_not_left_in_the_journal() {
+    let dir = TempDir::new().unwrap();
+    let state = make_state(&dir);
+    let notes = state.notes_root();
+    let mut ids = Vec::new();
+    for name in ["Copied.md", "Shown.md"] {
+        let (id, _) = open_note_at(&state, &notes.join(name), "on disk\n");
+        hand_over(&state, &id, &format!("typed in {name}"));
+        let store = state.store.lock().unwrap();
+        store.set_read_only(&id, true).expect("read-only");
+        drop(store);
+        if name == "Copied.md" {
+            let restored = relaunch(&state);
+            assert_eq!(handed_to_a_tab(&restored, &id).copies.len(), 1);
+            assert_eq!(copy_texts(&notes, "recovered"), vec!["typed in Copied.md"]);
+            assert_eq!(journal_count(&state), 0);
+        }
+        ids.push(id);
+    }
+
+    let locked = LockedFolder::new(&notes);
+    let restored = relaunch(&state);
+    drop(locked);
+    assert_eq!(restored.recovered.len(), 1, "{:?}", restored.recovered);
+    let tab = opened_for(&restored.recovered, "typed in Shown.md");
+    assert!(!ids.contains(&tab.id), "the note's own tab takes no text");
+}
+
+/// What the tab of note `id` is called.
+fn title_of(state: &AppState, id: &str) -> String {
+    let row = state.store.lock().expect("store").get(id);
+    row.expect("the note's row").title
 }
 
 /// Closes note `id`'s tab the way Cmd+W does after a save the guard refused:
@@ -815,7 +1795,7 @@ fn reopen_at(state: &AppState, path: &Path) -> String {
 }
 
 /// What the next launch does with the journal, run against this state's store.
-fn relaunch(state: &AppState) -> jotra_tauri_lib::state::RestoredText {
+fn relaunch(state: &AppState) -> RestoredText {
     let store = state.store.lock().expect("store");
     restore_unsaved_text(&store, &state.notes_root(), state.default_extension())
 }
@@ -928,8 +1908,8 @@ fn a_refused_save_after_a_reopen_keeps_the_text_an_earlier_tab_handed_over() {
     assert_eq!(journal_count(&state), 0);
 }
 
-/// A launch that could not write a note's text leaves the note's tab showing
-/// its file, so none of that tab's saves carries the text either.
+/// A tab that never came to hold the text a launch handed to it shows its file,
+/// so none of that tab's saves carries the text either.
 #[test]
 fn text_a_launch_could_not_write_survives_a_save_of_its_note() {
     let dir = TempDir::new().unwrap();
@@ -946,7 +1926,10 @@ fn text_a_launch_could_not_write_survives_a_save_of_its_note() {
     let locked = LockedFolder::new(&folder);
     let first = relaunch(&state);
     drop(locked);
-    assert!(first.recovered.is_empty(), "nothing was restored");
+    assert!(
+        handed_to_a_tab(&first, &id).not_saved,
+        "nothing was restored"
+    );
 
     save_buffer_content_inner(&state, &id, "on disk\ntyped after the launch\n")
         .expect("the save lands");
@@ -1403,6 +2386,106 @@ fn save_as_does_not_take_a_file_another_tab_has_open() {
     );
 }
 
+/// "Save As…" on the bar of a save that failed: the text goes to the place the
+/// person picked in its file's own line endings, as a file that can be opened
+/// from there. The note keeps its file and its text stays in the journal.
+#[test]
+fn a_copy_goes_where_the_person_picked_when_the_folder_refuses_every_write() {
+    let dir = TempDir::new().unwrap();
+    let state = make_state(&dir);
+    let notes = state.notes_root();
+    let (id, path) = open_note_at(&state, &notes.join("Plan.log"), "on disk\r\n");
+    let elsewhere = dir.path().join("Elsewhere");
+    std::fs::create_dir_all(&elsewhere).expect("folder");
+    let folder = LockedFolder::new(path.parent().expect("a folder"));
+    save_buffer_content_inner(&state, &id, "on disk\ntyped\n").expect_err("a locked folder");
+
+    assert_eq!(suggest_copy_name(&state, &id).expect("a name"), "Plan.log");
+    let written = save_note_copy_to_inner(
+        &state,
+        &id,
+        "on disk\ntyped\n",
+        &elsewhere.join("Picked.log"),
+    )
+    .expect("the place the person picked takes the text");
+    drop(folder);
+
+    assert_eq!(
+        std::fs::read_to_string(elsewhere.join("Picked.log")).unwrap(),
+        "on disk\r\ntyped\r\n"
+    );
+    assert_eq!(
+        row_path(&state, &id).as_deref(),
+        Some(path.to_string_lossy().as_ref())
+    );
+    assert_eq!(
+        journaled(&state, &id).as_deref(),
+        Some("on disk\ntyped\n"),
+        "the note's own file still lacks the text"
+    );
+    let opened = open_file_from_path(&state, &written).expect("the copy opens");
+    assert_ne!(opened.doc.expect("a tab").id, id);
+}
+
+/// The save panel asks before a file is replaced, and what it held stays as a
+/// version when the notes folder has it. A file a tab shows is never written
+/// under that tab, the note's own included.
+#[test]
+fn a_copy_replaces_the_file_picked_but_never_one_a_tab_shows() {
+    let dir = TempDir::new().unwrap();
+    let state = make_state(&dir);
+    let notes = state.notes_root();
+    let (id, path) = open_note_at(&state, &notes.join("Plan.md"), "on disk\n");
+    let (_, other) = open_note_at(&state, &notes.join("Other.md"), "another tab\n");
+    std::fs::write(notes.join("Old.md"), "what the file held\n").expect("write");
+
+    save_note_copy_to_inner(&state, &id, "typed\n", &notes.join("Old.md")).expect("replaced");
+    assert_eq!(
+        std::fs::read_to_string(notes.join("Old.md")).unwrap(),
+        "typed\n"
+    );
+    assert!(dated_copies(&notes, "conflict").is_empty());
+
+    for shown in [&path, &other] {
+        let before = std::fs::read_to_string(shown).unwrap();
+        let refused = save_note_copy_to_inner(&state, &id, "typed\n", shown)
+            .expect_err("a file in a tab is not written under it");
+        let name = shown.file_name().unwrap().to_string_lossy();
+        assert_eq!(
+            refused,
+            format!("Pick another name: \"{name}\" is open in a tab.")
+        );
+        assert_eq!(std::fs::read_to_string(shown).unwrap(), before);
+    }
+}
+
+/// Characters the file's own encoding has no bytes for are what stopped the
+/// save, so the copy of that text is UTF-8.
+#[test]
+fn a_copy_of_text_its_encoding_cannot_hold_is_utf8() {
+    let dir = TempDir::new().unwrap();
+    let state = make_state(&dir);
+    let legacy = dir.path().join("Legacy.txt");
+    std::fs::write(&legacy, b"caf\xe9 au lait, na\xefve, d\xe9j\xe0 vu\r\n").expect("write");
+    let canonical = canonicalize_for_authorization(&legacy).expect("canonical");
+    state.authorized_paths.record_for_open(canonical.clone());
+    let id = open_file_from_path(&state, &canonical)
+        .expect("open")
+        .doc
+        .expect("a tab")
+        .id;
+    let in_its_encoding = dir.path().join("Same.txt");
+    save_note_copy_to_inner(&state, &id, "caf\u{e9}\n", &in_its_encoding).expect("a copy");
+    assert_eq!(std::fs::read(&in_its_encoding).unwrap(), b"caf\xe9\r\n");
+
+    let in_utf8 = dir.path().join("Wide.txt");
+    save_note_copy_to_inner(&state, &id, "caf\u{e9} \u{4e2d}\n", &in_utf8).expect("a copy");
+    assert_eq!(
+        std::fs::read_to_string(&in_utf8).unwrap(),
+        "caf\u{e9} \u{4e2d}\r\n"
+    );
+}
+
 /// A write to the chosen place that does not land leaves the note as it was:
 /// no file on its row, its text in the journal, and a file the person meant
 /// to replace untouched.
@@ -1809,13 +2892,263 @@ fn keep_mine_whose_write_the_guard_stops_keeps_nothing_a_copy_holds() {
     );
 }
 
+fn hand_over(state: &AppState, id: &str, text: &str) {
+    record_unsaved_notes_inner(
+        state,
+        vec![UnsavedNote {
+            id: id.to_string(),
+            content: text.to_string(),
+        }],
+    )
+    .expect("hand the text over");
+}
+
+/// Runs `write` up to where it asks what Jotra last saw the note's file hold,
+/// which is after everything it plans and before it touches the file, does
+/// `meanwhile`, and lets the write go on.
+fn held_before_it_lands<T: Send>(
+    state: &AppState,
+    id: &str,
+    write: impl FnOnce() -> T + Send,
+    meanwhile: impl FnOnce(),
+) -> T {
+    let record = state.last_disk_hash.lock().expect("the record");
+    std::thread::scope(|scope| {
+        let writing = scope.spawn(write);
+        let began = wait_until(|| state.buffer_writes.outstanding(id) == 1);
+        meanwhile();
+        drop(record);
+        let written = writing.join().expect("the write ran");
+        assert!(began, "the write never began");
+        written
+    })
+}
+
+/// A quit and a close stop waiting for a save that does not answer and hand
+/// over what the tab holds by then. The save that lands after that carried
+/// older text, so it does not settle the newer one.
+#[test]
+fn a_save_that_lands_late_leaves_the_newer_text_handed_over_meanwhile() {
+    let dir = TempDir::new().unwrap();
+    let state = make_state(&dir);
+    let (id, path) = open_note_at(&state, &state.notes_root().join("Late.md"), "on disk\n");
+
+    held_before_it_lands(
+        &state,
+        &id,
+        || save_buffer_content_inner(&state, &id, "older\n"),
+        || hand_over(&state, &id, "newer\n"),
+    )
+    .expect("the save lands");
+
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "older\n");
+    assert_eq!(journaled(&state, &id).as_deref(), Some("newer\n"));
+
+    save_buffer_content_inner(&state, &id, "newer\n").expect("the newer text lands");
+    assert_eq!(journaled(&state, &id), None);
+}
+
+/// The same for a save that was still waiting for its note's turn when the
+/// newer text was handed over.
+#[test]
+fn a_save_that_waited_for_its_turn_leaves_the_newer_text_handed_over_meanwhile() {
+    let dir = TempDir::new().unwrap();
+    let state = make_state(&dir);
+    let (id, path) = open_note_at(&state, &state.notes_root().join("Queued.md"), "on disk\n");
+
+    let stalled = state.buffer_writes.turn(&id);
+    std::thread::scope(|scope| {
+        let saving = scope.spawn(|| save_buffer_content_inner(&state, &id, "older\n"));
+        let queued = wait_until(|| state.buffer_writes.outstanding(&id) == 2);
+        hand_over(&state, &id, "newer\n");
+        drop(stalled);
+        saving
+            .join()
+            .expect("the save ran")
+            .expect("the save lands");
+        assert!(queued, "the save never queued");
+    });
+
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "older\n");
+    assert_eq!(journaled(&state, &id).as_deref(), Some("newer\n"));
+}
+
+/// The text handed over can be the very text the late save carries: it is in
+/// the file then, and nothing is left to restore.
+#[test]
+fn a_save_that_lands_late_clears_the_text_it_carried_itself() {
+    let dir = TempDir::new().unwrap();
+    let state = make_state(&dir);
+    let (id, _) = open_note_at(&state, &state.notes_root().join("Same.md"), "on disk\n");
+
+    held_before_it_lands(
+        &state,
+        &id,
+        || save_buffer_content_inner(&state, &id, "typed\n"),
+        || hand_over(&state, &id, "typed\n"),
+    )
+    .expect("the save lands");
+
+    assert_eq!(journaled(&state, &id), None);
+}
+
+/// A late save that does not land has nothing newer to keep: the newer text is
+/// in the journal, and text the person chose to lose stays lost.
+#[test]
+fn a_late_save_that_does_not_land_leaves_the_journal_to_what_came_after_it() {
+    let dir = TempDir::new().unwrap();
+    let state = make_state(&dir);
+    let (id, path) = open_note_at(&state, &state.notes_root().join("Refused.md"), "on disk\n");
+    set_read_only(&path, true);
+
+    held_before_it_lands(
+        &state,
+        &id,
+        || save_buffer_content_inner(&state, &id, "older\n"),
+        || hand_over(&state, &id, "newer\n"),
+    )
+    .expect_err("read-only");
+    assert_eq!(journaled(&state, &id).as_deref(), Some("newer\n"));
+
+    held_before_it_lands(
+        &state,
+        &id,
+        || save_buffer_content_inner(&state, &id, "newer\n"),
+        || discard_unsaved_text_inner(&state, std::slice::from_ref(&id)).expect("discard"),
+    )
+    .expect_err("read-only");
+    set_read_only(&path, false);
+    assert_eq!(journaled(&state, &id), None);
+}
+
+/// An answer to a changed file is a write of the tab's text like any save.
+#[test]
+fn an_answer_that_lands_late_leaves_the_newer_text_handed_over_meanwhile() {
+    let dir = TempDir::new().unwrap();
+    let state = make_state(&dir);
+    let (id, path) = open_note_at(&state, &state.notes_root().join("Answer.md"), "on disk\n");
+    std::fs::write(&path, "theirs\n").expect("external write");
+
+    held_before_it_lands(
+        &state,
+        &id,
+        || resolve_external_change_inner(&state, &id, ChangeChoice::KeepMine, "older\n"),
+        || hand_over(&state, &id, "newer\n"),
+    )
+    .expect("the answer lands");
+
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "older\n");
+    assert_eq!(journaled(&state, &id).as_deref(), Some("newer\n"));
+}
+
+/// The name of the file note `id`'s row names, once it names one.
+fn first_file_name(state: &AppState, id: &str) -> String {
+    let path = row_path(state, id).expect("the save gave the note its file");
+    let name = Path::new(&path).file_name().expect("a file name");
+    name.to_string_lossy().into_owned()
+}
+
+/// Saves waiting in several tabs go out at once, and each note that has no
+/// file yet is given one by its own save.
+#[test]
+fn two_new_notes_first_saved_at_once_get_a_file_each() {
+    let dir = TempDir::new().unwrap();
+    let state = make_state(&dir);
+    insert_new_note(&state, "one", "Plan");
+    insert_new_note(&state, "two", "plan");
+
+    let record = state.last_disk_hash.lock().expect("the record");
+    std::thread::scope(|scope| {
+        let one = scope.spawn(|| save_buffer_content_inner(&state, "one", "the first text"));
+        let two = scope.spawn(|| save_buffer_content_inner(&state, "two", "the second text"));
+        let planned =
+            wait_until(|| row_path(&state, "one").is_some() && row_path(&state, "two").is_some());
+        drop(record);
+        one.join().expect("ran").expect("the first save lands");
+        two.join().expect("ran").expect("the second save lands");
+        assert!(planned, "a first save never planned its file");
+    });
+
+    let text_of = |id: &str| {
+        let path = row_path(&state, id).expect("the note has a file");
+        std::fs::read_to_string(path).expect("read the file")
+    };
+    assert_eq!(text_of("one"), "the first text");
+    assert_eq!(text_of("two"), "the second text");
+    assert_ne!(
+        first_file_name(&state, "one").to_lowercase(),
+        first_file_name(&state, "two").to_lowercase(),
+        "one file took both texts"
+    );
+}
+
+/// A closed note's row can name a file that is not there. Its name is not
+/// given to another note, which the closed one would come back to.
+#[test]
+fn a_first_save_takes_no_name_a_closed_notes_row_still_has() {
+    let dir = TempDir::new().unwrap();
+    let state = make_state(&dir);
+    let extension = state.default_extension();
+    let gone = state
+        .notes_root()
+        .join(format!("Plan.{}", extension.as_str()));
+    let (closed, path) = open_note_at(&state, &gone, "on disk\n");
+    close_buffer_inner(&state, &closed).expect("close");
+    delete_outside_jotra(|| std::fs::remove_file(&path));
+    insert_new_note(&state, "fresh", "Plan");
+
+    save_buffer_content_inner(&state, "fresh", "the first words").expect("the save lands");
+
+    assert_eq!(
+        first_file_name(&state, "fresh"),
+        format!("Plan-2.{}", extension.as_str())
+    );
+}
+
+/// A file another program made at the name while the first save was on its way
+/// is left as it is, and the note gets the next name.
+#[test]
+fn a_first_save_leaves_a_file_that_took_its_name_meanwhile() {
+    let dir = TempDir::new().unwrap();
+    let state = make_state(&dir);
+    let extension = state.default_extension();
+    let theirs = state
+        .notes_root()
+        .join(format!("Plan.{}", extension.as_str()));
+    insert_new_note(&state, "fresh", "Plan");
+
+    held_before_it_lands(
+        &state,
+        "fresh",
+        || save_buffer_content_inner(&state, "fresh", "the first words"),
+        || {
+            assert!(wait_until(|| row_path(&state, "fresh").is_some()));
+            std::fs::write(&theirs, "theirs").expect("another program's file");
+        },
+    )
+    .expect("the save lands");
+
+    assert_eq!(std::fs::read_to_string(&theirs).unwrap(), "theirs");
+    assert_eq!(
+        first_file_name(&state, "fresh"),
+        format!("Plan-2.{}", extension.as_str())
+    );
+    let path = row_path(&state, "fresh").expect("the note has a file");
+    assert_eq!(std::fs::read_to_string(path).unwrap(), "the first words");
+    assert_eq!(journaled(&state, "fresh"), None);
+    assert!(
+        dated_copies(&state.notes_root(), "conflict").is_empty(),
+        "the refused write left a copy behind"
+    );
+}
+
 /// Every `notes:indexed` the state's bus sends from now on, one list of paths
 /// per event (ADR-036 section 4).
 fn announcements(state: &AppState) -> Arc<Mutex<Vec<Vec<String>>>> {
     let heard = Arc::new(Mutex::new(Vec::new()));
     let sink = heard.clone();
     state.event_bus.subscribe(move |event| {
-        if let JotraEvent::NotesIndexed { paths } = event {
+        if let JotraEvent::NotesIndexed { paths, .. } = event {
             sink.lock().unwrap().push(paths.clone());
         }
     });
@@ -1974,4 +3307,74 @@ fn a_tab_whose_file_grew_past_the_size_jotra_opens_keeps_its_journaled_text() {
         THRESHOLD_MAX_BYTES + 1
     );
     assert_eq!(journal_count(&state), 0);
+}
+
+/// Runs `launch` on a thread of its own and answers what it restored, or `None`
+/// when it did not come back in five seconds.
+#[cfg(unix)]
+fn restored_in_time(
+    state: &Arc<AppState>,
+) -> Option<(jotra_tauri_lib::state::RestoredText, std::time::Duration)> {
+    let (done, finished) = std::sync::mpsc::channel();
+    let launching = Arc::clone(state);
+    std::thread::spawn(move || {
+        let began = std::time::Instant::now();
+        let restored = relaunch(&launching);
+        let _ = done.send((restored, began.elapsed()));
+    });
+    finished
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .ok()
+}
+
+/// A share that stopped answering answers no read, which a pipe nobody writes
+/// to does not either.
+#[cfg(unix)]
+#[test]
+fn a_launch_gives_up_on_a_file_that_does_not_answer_and_restores_the_rest() {
+    let dir = TempDir::new().unwrap();
+    let state = Arc::new(make_state(&dir));
+    let notes = state.notes_root();
+    let (silent, silent_path) = open_note_at(&state, &notes.join("Silent.md"), "on disk\n");
+    let (near, near_path) = open_note_at(&state, &notes.join("Near.md"), "typed near\n");
+    insert_new_note(&state, "fresh", "Fresh");
+    hand_over(&state, "fresh", "the first words");
+    hand_over(&state, &near, "typed near\n");
+    hand_over(&state, &silent, "typed on the share\n");
+    std::fs::remove_file(&silent_path).unwrap();
+    let made = std::process::Command::new("mkfifo")
+        .arg(&silent_path)
+        .status()
+        .expect("mkfifo");
+    assert!(made.success(), "mkfifo failed");
+
+    let (restored, _) = restored_in_time(&state).expect("the launch waited for the silent file");
+
+    let mut ids: Vec<&str> = restored
+        .recovered
+        .iter()
+        .filter(|note| !note.not_saved)
+        .map(|note| note.id.as_str())
+        .collect();
+    ids.sort_unstable();
+    let mut expected = vec!["fresh", near.as_str()];
+    expected.sort_unstable();
+    assert_eq!(ids, expected);
+    let handed = handed_to_a_tab(&restored, &silent);
+    assert!(handed.not_saved && !handed.removed_on_disk, "{handed:?}");
+    assert_eq!(handed.content, "typed on the share\n");
+    assert_eq!(
+        journaled(&state, &silent).as_deref(),
+        Some("typed on the share\n"),
+        "the journal keeps it until a save lands"
+    );
+    assert_eq!(journaled(&state, &near), None);
+    assert_eq!(std::fs::read_to_string(&near_path).unwrap(), "typed near\n");
+    assert_eq!(
+        restored.disk_states.get(&silent),
+        Some(&jotra_core::recovery::last_seen_before(Some(
+            jotra_core::hash::sha256_bytes(b"on disk\n")
+        ))),
+        "nothing was read, so the record is what the text was typed over"
+    );
 }

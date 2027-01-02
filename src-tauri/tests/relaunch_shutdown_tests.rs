@@ -19,6 +19,7 @@ use jotra_core::events::bus::JotraEvent;
 use jotra_core::recovery::QUIT_FLUSH_TIMEOUT;
 use jotra_tauri_lib::quit::QuitDecision;
 use jotra_tauri_lib::relaunch::{shut_down_for_relaunch, RelaunchShutdown};
+use jotra_tauri_lib::startup::page_gone;
 use jotra_tauri_lib::state::AppState;
 use tempfile::TempDir;
 
@@ -53,7 +54,7 @@ fn a_relaunch_flushes_the_editors_before_the_shutdown_work() {
     answer_flush_requests(&state, log.clone());
 
     let started = Instant::now();
-    let outcome = shut_down_for_relaunch(&state, || {
+    let outcome = shut_down_for_relaunch(&state, QUIT_FLUSH_TIMEOUT, || {
         log.lock().unwrap().push("finish_shutdown");
     });
 
@@ -81,7 +82,7 @@ fn a_relaunch_leaves_nothing_for_the_exit_path_to_redo() {
     state.frontend_ready.store(true, Ordering::SeqCst);
     answer_flush_requests(&state, Arc::new(Mutex::new(Vec::new())));
 
-    shut_down_for_relaunch(&state, || {});
+    shut_down_for_relaunch(&state, QUIT_FLUSH_TIMEOUT, || {});
 
     // The restart raises `ExitRequested` and `Exit` after this; both have to
     // find the work done rather than snapshot a second time.
@@ -106,7 +107,9 @@ fn a_relaunch_before_the_window_is_ready_shuts_down_without_asking() {
     let ran = AtomicBool::new(false);
 
     let started = Instant::now();
-    let outcome = shut_down_for_relaunch(&state, || ran.store(true, Ordering::SeqCst));
+    let outcome = shut_down_for_relaunch(&state, QUIT_FLUSH_TIMEOUT, || {
+        ran.store(true, Ordering::SeqCst)
+    });
 
     assert_eq!(outcome, RelaunchShutdown::Finished);
     assert!(ran.load(Ordering::SeqCst), "the shutdown work did not run");
@@ -125,7 +128,9 @@ fn a_relaunch_whose_window_never_answers_still_shuts_down() {
     let ran = AtomicBool::new(false);
 
     let started = Instant::now();
-    let outcome = shut_down_for_relaunch(&state, || ran.store(true, Ordering::SeqCst));
+    let outcome = shut_down_for_relaunch(&state, QUIT_FLUSH_TIMEOUT, || {
+        ran.store(true, Ordering::SeqCst)
+    });
 
     assert_eq!(outcome, RelaunchShutdown::Finished);
     assert!(ran.load(Ordering::SeqCst));
@@ -151,7 +156,9 @@ fn a_relaunch_during_a_quit_waits_for_that_quit_and_writes_nothing_twice() {
     let ran = AtomicBool::new(false);
 
     let started = Instant::now();
-    let outcome = shut_down_for_relaunch(&state, || ran.store(true, Ordering::SeqCst));
+    let outcome = shut_down_for_relaunch(&state, QUIT_FLUSH_TIMEOUT, || {
+        ran.store(true, Ordering::SeqCst)
+    });
 
     assert_eq!(outcome, RelaunchShutdown::AlreadyLeaving);
     assert!(
@@ -164,14 +171,84 @@ fn a_relaunch_during_a_quit_waits_for_that_quit_and_writes_nothing_twice() {
     );
 }
 
+/// The window holds the quit for text that nothing could keep, and the person
+/// stays: nothing is shut down, and the next quit starts afresh.
+#[test]
+fn a_relaunch_the_person_calls_off_shuts_nothing_down() {
+    let dir = TempDir::new().unwrap();
+    let state = make_state(&dir);
+    state.frontend_ready.store(true, Ordering::SeqCst);
+    let quit = state.quit.clone();
+    state.event_bus.subscribe(move |event| {
+        if !matches!(event, JotraEvent::FlushBeforeQuit) {
+            return;
+        }
+        assert!(quit.hold());
+        let quit = quit.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(120));
+            assert!(quit.call_off());
+        });
+    });
+    let ran = AtomicBool::new(false);
+
+    let outcome = shut_down_for_relaunch(&state, Duration::from_millis(40), || {
+        ran.store(true, Ordering::SeqCst)
+    });
+
+    assert_eq!(outcome, RelaunchShutdown::CalledOff);
+    assert!(!ran.load(Ordering::SeqCst), "the app was shut down");
+    state.quit.resume();
+    assert_eq!(state.quit.begin(None), QuitDecision::StartFlush);
+}
+
+#[test]
+fn a_relaunch_on_top_of_a_quit_that_is_called_off_does_not_go_ahead() {
+    let dir = TempDir::new().unwrap();
+    let state = make_state(&dir);
+    state.frontend_ready.store(true, Ordering::SeqCst);
+    assert_eq!(state.quit.begin(None), QuitDecision::StartFlush);
+    assert!(state.quit.hold());
+    let quit = state.quit.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(80));
+        assert!(quit.call_off());
+    });
+    let ran = AtomicBool::new(false);
+
+    let outcome = shut_down_for_relaunch(&state, QUIT_FLUSH_TIMEOUT, || {
+        ran.store(true, Ordering::SeqCst)
+    });
+
+    assert_eq!(outcome, RelaunchShutdown::CalledOff);
+    assert!(!ran.load(Ordering::SeqCst), "the app was shut down");
+}
+
+/// The question went with the page that asked it, and nobody is left to answer.
+#[test]
+fn a_page_that_loads_again_lets_a_held_quit_go_on() {
+    let dir = TempDir::new().unwrap();
+    let state = make_state(&dir);
+    state.frontend_ready.store(true, Ordering::SeqCst);
+    state.quit.begin(None);
+    assert!(state.quit.hold());
+
+    page_gone(&state);
+
+    assert!(!state.quit.wait_for_flush(Duration::from_millis(40)));
+    assert!(!state.quit.is_called_off());
+}
+
 #[test]
 fn a_second_relaunch_after_the_first_does_nothing() {
     let dir = TempDir::new().unwrap();
     let state = make_state(&dir);
-    shut_down_for_relaunch(&state, || {});
+    shut_down_for_relaunch(&state, QUIT_FLUSH_TIMEOUT, || {});
     let ran = AtomicBool::new(false);
 
-    let outcome = shut_down_for_relaunch(&state, || ran.store(true, Ordering::SeqCst));
+    let outcome = shut_down_for_relaunch(&state, QUIT_FLUSH_TIMEOUT, || {
+        ran.store(true, Ordering::SeqCst)
+    });
 
     assert_eq!(outcome, RelaunchShutdown::AlreadyLeaving);
     assert!(!ran.load(Ordering::SeqCst));
