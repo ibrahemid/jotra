@@ -26,6 +26,7 @@
   line-height: var(--jotra-ui-md-lh);
   font-weight: 600;
   color: var(--jotra-fg);
+  overflow-wrap: anywhere;
 }
 
 .confirm-message {
