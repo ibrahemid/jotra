@@ -47,6 +47,7 @@ fn open_tab(store: &BufferStore, dir: &TempDir, encoding: Option<TextEncoding>) 
         size_bytes: 4,
         line_ending: LineEnding::Lf,
         encoding,
+        view_choices: Default::default(),
     };
     store.open_from_path(&doc, "").expect("open");
 }

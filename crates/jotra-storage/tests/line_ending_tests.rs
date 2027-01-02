@@ -59,6 +59,7 @@ fn open_note(store: &BufferStore, dir: &TempDir, on_disk: &str) -> (std::path::P
         size_bytes: on_disk.len() as u64,
         line_ending: LineEnding::detect(on_disk),
         encoding: None,
+        view_choices: Default::default(),
     };
     store.open_from_path(&doc, on_disk).expect("open");
     let state = recorded(&path);

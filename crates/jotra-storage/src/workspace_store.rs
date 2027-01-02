@@ -116,6 +116,7 @@ fn collect_listing(
 ) -> DirListing {
     let mut entries = Vec::new();
     let mut unreadable: u32 = 0;
+    let mut unreadable_names = Vec::new();
 
     for child in children {
         let Ok(child) = child else {
@@ -140,6 +141,7 @@ fn collect_listing(
             }
             Err(_) => {
                 unreadable = unreadable.saturating_add(1);
+                unreadable_names.push(child.name);
                 continue;
             }
         };
@@ -152,7 +154,7 @@ fn collect_listing(
         ));
     }
 
-    DirListing::new(entries, unreadable)
+    DirListing::new(entries, unreadable).with_unreadable_names(unreadable_names)
 }
 
 #[cfg(test)]
@@ -358,6 +360,7 @@ mod tests {
         let names: Vec<&str> = listing.entries.iter().map(|e| e.name.as_str()).collect();
         assert_eq!(names, ["docs", "a.md", "b.md"]);
         assert_eq!(listing.unreadable, 2);
+        assert_eq!(listing.unreadable_names, ["locked.md"]);
     }
 
     #[test]

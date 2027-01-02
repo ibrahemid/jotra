@@ -7,10 +7,11 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use jotra_core::events::bus::JotraEvent;
+use jotra_tauri_lib::commands::file::open_file_from_path;
 use jotra_tauri_lib::commands::notes::move_notes_folder_to;
 use jotra_tauri_lib::commands::workspace::{
-    clear_workspace_root_inner, list_workspace_dir_inner, set_workspace_root_from_path,
-    workspace_reveal_target, ERR_NOT_IN_FOLDER,
+    clear_workspace_root_inner, list_workspace_dir_inner, make_picked_file,
+    set_workspace_root_from_path, suggest_new_file, workspace_reveal_target, ERR_NOT_IN_FOLDER,
 };
 use jotra_tauri_lib::state::AppState;
 use tempfile::TempDir;
@@ -419,4 +420,118 @@ fn an_install_into_a_venv_inside_the_workspace_raises_no_event() {
     .expect("the file delivered after the install arrived");
     let from_the_install: Vec<&String> = seen.iter().filter(|p| from_the_install(p)).collect();
     assert!(from_the_install.is_empty(), "{from_the_install:?}");
+}
+
+#[test]
+fn a_new_file_panel_opens_in_the_folder_asked_for_with_a_name_nothing_there_has() {
+    let dir = TempDir::new().unwrap();
+    let state = make_state(&dir);
+    let ws = TempDir::new().unwrap();
+    std::fs::create_dir(ws.path().join("src")).unwrap();
+    let root = set_workspace_root_from_path(&state, ws.path()).expect("set root");
+    let folder = PathBuf::from(&root).join("src");
+
+    let (at, first) = suggest_new_file(&state, &folder.to_string_lossy()).expect("a place");
+    std::fs::write(at.join(&first), "").unwrap();
+    let (again, second) = suggest_new_file(&state, &folder.to_string_lossy()).expect("a place");
+
+    assert_eq!(at, folder);
+    assert_eq!(again, folder);
+    assert_ne!(first, second);
+}
+
+#[test]
+fn a_new_file_panel_opens_nowhere_the_opened_folder_does_not_hold() {
+    let dir = TempDir::new().unwrap();
+    let state = make_state(&dir);
+    let ws = TempDir::new().unwrap();
+    let elsewhere = TempDir::new().unwrap();
+
+    let none_open = suggest_new_file(&state, &ws.path().to_string_lossy());
+    assert_eq!(none_open, Err(ERR_NOT_IN_FOLDER.to_string()));
+
+    let root = set_workspace_root_from_path(&state, ws.path()).expect("set root");
+    std::fs::write(ws.path().join("a.txt"), "x").unwrap();
+    for refused in [
+        elsewhere.path().to_string_lossy().into_owned(),
+        format!("{root}/.."),
+        format!("{root}/a.txt"),
+    ] {
+        assert_eq!(
+            suggest_new_file(&state, &refused),
+            Err(ERR_NOT_IN_FOLDER.to_string()),
+        );
+    }
+}
+
+#[test]
+fn the_picked_file_is_made_empty_and_may_be_opened() {
+    let dir = TempDir::new().unwrap();
+    let state = make_state(&dir);
+    let ws = TempDir::new().unwrap();
+    set_workspace_root_from_path(&state, ws.path()).expect("set root");
+
+    let made = make_picked_file(&state, &ws.path().join("plan.md")).expect("made");
+
+    assert!(!made.existed);
+    assert_eq!(std::fs::read(ws.path().join("plan.md")).unwrap(), b"");
+    let opened = open_file_from_path(&state, &made.path).expect("the file opens");
+    assert_eq!(
+        opened.doc.and_then(|doc| doc.source_path).as_deref(),
+        Some(made.path.as_str())
+    );
+}
+
+#[test]
+fn a_file_already_at_the_picked_place_keeps_its_text() {
+    let dir = TempDir::new().unwrap();
+    let state = make_state(&dir);
+    let ws = TempDir::new().unwrap();
+    set_workspace_root_from_path(&state, ws.path()).expect("set root");
+    let taken = ws.path().join("plan.md");
+    std::fs::write(&taken, "kept").unwrap();
+
+    let made = make_picked_file(&state, &taken).expect("answered");
+
+    assert!(made.existed);
+    assert_eq!(std::fs::read_to_string(&taken).unwrap(), "kept");
+}
+
+#[test]
+fn a_picked_place_that_takes_no_file_makes_none_and_opens_nothing() {
+    let dir = TempDir::new().unwrap();
+    let state = make_state(&dir);
+    let ws = TempDir::new().unwrap();
+    set_workspace_root_from_path(&state, ws.path()).expect("set root");
+    std::fs::create_dir(ws.path().join("folder")).unwrap();
+
+    assert!(make_picked_file(&state, &ws.path().join("folder")).is_err());
+    let missing = ws.path().join("gone").join("plan.md");
+    assert!(make_picked_file(&state, &missing).is_err());
+    assert!(!missing.exists());
+    assert!(open_file_from_path(&state, &missing.to_string_lossy()).is_err());
+}
+
+#[test]
+fn a_new_file_picked_inside_the_notes_folder_is_indexed_and_announced() {
+    let dir = TempDir::new().unwrap();
+    let state = make_state(&dir);
+    let notes = state.notes_root();
+    let (tx, rx) = mpsc::channel();
+    state.event_bus.subscribe(move |event| {
+        if let JotraEvent::NotesIndexed { paths } = event {
+            let _ = tx.send(paths.clone());
+        }
+    });
+
+    let made = make_picked_file(&state, &notes.join("picked.md")).expect("made");
+
+    let announced = rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("the tree and search hear of it");
+    assert!(
+        announced.iter().any(|path| path.ends_with("picked.md")),
+        "{announced:?}"
+    );
+    assert!(!made.existed);
 }

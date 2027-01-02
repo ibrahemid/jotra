@@ -13,7 +13,7 @@ use jotra_core::notes::links::Resolution;
 use jotra_core::notes::WriteOrigin;
 use jotra_storage::buffer_store::BufferStore;
 use jotra_storage::database::connection::open_database;
-use jotra_storage::database::migrations::run_migrations;
+use jotra_storage::database::migrations::{pending_schema_versions, run_migrations};
 use jotra_storage::note_ops;
 use jotra_storage::notes_index::{self, IndexedNote, NotesIndexStore};
 use tempfile::TempDir;
@@ -98,6 +98,7 @@ fn make_doc(notes: &Path, idx: usize) -> BufferDocument {
         size_bytes: 0,
         line_ending: jotra_core::notes::line_ending::LineEnding::Lf,
         encoding: None,
+        view_choices: Default::default(),
     }
 }
 
@@ -391,6 +392,7 @@ fn make_large_doc(notes: &Path, id: &str, size_bytes: u64) -> BufferDocument {
         size_bytes,
         line_ending: jotra_core::notes::line_ending::LineEnding::Lf,
         encoding: None,
+        view_choices: Default::default(),
     }
 }
 
@@ -1019,23 +1021,21 @@ fn vault_of_10000_notes_and_200000_links_stays_under_budget() {
         "the vault walk took {walk_ms}ms, over the {VAULT_RECONCILE_BUDGET_MS}ms budget"
     );
 
-    // Migration 045 over the same rows: the shape a database written before it
-    // has, migrated forward. The runner applies every version not recorded,
-    // so 046 to 051 go too.
+    // Migration 045 over the same rows. The runner applies every version not
+    // recorded, so 045 alone is undone and nothing else is timed with it.
     conn.execute_batch(
         "DROP INDEX idx_links_name_key;
          ALTER TABLE links DROP COLUMN name_key;
-         DROP TABLE unsaved_text;
-         ALTER TABLE buffers DROP COLUMN preview_scripts_hash;
-         ALTER TABLE buffers DROP COLUMN preview_scripts;
-         DROP TABLE command_usage;
-         ALTER TABLE buffers DROP COLUMN encoding;
-         DROP TABLE files_folded;
-         DELETE FROM schema_version WHERE version >= 45;",
+         DELETE FROM schema_version WHERE version = 45;",
     )
-    .expect("roll back to before 045");
+    .expect("undo migration 045");
+    assert_eq!(
+        pending_schema_versions(&conn).expect("pending versions"),
+        [45],
+        "the timed run applies migration 045 alone"
+    );
     let start = Instant::now();
-    run_migrations(&conn).expect("migrate to 045");
+    run_migrations(&conn).expect("apply migration 045");
     let migration_ms = start.elapsed().as_millis();
     let keyed: i64 = conn
         .query_row(

@@ -332,7 +332,7 @@ describe("connectionDisplay", () => {
   it("says a local runtime wants its own key instead of blaming a key it was never sent", () => {
     hoisted.ai.provider = "jan";
     const refused = {
-      text: "Jan asks for an API key. Jotra sends no key to a server on this computer.",
+      text: "Jan asks for an API key. Save the one it uses under API key.",
       tone: "error",
     };
     expect(

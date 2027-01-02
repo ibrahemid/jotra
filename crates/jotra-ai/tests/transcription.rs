@@ -24,6 +24,7 @@ fn ai(provider: &str, base_url: &str, rewrite: bool) -> AiConfig {
         base_url: base_url.to_string(),
         model: "llama3".to_string(),
         consented_hosts: Vec::new(),
+        local_keys: Vec::new(),
         rewrite: AiRewriteConfig { enabled: rewrite },
         chat: AiChatConfig::default(),
     }

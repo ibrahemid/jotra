@@ -67,7 +67,7 @@ const PROGRAMS_PAGE: readonly AppId[] = ["programs"];
 const DICTATION_PAGE: readonly AppId[] = ["dictation"];
 
 export const SETTINGS_INDEX: SettingEntry[] = [
-  { id: "notes.folder", section: "general", title: "Folder", description: "New files are saved here. Move… puts them in a folder you pick.", keywords: ["files", "folder", "where are my files", "location", "path", "finder", "backup", "sync", "icloud", "dropbox"] },
+  { id: "notes.folder", section: "general", title: "Folder", description: "New files are saved here. Move… puts them in a folder you pick. Use another folder… switches to a folder you already have and moves nothing.", keywords: ["files", "folder", "where are my files", "location", "path", "finder", "backup", "sync", "icloud", "dropbox"] },
   { id: "files.default_extension", section: "general", title: "Default format", description: "For files you create. A file you name keeps the extension you type.", keywords: ["format", "default", "extension", "txt", "text", "plain text", "md", "markdown", "new file"] },
   { id: "files.image_folder", section: "general", title: "Image folder", description: "Where an image pasted or dropped into a Markdown file is saved, inside that file's folder. Empty saves it beside the file.", keywords: ["image", "images", "picture", "paste", "drop", "screenshot", "assets", "attachments", "markdown"] },
   { id: "hotkey.toggle", section: "general", title: "Show and hide Jotra", description: "Works from any app, even while Jotra is hidden.", keywords: ["shortcut", "global", "hotkey", "summon", "show", "hide", "window", "chord", "keyboard", "toggle", "from any app", "taken"] },

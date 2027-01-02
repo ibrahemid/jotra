@@ -9,7 +9,7 @@ const names = getReleaseNames(release);
 ---
 <Prose title="Open your Obsidian folder in Jotra" description="Point Jotra at the folder Obsidian uses. Links, properties and tags read as written, nothing in it is copied or converted, and Obsidian keeps working from the same files." path="/guides/obsidian-vault-files/" lead="There is no import step. Jotra reads the folder where it is, and Obsidian keeps working from it.">
   <h2>1. Point Jotra at the folder</h2>
-  <p>Settings, General, Folder, Move…: choose the folder Obsidian uses. The files already in Jotra's folder move into it; if a name is in both, nothing moves. Jotra reads it once, then follows changes on disk. Nothing in it is copied, converted or rewritten. To try it without changing that setting, start Jotra with <code>{names.notesDirVariable}</code> set to the folder instead.</p>
+  <p>Settings, General, Folder, Use another folder…: choose the folder Obsidian uses. No file moves; the files in Jotra's own folder stay there. Jotra reads the chosen folder once, then follows changes on disk. Nothing in it is copied, converted or rewritten. To try it without changing that setting, start Jotra with <code>{names.notesDirVariable}</code> set to the folder instead.</p>
   <Capture name="obsidian-folder" alt="A folder written in Obsidian open in Jotra: the tree in the sidebar and a Markdown file in Inline mode" />
   <h2>2. Switch on the apps you used</h2>
   <p>Backlinks, the graph and the tag list are apps in Jotra, off in a new install until you switch them on, in the setup screen or in Settings, Apps: Connections for the files that link here, the outline and the properties; Graph for the map of the folder; Tags for the tag list in the sidebar.</p>

@@ -15,7 +15,7 @@ use jotra_storage::schema_meta::{self, KEY_NOTES_MIGRATION_REPORT};
 use jotra_tauri_lib::commands::buffer::save_buffer_content_inner;
 use jotra_tauri_lib::commands::notes::{
     dismiss_notes_migration_report_inner, move_archived_notes_inner, move_notes_folder_to,
-    notes_folder_info, notes_migration_report,
+    notes_folder_info, notes_migration_report, use_notes_folder_at,
 };
 use jotra_tauri_lib::state::{
     resolve_and_create_notes_root, AppState, NotesRootFallback, NotesRootFallbackReason,
@@ -53,6 +53,7 @@ fn seed_row(state: &AppState, id: &str, source_path: Option<&str>) {
         size_bytes: 0,
         line_ending: jotra_core::notes::line_ending::LineEnding::Lf,
         encoding: None,
+        view_choices: Default::default(),
     };
     let store = state.store.lock().expect("lock");
     store.open_from_path(&doc, "").expect("insert row");
@@ -922,4 +923,88 @@ fn a_move_waits_for_an_open_note_whose_save_is_still_landing() {
         assert_eq!(outcome.moved, 1);
     });
     assert!(!note.exists());
+}
+
+#[test]
+fn using_another_folder_moves_nothing_and_lists_what_it_holds() {
+    let dir = TempDir::new().expect("temp");
+    let state = make_state(&dir);
+    let from = state.notes_root();
+    let old = from.join("Old.md");
+    std::fs::write(&old, "portable old").expect("seed");
+    state.notes_index.index_path(&old).expect("index");
+    let to = dir.path().join("Vault");
+    std::fs::create_dir_all(&to).expect("folder");
+    std::fs::write(to.join("New.md"), "portable new").expect("seed");
+
+    let in_force = use_notes_folder_at(&state, &to).expect("use");
+
+    let to = jotra_tauri_lib::security::canonicalize_root(&to).expect("canonical");
+    assert_eq!(in_force, to.to_string_lossy());
+    assert_eq!(state.notes_root(), to);
+    assert_eq!(
+        state.config.lock().expect("lock").notes.root.as_deref(),
+        Some(in_force.as_str())
+    );
+    assert_eq!(std::fs::read_to_string(&old).expect("read"), "portable old");
+    assert_eq!(
+        std::fs::read_dir(&to).expect("list").count(),
+        1,
+        "nothing was written into the folder"
+    );
+
+    state
+        .notes_index
+        .reconcile(&to, &|| false, &|_| false)
+        .expect("the walk the change asks for");
+    assert_eq!(
+        index_paths(&state, "portable"),
+        vec![jotra_storage::notes_index::index_key(&to.join("New.md"))]
+    );
+}
+
+#[test]
+fn a_tab_keeps_saving_to_the_folder_jotra_left_until_it_closes() {
+    let dir = TempDir::new().expect("temp");
+    let state = make_state(&dir);
+    let note = state.notes_root().join("Open.md");
+    std::fs::write(&note, "before").expect("seed");
+    seed_row(&state, "open", Some(&note.to_string_lossy()));
+    let to = dir.path().join("Vault");
+    std::fs::create_dir_all(&to).expect("folder");
+
+    use_notes_folder_at(&state, &to).expect("use");
+
+    save_buffer_content_inner(&state, "open", "after").expect("save");
+    assert_eq!(std::fs::read_to_string(&note).expect("read"), "after");
+    jotra_tauri_lib::commands::buffer::close_buffer_inner(&state, "open").expect("close");
+    assert!(
+        jotra_tauri_lib::commands::file::authorize_source_write(&state, &note.to_string_lossy())
+            .is_err(),
+        "a closed file outside the folder is not writable"
+    );
+}
+
+#[test]
+fn another_folder_may_be_inside_the_old_one_but_never_hold_jotras_data() {
+    let dir = TempDir::new().expect("temp");
+    let state = make_state(&dir);
+    let from = state.notes_root();
+
+    let error = use_notes_folder_at(&state, &state.jotra_dir.clone()).expect_err("refused");
+    assert_eq!(
+        error,
+        "Jotra keeps its own data in that folder, so it cannot also hold your files."
+    );
+    assert!(use_notes_folder_at(&state, &from.join("absent")).is_err());
+    assert!(!from.join("absent").exists());
+    assert_eq!(state.notes_root(), from);
+
+    let inside = from.join("Vault");
+    std::fs::create_dir_all(&inside).expect("folder");
+    use_notes_folder_at(&state, &inside).expect("use");
+    assert_eq!(
+        state.notes_root(),
+        jotra_tauri_lib::security::canonicalize_root(&inside).expect("canonical")
+    );
 }

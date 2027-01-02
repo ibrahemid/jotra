@@ -45,7 +45,7 @@ function providerTable(source: string): string {
 }
 
 function stringConstant(source: string, name: string): string | undefined {
-  return source.match(new RegExp(`const ${name}: &str = "([^"]*)";`))?.[1];
+  return source.match(new RegExp(`const ${name}: &str =\\s+"([^"]*)";`))?.[1];
 }
 
 function numberConstant(source: string, name: string): number | undefined {

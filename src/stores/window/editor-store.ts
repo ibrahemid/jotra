@@ -32,6 +32,7 @@ import {
   restoreNoteFile,
   saveBufferAsUtf8,
   saveNoteTo,
+  setBufferViewChoice,
   setBufferViewPosition,
   type NoteDiskAnswer,
   type UnmadeFile,
@@ -1502,6 +1503,16 @@ export function createEditorStore(options: EditorStoreOptions = {}) {
       next.set(id, { ...(current.get(id) ?? NO_OVERRIDES), [feature]: on });
       return next;
     });
+    void setBufferViewChoice(id, feature, on).catch(() =>
+      logFailure("wrapping or highlighting chosen for a file could not be kept"),
+    );
+  }
+
+  /** Takes up the choices kept on a file's row, unless this session made some. */
+  function restoreOverrides(id: string, kept: FileOverrides | undefined) {
+    if (kept === undefined || (kept.wrap === undefined && kept.highlight === undefined)) return;
+    if (overrides().has(id)) return;
+    setOverrides((current) => new Map(current).set(id, kept));
   }
 
   /** The tier a note opened in this session, or null for one not loaded yet. */
@@ -1834,7 +1845,7 @@ export function createEditorStore(options: EditorStoreOptions = {}) {
       setLargeFileMode: (mode: FileOpenMode | null) => slotOf().setLargeFileMode(mode),
       longestLine: () => slotOf().longestLine(),
       setLongestLine: (longest: number) => slotOf().setLongestLine(longest),
-      overridesOf, setOverride,
+      overridesOf, setOverride, restoreOverrides,
       tierOf, recordTier,
       tierOffer: () => slotOf().tierOffer(),
       offerTier: (change: TierChange | null) => offerTier(slotOf(), change),

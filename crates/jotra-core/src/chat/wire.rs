@@ -537,13 +537,18 @@ pub enum Delta {
     Text(String),
     /// The reply is complete.
     Done,
-    /// The reply ended because it reached the token ceiling, so what arrived
-    /// is the start of a reply rather than the whole of one.
+    /// The reply ended before the model was finished: it reached the token
+    /// ceiling or the end of the context window, or a filter stopped it. What
+    /// arrived is the start of a reply rather than the whole of one.
     ///
     /// The caller treats it as the end of the stream and says so: a proposal
     /// cut off mid-note is dropped as unterminated, and a reply that stops
     /// mid-sentence with no word about it reads as a broken feature.
     Truncated,
+    /// The model gave its reason for stopping, and the reply is whole. The end
+    /// of the stream follows, and a server that closes without marking it has
+    /// still said this much.
+    Stopped,
     /// The provider reported a failure mid-stream.
     ///
     /// Nothing the server wrote comes out with it. The frame's `type` and
@@ -597,8 +602,9 @@ fn parse_anthropic_payload(payload: &str) -> Delta {
             .and_then(|delta| delta.get("stop_reason"))
             .and_then(Value::as_str)
         {
-            Some("max_tokens") => Delta::Truncated,
-            _ => Delta::Ignore,
+            Some("max_tokens" | "model_context_window_exceeded" | "refusal") => Delta::Truncated,
+            Some(_) => Delta::Stopped,
+            None => Delta::Ignore,
         },
         Some("message_stop") => Delta::Done,
         Some("error") => Delta::Failed,
@@ -627,17 +633,18 @@ fn parse_openai_payload(payload: &str) -> Delta {
             return Delta::Text(text.to_string());
         }
     }
-    // The ceiling was reached. Read after the text because a server that
+    // Why the model stopped. Read after the text because a server that
     // carries both in one frame has still said something; every server this
     // is written against sends the reason in a frame of its own.
-    if value
+    match value
         .get("choices")
         .and_then(|choices| choices.get(0))
         .and_then(|choice| choice.get("finish_reason"))
         .and_then(Value::as_str)
-        .is_some_and(|reason| reason == "length")
     {
-        return Delta::Truncated;
+        Some("length" | "content_filter") => return Delta::Truncated,
+        Some(_) => return Delta::Stopped,
+        None => {}
     }
     // A server that fails mid-stream sends one of these and closes. Without
     // this arm the reply reads as complete and empty, which is a failed

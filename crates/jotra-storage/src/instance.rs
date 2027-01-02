@@ -54,7 +54,18 @@ pub enum InstanceLockError {
 /// ends.
 #[derive(Debug)]
 pub struct InstanceLock {
-    _file: File,
+    file: File,
+}
+
+/// Unlocks the file rather than only closing it. A process started by this one
+/// holds a copy of the handle until it runs its own program, and the lock would
+/// stand until that copy closes too.
+impl Drop for InstanceLock {
+    fn drop(&mut self) {
+        if let Err(error) = self.file.unlock() {
+            tracing::warn!(%error, "the data folder lock is left to close with its file");
+        }
+    }
 }
 
 /// Where the lock sits inside `jotra_dir`.
@@ -85,7 +96,7 @@ pub fn acquire(jotra_dir: &Path) -> Result<InstanceLock, InstanceLockError> {
         .open(lock_path(jotra_dir))
         .map_err(InstanceLockError::Unavailable)?;
     match file.try_lock() {
-        Ok(()) => Ok(InstanceLock { _file: file }),
+        Ok(()) => Ok(InstanceLock { file }),
         Err(TryLockError::WouldBlock) => Err(InstanceLockError::Held),
         Err(TryLockError::Error(error)) => Err(InstanceLockError::Unavailable(error)),
     }
@@ -273,4 +284,19 @@ fn is_request_file(path: &Path) -> bool {
         return false;
     };
     !name.starts_with('.') && name.ends_with(".json")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_dropped_claim_frees_the_folder_while_a_copy_of_its_handle_is_open() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let lock = acquire(dir.path()).expect("claim");
+        let _held_by_a_child = lock.file.try_clone().expect("copy");
+        drop(lock);
+        assert!(!is_held(dir.path()));
+        acquire(dir.path()).expect("the folder is free");
+    }
 }

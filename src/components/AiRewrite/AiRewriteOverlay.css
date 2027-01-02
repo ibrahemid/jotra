@@ -56,6 +56,10 @@
   color: var(--jotra-status-error);
 }
 
+.ai-overlay-status[data-status="cut"] {
+  color: var(--jotra-fg);
+}
+
 .ai-overlay-instruction {
   display: flex;
 }

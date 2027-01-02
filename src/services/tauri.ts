@@ -298,6 +298,14 @@ export async function pickNotesFolder(): Promise<MoveNotesOutcome | null> {
   return invoke("pick_notes_folder");
 }
 
+/**
+ * Asks for a folder and uses it as it is: no file moves. Answers the folder in
+ * force, or `null` if nothing was picked.
+ */
+export async function pickOtherNotesFolder(): Promise<string | null> {
+  return invoke("pick_other_notes_folder");
+}
+
 /** What the one-time pass that turned every note into a file did. */
 export interface NotesMigrationReport {
   ran_at: string;
@@ -607,6 +615,20 @@ export async function setBufferViewPosition(
   scrollPos: number,
 ): Promise<void> {
   return invoke("set_buffer_view_position", { id, cursorPos, scrollPos });
+}
+
+/** Keeps whether wrapping or highlighting is on for a note's file. */
+export async function setBufferViewChoice(
+  id: string,
+  feature: "wrap" | "highlight",
+  on: boolean,
+): Promise<void> {
+  return invoke("set_buffer_view_choice", { id, feature, on });
+}
+
+/** Keeps the open tabs in the order `ids` gives, across launches too. */
+export async function reorderTabs(ids: string[]): Promise<void> {
+  return invoke("reorder_tabs", { ids });
 }
 
 /**
@@ -1469,11 +1491,20 @@ export async function importDroppedImages(
 }
 
 
-import type { DirListing, WorkspaceEntry } from "../types/workspace";
+import type { DirListing, PickedNewFile, WorkspaceEntry } from "../types/workspace";
 export type { DirListing, WorkspaceEntry };
 
 export async function pickWorkspaceFolder(): Promise<string | null> {
   return invoke("pick_workspace_folder");
+}
+
+/**
+ * Asks where a new file goes, the system's panel opened at `folder`, and makes
+ * it there. A file already at the place picked is left as it is. `null` when
+ * they cancelled.
+ */
+export async function pickNewFile(folder: string): Promise<PickedNewFile | null> {
+  return invoke("pick_new_file", { folder });
 }
 
 export async function clearWorkspaceRoot(): Promise<void> {

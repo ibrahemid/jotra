@@ -31,7 +31,7 @@ import SaveMarker from "../SaveMarker/SaveMarker";
 import type { PendingDownload } from "../../stores/window/download-store";
 import { logFailure } from "../../lib/log";
 import type { PaneId } from "../../lib/pane-layout";
-import { draggedTab, dropPane, endTabDrag, moveTabDrag, registerStrip, startTabDrag } from "./tab-drag";
+import { dragX, draggedTab, endTabDrag, moveTabDrag, registerStrip, startTabDrag, tabDrop } from "./tab-drag";
 import { createTitleBarRegion } from "../TitleBar/title-bar-region";
 import "./TabBar.css";
 
@@ -101,7 +101,7 @@ export default function TabBar(props: Props) {
   }
 
   onMount(() => {
-    if (stripRef) onCleanup(registerStrip(pane(), stripRef));
+    if (stripRef) onCleanup(registerStrip(pane(), { el: stripRef, tabAfter }));
     measureClip();
     if (!listRef || typeof ResizeObserver === "undefined") return;
     const observer = new ResizeObserver(() => measureClip());
@@ -291,8 +291,50 @@ export default function TabBar(props: Props) {
     tabEls.get(successor)?.focus();
   }
 
-  // A tab dragged onto the other pane's strip moves there (ADR-056). The
-  // drag starts once the pointer has travelled, so a click stays a click.
+  // The first tab whose middle is past `x`, which a drop there goes in front of.
+  function tabAfter(x: number): string | null {
+    for (const tab of tabs()) {
+      const box = tabEls.get(tab.id)?.closest(".tab")?.getBoundingClientRect();
+      if (box && x < box.left + box.width / 2) return tab.id;
+    }
+    return null;
+  }
+
+  // The tab the insertion line stands at, and the side it stands on. None while
+  // a drop would leave the strip as it is.
+  const insertion = createMemo((): { id: string; side: "before" | "after" } | null => {
+    const at = tabDrop();
+    const drag = draggedTab();
+    if (at === null || drag === null || at.pane !== pane()) return null;
+    const ids = tabs().map((tab) => tab.id);
+    const from = ids.indexOf(drag.id);
+    const to = at.before === null ? ids.length : ids.indexOf(at.before);
+    if (from !== -1 && (to === from || to === from + 1)) return null;
+    if (at.before !== null) return { id: at.before, side: "before" };
+    return ids.length > 0 ? { id: ids[ids.length - 1], side: "after" } : null;
+  });
+
+  // A strip longer than its pane scrolls while the tab is held at its edge.
+  const EDGE_PX = 32;
+  const EDGE_STEP_PX = 12;
+  createEffect(() => {
+    if (draggedTab() === null || tabDrop()?.pane !== pane()) return;
+    let frame = requestAnimationFrame(function step() {
+      const el = listRef;
+      const x = dragX();
+      if (el && x !== null) {
+        const box = el.getBoundingClientRect();
+        if (x < box.left + EDGE_PX) el.scrollLeft -= EDGE_STEP_PX;
+        else if (x > box.right - EDGE_PX) el.scrollLeft += EDGE_STEP_PX;
+      }
+      frame = requestAnimationFrame(step);
+    });
+    onCleanup(() => cancelAnimationFrame(frame));
+  });
+
+  // A dragged tab lands at the insertion line, in its own strip or the other
+  // pane's (ADR-056). The drag starts once the pointer has travelled, so a
+  // click stays a click.
   let dragFrom: { id: string; x: number; y: number; pointer: number } | null = null;
   let suppressClick = false;
 
@@ -305,7 +347,7 @@ export default function TabBar(props: Props) {
   function onTabPointerMove(e: PointerEvent) {
     if (!dragFrom || e.pointerId !== dragFrom.pointer) return;
     if (draggedTab() === null) {
-      if (!win.panes.isSplit() || Math.hypot(e.clientX - dragFrom.x, e.clientY - dragFrom.y) < 6) return;
+      if (Math.hypot(e.clientX - dragFrom.x, e.clientY - dragFrom.y) < 6) return;
       (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
       startTabDrag(dragFrom.id, pane());
     }
@@ -319,7 +361,7 @@ export default function TabBar(props: Props) {
     if (draggedTab() === null) return;
     suppressClick = true;
     const target = endTabDrag(e.clientX, e.clientY);
-    if (target !== null && target !== pane()) win.tabs.moveToOtherPane(id, pane());
+    if (target !== null) win.tabs.dropTab(id, pane(), target.pane, target.before);
   }
 
   function onTabPointerCancel() {
@@ -339,7 +381,7 @@ export default function TabBar(props: Props) {
     <div
       ref={stripRef}
       class="tabbar"
-      classList={{ "is-drop-target": dropPane() === pane() && draggedTab()?.from !== pane() }}
+      classList={{ "is-drop-target": tabDrop()?.pane === pane() && draggedTab()?.from !== pane() }}
       data-platform={platform}
       onMouseDown={emptyStrip.onMouseDown}
       onDblClick={emptyStrip.onDblClick}
@@ -379,7 +421,11 @@ export default function TabBar(props: Props) {
             return (
               <div
                 class={`tab ${isActive() ? "tab-active" : ""}`}
-                classList={{ "tab-removed": isRemoved() }}
+                classList={{
+                  "tab-removed": isRemoved(),
+                  "is-drop-before": insertion()?.id === tab.id && insertion()?.side === "before",
+                  "is-drop-after": insertion()?.id === tab.id && insertion()?.side === "after",
+                }}
                 role="presentation"
                 data-no-drag
                 onContextMenu={(e) => handleContextMenu(e, tab.id)}

@@ -22,7 +22,7 @@
 //!   Prompt text, response text, and keys never reach the logs or error
 //!   strings shown to the user.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::convert::Infallible;
 use std::sync::Mutex;
 use std::time::Duration;
@@ -85,6 +85,9 @@ pub struct AiState {
     /// a send be refused before a request is built, without the send reading
     /// the network itself. Never persisted.
     catalogs: Mutex<HashMap<String, ModelCatalog>>,
+    /// Local providers a key was saved for. The store is asked about no other
+    /// local provider.
+    local_keys: Mutex<HashSet<String>>,
 }
 
 impl AiState {
@@ -101,6 +104,48 @@ impl AiState {
             key_cache: Mutex::new(HashMap::new()),
             tasks: Mutex::new(HashMap::new()),
             catalogs: Mutex::new(HashMap::new()),
+            local_keys: Mutex::new(HashSet::new()),
+        }
+    }
+
+    /// Takes up the local providers the config says a key was saved for.
+    pub fn restore_local_keys(&self, providers: &[String]) {
+        let mut local = recover_poison(
+            self.local_keys.lock(),
+            "jotra_ai::connection::restore_local_keys",
+        );
+        local.extend(
+            providers
+                .iter()
+                .filter(|id| providers::is_local(id))
+                .cloned(),
+        );
+    }
+
+    /// Whether the store may be asked for a provider's key. A local provider
+    /// has one only once it was saved, and asking for one that is not there
+    /// could raise a password prompt for nothing.
+    fn reads_store_for(&self, account: &str) -> bool {
+        !providers::is_local(account)
+            || recover_poison(
+                self.local_keys.lock(),
+                "jotra_ai::connection::reads_store_for",
+            )
+            .contains(account)
+    }
+
+    fn note_local_key(&self, provider: &str, saved: bool) {
+        if !providers::is_local(provider) {
+            return;
+        }
+        let mut local = recover_poison(
+            self.local_keys.lock(),
+            "jotra_ai::connection::note_local_key",
+        );
+        if saved {
+            local.insert(provider.to_string());
+        } else {
+            local.remove(provider);
         }
     }
 
@@ -137,7 +182,7 @@ impl AiState {
     pub fn held_key(&self, account: &str) -> Result<Option<String>, KeyStoreUnread> {
         let memory = recover_poison(self.keys.lock(), "jotra_ai::connection::held_key");
         let cache = recover_poison(self.key_cache.lock(), "jotra_ai::connection::held_key");
-        resolve_held_key(&cache, &memory, account)
+        resolve_held_key(&cache, &memory, account, self.reads_store_for(account))
     }
 
     /// Whether a key is stored for one account, and whether it is confined to
@@ -156,6 +201,7 @@ impl AiState {
         }
         let mut memory = recover_poison(self.keys.lock(), "jotra_ai::connection::set_key");
         invalidate_keychain_cache(self, provider);
+        self.note_local_key(provider, true);
         match self.store.set(provider, key) {
             Ok(()) => {
                 memory.remove(provider);
@@ -184,6 +230,7 @@ impl AiState {
         if let Err(reason) = self.store.delete(provider) {
             tracing::debug!(error = %reason, "key store delete failed");
         }
+        self.note_local_key(provider, false);
         AiKeyState {
             is_set: false,
             memory_only: false,
@@ -222,7 +269,12 @@ impl Default for AiState {
 /// [`resolve_stored_key`] against this session's store, with a store failure
 /// read as "nothing here" so the caller falls through to the memory map.
 fn cached_store_get(ai: &AiState, account: &str) -> Option<String> {
-    match resolve_stored_key(ai.store.as_ref(), &ai.key_cache, account) {
+    match resolve_stored_key(
+        ai.store.as_ref(),
+        &ai.key_cache,
+        account,
+        ai.reads_store_for(account),
+    ) {
         Ok(found) => found,
         Err(reason) => {
             tracing::debug!(error = %reason, "key store read failed; falling back to memory");
@@ -290,17 +342,25 @@ pub struct AiEndpointState {
     pub is_on_device: bool,
 }
 
-/// Whether answering "is a key set?" for this config needs the OS keychain at
-/// all. A local endpoint never uses a key, so asking would raise a system
+/// Whether answering "is a key set?" for this config has anything to ask. An
+/// endpoint that never uses a key has nothing, and asking could raise a system
 /// password prompt to compute a value nothing reads.
 pub fn needs_key_lookup(cfg: &AiConfig) -> bool {
     polish::resolve_endpoint(&cfg.effective_base_url())
-        .map(|t| t.takes_key())
+        .map(|t| takes_key(&t, &cfg.provider))
         .unwrap_or(false)
 }
 
+/// Whether a request to `target` may carry `provider`'s key. Besides the
+/// endpoints [`polish::EndpointTarget::takes_key`] allows, a local provider's
+/// own key goes to that provider on this machine. A typed address on this
+/// machine gets none: its key may have been saved for another host.
+pub(crate) fn takes_key(target: &polish::EndpointTarget, provider: &str) -> bool {
+    target.takes_key() || (!target.is_hosted && providers::is_local(provider))
+}
+
 /// The key a request to `target` carries: the one stored for `provider`, read
-/// only when the target takes one ([`polish::EndpointTarget::takes_key`]). A
+/// only when the target takes one ([`takes_key`]). A
 /// key stored for a provider is never sent over plain http to an address on a
 /// private network, whichever host it was saved for.
 pub(crate) fn stored_key_for(
@@ -308,7 +368,7 @@ pub(crate) fn stored_key_for(
     provider: &str,
     read_key: impl FnOnce(&str) -> Option<String>,
 ) -> Option<String> {
-    if target.takes_key() {
+    if takes_key(target, provider) {
         read_key(provider)
     } else {
         None
@@ -323,7 +383,7 @@ pub fn endpoint_state_from(cfg: &AiConfig, key_state: AiKeyState) -> AiEndpointS
     match polish::resolve_endpoint(&cfg.effective_base_url()) {
         Ok(target) => AiEndpointState {
             is_consented: !target.is_hosted || is_consented(cfg, &target.host),
-            sends_key: key_state.is_set && target.takes_key(),
+            sends_key: key_state.is_set && takes_key(&target, &cfg.provider),
             host: Some(target.host),
             host_port: Some(target.host_port),
             is_hosted: target.is_hosted,
@@ -467,7 +527,7 @@ pub(crate) fn prepare_action(
             None => None,
         }
     } else {
-        None
+        stored_key_for(&target, &cfg.provider, lookup_key)
     };
 
     let wire = cfg.wire();
@@ -572,7 +632,7 @@ impl OnDeviceReply {
                 self.sent = snapshot;
                 Some(StreamEvent::Chunk(added))
             }
-            OnDeviceEvent::Done => Some(StreamEvent::Done),
+            OnDeviceEvent::Done => Some(StreamEvent::Done { truncated: false }),
             OnDeviceEvent::Failed(code) => {
                 let failure = OnDeviceFailure::from_code(code);
                 tracing::warn!(reason = failure.as_str(), "on-device rewrite failed");
@@ -671,14 +731,22 @@ pub fn is_consented(cfg: &AiConfig, host: &str) -> bool {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StreamEvent {
     Chunk(String),
-    Done,
+    /// The reply ended. `truncated` says the model did not finish it, so what
+    /// arrived is the start of a text and never stands in for the whole.
+    Done {
+        truncated: bool,
+    },
     Error(String),
 }
 
 /// One parsed SSE `data:` line.
 enum SseLine {
     Chunk(String),
-    Done,
+    Done {
+        truncated: bool,
+    },
+    /// The model said the reply is whole; the end of the stream follows.
+    Stopped,
     /// The server reported a failure mid-stream. Carries nothing it wrote: an
     /// error frame's fields are response text, which can quote the request.
     Failed,
@@ -696,9 +764,9 @@ const STREAM_FAILED: &str = "The model server ended the reply.";
 fn parse_sse_line(provider: Provider, line: &str) -> SseLine {
     match chat::parse_delta(provider, line) {
         jotra_core::chat::Delta::Text(content) => SseLine::Chunk(content),
-        // A reply cut off at the token ceiling still ends the stream. The
-        // rewrite surface has nowhere to say so, so it takes what arrived.
-        jotra_core::chat::Delta::Done | jotra_core::chat::Delta::Truncated => SseLine::Done,
+        jotra_core::chat::Delta::Done => SseLine::Done { truncated: false },
+        jotra_core::chat::Delta::Truncated => SseLine::Done { truncated: true },
+        jotra_core::chat::Delta::Stopped => SseLine::Stopped,
         jotra_core::chat::Delta::Failed => SseLine::Failed,
         jotra_core::chat::Delta::Ignore => SseLine::Ignore,
     }
@@ -822,6 +890,7 @@ pub async fn run_rewrite_stream(
 
     let mut stream = response.bytes_stream();
     let mut lines = SseLines::default();
+    let mut is_whole = false;
     loop {
         let item = tokio::select! {
             biased;
@@ -850,10 +919,11 @@ pub async fn run_rewrite_stream(
         for line in complete {
             match parse_sse_line(prepared.provider, &line) {
                 SseLine::Chunk(content) => on_event(StreamEvent::Chunk(content)),
-                SseLine::Done => {
-                    on_event(StreamEvent::Done);
+                SseLine::Done { truncated } => {
+                    on_event(StreamEvent::Done { truncated });
                     return;
                 }
+                SseLine::Stopped => is_whole = true,
                 // Ending as Done would hand back an empty rewrite that reads
                 // as a model with nothing to say.
                 SseLine::Failed => {
@@ -869,7 +939,11 @@ pub async fn run_rewrite_stream(
     if cancel.is_cancelled() {
         return;
     }
-    on_event(StreamEvent::Done);
+    // The server closed without marking the end. Its last word on whether the
+    // model was finished is all there is to go by.
+    on_event(StreamEvent::Done {
+        truncated: !is_whole,
+    });
 }
 
 /// How much of a refusal body is read before the rest is dropped.
@@ -1336,8 +1410,7 @@ fn list_gate(cfg: &AiConfig) -> Result<ListTargets, ModelListError> {
 ///
 /// Reading a key can raise a system password prompt and puts a credential in
 /// memory, so a list that will not be sent must never reach one: `read_key` is
-/// called only once [`list_gate`] has allowed the request, and not at all for a
-/// local endpoint.
+/// called only once [`list_gate`] has allowed the request.
 fn gated_list_key<F>(
     cfg: &AiConfig,
     read_key: F,
@@ -1772,6 +1845,7 @@ mod tests {
             base_url: String::new(),
             model: "llama3".to_string(),
             consented_hosts: Vec::new(),
+            local_keys: Vec::new(),
             rewrite: jotra_core::config::AiRewriteConfig { enabled: true },
             chat: jotra_core::config::AiChatConfig::default(),
         }
@@ -1838,7 +1912,7 @@ mod tests {
     fn parse_sse_recognizes_done_and_ignores_noise() {
         assert!(matches!(
             parse_sse_line(Provider::OpenAiCompatible, "data: [DONE]"),
-            SseLine::Done
+            SseLine::Done { truncated: false }
         ));
         assert!(matches!(
             parse_sse_line(Provider::OpenAiCompatible, ": keep-alive"),
@@ -1906,7 +1980,7 @@ mod tests {
         );
         assert!(matches!(
             parse_sse_line(Provider::OpenAiCompatible, &lines[1]),
-            SseLine::Done
+            SseLine::Done { truncated: false }
         ));
     }
 
@@ -2015,7 +2089,10 @@ mod tests {
             reply.event(OnDeviceEvent::Snapshot("Hello, wörld".to_string())),
             Some(StreamEvent::Chunk("lo, wörld".to_string()))
         );
-        assert_eq!(reply.event(OnDeviceEvent::Done), Some(StreamEvent::Done));
+        assert_eq!(
+            reply.event(OnDeviceEvent::Done),
+            Some(StreamEvent::Done { truncated: false })
+        );
 
         let mut changed = OnDeviceReply::default();
         changed.event(OnDeviceEvent::Snapshot("Hello".to_string()));
@@ -2120,7 +2197,7 @@ mod tests {
             vec![
                 StreamEvent::Chunk("Hel".to_string()),
                 StreamEvent::Chunk("lo".to_string()),
-                StreamEvent::Done,
+                StreamEvent::Done { truncated: false },
             ]
         );
         assert!(!bridge.stopped.load(Ordering::SeqCst));
@@ -2533,11 +2610,57 @@ mod tests {
     }
 
     #[test]
-    fn a_local_endpoint_never_needs_the_keychain() {
-        // Reading the keychain can raise a system password prompt on macOS.
-        // Asking for a key a local endpoint will never use is a prompt for
-        // nothing.
-        assert!(!needs_key_lookup(&base_cfg()));
+    fn a_typed_address_on_this_machine_never_needs_the_keychain() {
+        // Its key may have been saved for a host the address named before.
+        let cfg = custom_cfg("http://localhost:8080/v1");
+        assert!(!needs_key_lookup(&cfg));
+        let prepared =
+            prepare_request(&cfg, "proofread", "x", None, |_| panic!("read a key")).unwrap();
+        assert!(prepared.api_key.is_none());
+    }
+
+    #[test]
+    fn a_local_provider_sends_the_key_saved_for_it() {
+        let mut cfg = base_cfg();
+        cfg.provider = "jan".to_string();
+        let prepared = prepare_request(&cfg, "proofread", "x", None, |account| {
+            (account == "jan").then(|| "k".to_string())
+        })
+        .unwrap();
+        assert_eq!(prepared.api_key.as_deref(), Some("k"));
+        assert!(prepared.is_localhost);
+        assert!(cfg.consented_hosts.is_empty(), "no consent is asked for");
+
+        let state = endpoint_state_from(
+            &cfg,
+            AiKeyState {
+                is_set: true,
+                memory_only: false,
+            },
+        );
+        assert!(state.sends_key);
+    }
+
+    #[test]
+    fn the_store_is_asked_about_a_local_provider_only_once_a_key_was_saved_for_it() {
+        let ai = AiState::with_store(Box::new(NoReads));
+        assert_eq!(ai.key("jan"), None);
+        assert_eq!(ai.held_key("jan"), Ok(None));
+        assert!(!ai.key_state("jan").is_set);
+
+        let ai = AiState::with_store(Box::new(MemoryKeyStore::default()));
+        ai.set_key("jan", "k").expect("set");
+        assert_eq!(ai.key("jan").as_deref(), Some("k"));
+        assert_eq!(ai.key("ollama"), None);
+        ai.clear_key("jan");
+        assert_eq!(ai.key("jan"), None);
+
+        let store = MemoryKeyStore::default();
+        store.set("jan", "kept").expect("seeded");
+        let relaunched = AiState::with_store(Box::new(store));
+        assert_eq!(relaunched.key("jan"), None);
+        relaunched.restore_local_keys(&["jan".to_string(), "groq".to_string()]);
+        assert_eq!(relaunched.key("jan").as_deref(), Some("kept"));
     }
 
     #[test]
@@ -2719,8 +2842,14 @@ mod tests {
     fn a_local_provider_never_reads_the_store() {
         // A machine that never used AI must see no password prompt.
         let cache = empty_cache();
-        assert_eq!(resolve_stored_key(&NoReads, &cache, "ollama"), Ok(None));
-        assert_eq!(resolve_stored_key(&NoReads, &cache, "lmstudio"), Ok(None));
+        assert_eq!(
+            resolve_stored_key(&NoReads, &cache, "ollama", false),
+            Ok(None)
+        );
+        assert_eq!(
+            resolve_stored_key(&NoReads, &cache, "lmstudio", false),
+            Ok(None)
+        );
     }
 
     #[test]
@@ -2734,8 +2863,11 @@ mod tests {
             .expect("seeded");
 
         let cache = empty_cache();
-        assert_eq!(resolve_stored_key(&store, &cache, "anthropic"), Ok(None));
-        assert_eq!(resolve_stored_key(&store, &cache, "groq"), Ok(None));
+        assert_eq!(
+            resolve_stored_key(&store, &cache, "anthropic", true),
+            Ok(None)
+        );
+        assert_eq!(resolve_stored_key(&store, &cache, "groq", true), Ok(None));
         assert_eq!(
             store.get("chat:anthropic").expect("the store answered"),
             Some("sk-ant".to_string()),
@@ -2750,13 +2882,13 @@ mod tests {
         let cache = empty_cache();
 
         assert_eq!(
-            resolve_stored_key(&store, &cache, "anthropic"),
+            resolve_stored_key(&store, &cache, "anthropic", true),
             Ok(Some("sk-ant".to_string()))
         );
         // The second read asks the OS nothing.
         store.delete("anthropic").expect("removed behind the cache");
         assert_eq!(
-            resolve_stored_key(&store, &cache, "anthropic"),
+            resolve_stored_key(&store, &cache, "anthropic", true),
             Ok(Some("sk-ant".to_string()))
         );
     }
@@ -2883,7 +3015,8 @@ mod tests {
                 let mut collected = sink.lock().expect("events");
                 match event {
                     StreamEvent::Chunk(text) => collected.push(format!("chunk:{text}")),
-                    StreamEvent::Done => collected.push("done".to_string()),
+                    StreamEvent::Done { truncated: false } => collected.push("done".to_string()),
+                    StreamEvent::Done { truncated: true } => collected.push("cut".to_string()),
                     StreamEvent::Error(message) => collected.push(format!("error:{message}")),
                 }
             })
@@ -2906,7 +3039,8 @@ mod tests {
                 let mut ev = events_task.lock().unwrap();
                 match event {
                     StreamEvent::Chunk(c) => ev.push(format!("chunk:{c}")),
-                    StreamEvent::Done => ev.push("done".to_string()),
+                    StreamEvent::Done { truncated: false } => ev.push("done".to_string()),
+                    StreamEvent::Done { truncated: true } => ev.push("cut".to_string()),
                     StreamEvent::Error(m) => ev.push(format!("error:{m}")),
                 }
             })
@@ -2927,6 +3061,27 @@ mod tests {
         );
         let events = run_against(base, CancellationToken::new());
         assert_eq!(events, vec!["chunk:Hel", "chunk:lo", "done"]);
+    }
+
+    #[test]
+    fn a_reply_the_model_did_not_finish_ends_cut() {
+        let served = |body: &'static str| {
+            let base = spawn_mock(
+                "HTTP/1.1 200 OK",
+                "Content-Type: text/event-stream\r\nConnection: close\r\n",
+                body,
+            );
+            run_against(base, CancellationToken::new())
+        };
+        let at_the_ceiling = "data: {\"choices\":[{\"delta\":{\"content\":\"half\"}}]}\n\n\
+                    data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"length\"}]}\n\n\
+                    data: [DONE]\n\n";
+        assert_eq!(served(at_the_ceiling), vec!["chunk:half", "cut"]);
+        let closed_mid_reply = "data: {\"choices\":[{\"delta\":{\"content\":\"half\"}}]}\n\n";
+        assert_eq!(served(closed_mid_reply), vec!["chunk:half", "cut"]);
+        let closed_once_whole = "data: {\"choices\":[{\"delta\":{\"content\":\"all\"}}]}\n\n\
+                    data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n";
+        assert_eq!(served(closed_once_whole), vec!["chunk:all", "done"]);
     }
 
     #[test]
@@ -3162,9 +3317,9 @@ mod tests {
     }
 
     #[test]
-    fn a_local_list_reads_no_key_either() {
+    fn a_list_from_a_typed_address_on_this_machine_reads_no_key() {
         let reads = std::cell::Cell::new(0);
-        let (_, key) = gated_list_key(&base_cfg(), |_| {
+        let (_, key) = gated_list_key(&custom_cfg("http://localhost:8080/v1"), |_| {
             reads.set(reads.get() + 1);
             Some("a key".to_string())
         })

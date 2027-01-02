@@ -1,7 +1,8 @@
-import { createEffect, Show } from "solid-js";
+import { createEffect, createMemo, Show, untrack } from "solid-js";
 import { resolveNoteChange } from "../../lib/note-actions";
 import { useWindow } from "../WindowProvider/WindowProvider";
 import type { ChangeChoice } from "../../types/buffer";
+import type { PaneId } from "../../lib/pane-layout";
 import Button from "../Button/Button";
 import StatusIcon from "../Icon/StatusIcon";
 import "./EditorBar.css";
@@ -15,8 +16,12 @@ import "./EditorBar.css";
  * three answers keep both texts — the one that loses is written to its own
  * file first — so there is no wrong button here, only a slower way back.
  */
-export default function FileChangedBar(props: { noteId: string | null }) {
+export default function FileChangedBar(props: { noteId: string | null; pane: PaneId }) {
   const win = useWindow();
+  const ed = createMemo(() => win.editor.forPane(props.pane));
+  // Both panes can ask at once, so the names their labels hang on differ.
+  const textId = () => `file-changed-bar-text-${props.pane}`;
+  const detailId = () => `file-changed-bar-detail-${props.pane}`;
   let firstAction: HTMLButtonElement | undefined;
 
   // Asked only while the editor is holding this note. A tab that is still
@@ -25,7 +30,7 @@ export default function FileChangedBar(props: { noteId: string | null }) {
   // appears the moment the document does.
   const changed = () => {
     const id = props.noteId;
-    if (id === null || win.editor.currentBufferId() !== id) return null;
+    if (id === null || ed().currentBufferId() !== id) return null;
     return win.editor.isFileChangedOnDisk(id) ? id : null;
   };
 
@@ -33,15 +38,16 @@ export default function FileChangedBar(props: { noteId: string | null }) {
   // was in the editor. Answering it hands the focus straight back, and
   // CodeMirror puts the cursor back where it was holding it. A save asked for
   // while the question is up brings the focus back here too, which is what
-  // that keystroke means for this note.
+  // that keystroke means for this note. The pane without focus leaves the
+  // keyboard where it is.
   createEffect(() => {
     win.editor.pendingChangeAnswer();
-    if (changed() !== null) firstAction?.focus();
+    if (changed() !== null && untrack(win.panes.focused) === props.pane) firstAction?.focus();
   });
 
   async function answer(id: string, choice: ChangeChoice) {
     await resolveNoteChange(id, choice);
-    win.editor.focusEditor();
+    ed().focusEditor();
   }
 
   return (
@@ -50,15 +56,15 @@ export default function FileChangedBar(props: { noteId: string | null }) {
         <div
           class="editor-bar file-changed-bar"
           role="alertdialog"
-          aria-labelledby="file-changed-bar-text"
-          aria-describedby="file-changed-bar-detail"
+          aria-labelledby={textId()}
+          aria-describedby={detailId()}
         >
           <StatusIcon tone="question" />
           <div class="editor-bar-text">
-            <p class="editor-bar-heading" id="file-changed-bar-text">
+            <p class="editor-bar-heading" id={textId()}>
               This file changed on disk.
             </p>
-            <p class="editor-bar-heading editor-bar-note" id="file-changed-bar-detail">
+            <p class="editor-bar-heading editor-bar-note" id={detailId()}>
               Whichever you don't keep is saved beside it as a copy.
             </p>
           </div>

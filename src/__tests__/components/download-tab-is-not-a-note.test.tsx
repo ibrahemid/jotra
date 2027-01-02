@@ -105,7 +105,7 @@ async function windowWithADownloadRunning() {
     editor,
     counts: { counts: () => null, watch: () => () => {} },
     tabs: { closeTab: vi.fn() },
-    panes: { isSplit: () => false },
+    panes: { isSplit: () => false, focused: () => "left" },
     downloads,
     folderGraph: { isOpen: () => false },
   } as unknown as Record<string, unknown>;

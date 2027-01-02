@@ -44,6 +44,9 @@ import { bufferRegistry } from "../../../stores/global/buffer-registry";
 import { findStore } from "../../../stores/global/find-store";
 import { spellingStore } from "../../../stores/global/spelling";
 import { configStore } from "../../../stores/global/config";
+import { checkSpelling } from "../../../services/tauri";
+import { spellingEntries } from "../../../editor/spelling";
+import type { SpellingLint } from "../../../types/spelling";
 
 function mockBuffer(id: string): BufferDocument {
   return {
@@ -450,5 +453,47 @@ describe("focus moving to the other pane", () => {
     await vi.waitFor(() => expect(findStore.matches().total).toBe(1));
     expect(panes.view("right").dom.querySelectorAll(".cm-searchMatch")).toHaveLength(1);
     expect(attach).toHaveBeenLastCalledWith(panes.view("right"));
+  });
+
+  it("marks misspellings in both panes and counts the focused pane's", async () => {
+    const current = configStore.config();
+    await configStore.save({ ...current, spelling: { ...current.spelling, enabled: true } });
+    vi.mocked(checkSpelling).mockImplementation(async (text: string) => {
+      const lints = [];
+      for (let at = text.indexOf("teh"); at !== -1; at = text.indexOf("teh", at + 1)) {
+        lints.push({
+          fromUtf16: at, toUtf16: at + 3, message: "", kind: "spelling", suggestions: ["the"], confident: true,
+        } as unknown as SpellingLint);
+      }
+      return lints;
+    });
+    const a = mockBuffer("A");
+    const b = mockBuffer("B");
+    openTabs.push(a, b);
+    bufferContent.set("A", "teh cat\n");
+    bufferContent.set("B", "teh dog and teh bird\n");
+    const panes = await mountPanes(a);
+    panes.win().tabs.setActiveTabId("A");
+    panes.win().tabs.setActiveTabId("B");
+    panes.win().tabs.moveToOtherPane("B", "left");
+    panes.setRight(b);
+    await settle();
+
+    const marks = (pane: PaneId) => spellingEntries(panes.view(pane).state).length;
+    await vi.waitFor(() => expect([marks("left"), marks("right")]).toEqual([1, 2]), { timeout: 3000 });
+    expect(spellingStore.count()).toBe(2);
+
+    type(panes.view("left"), 0, "teh ");
+    await vi.waitFor(() => expect(marks("left")).toBe(2), { timeout: 3000 });
+    expect(spellingStore.count()).toBe(2);
+    type(panes.view("left"), 0, "teh ");
+    await vi.waitFor(() => expect(marks("left")).toBe(3), { timeout: 3000 });
+    expect(spellingStore.count()).toBe(2);
+
+    panes.win().tabs.focusOtherPane();
+    await vi.waitFor(() => expect(spellingStore.count()).toBe(3));
+    spellingStore.fixAll();
+    expect(panes.view("left").state.doc.toString()).toBe("the the the cat\n");
+    expect(panes.view("right").state.doc.toString()).toBe("teh dog and teh bird\n");
   });
 });

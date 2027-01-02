@@ -261,13 +261,16 @@ toggle off-track are derived from the neutrals, not authored.
 | `--writ-icon-size` | 20px | Phosphor Regular, one weight everywhere |
 | `--writ-icon-color` | `var(--writ-fg-muted)` | Accent only on the selected row |
 | `--writ-icon-opacity` | 0.85 | Rises to 1 on hover |
-| `--writ-motion` | 120 to 180ms `cubic-bezier(.33, 1, .68, 1)` | Fills and opacity only |
+| `--writ-motion` | 120 to 180ms `cubic-bezier(.33, 1, .68, 1)` | What moves is listed below |
 | `--writ-sidebar-width` | 240px | Resizable 200 to 320 |
 | `--writ-sidebar-row-pitch` | 28px | Fill 26px, 1px margin |
 | `--writ-space-7` | 32px | Added to the 2 / 4 / 8 / 12 / 16 / 24 ramp |
 
-Motion animates fills and opacity. Transform and layout animation are not in the
-system, and the 68 bare `ease` keywords are replaced by `var(--writ-motion)`.
+Motion animates fills and opacity, the width of the three side panels and the
+toolbar's inset beside them, a scrollbar's thickness, a switch's knob, progress
+bars, spinners and the microphone's level, and a rise of at most 8px as a panel
+opens, all timed by the motion tokens. No other transform or layout animation is
+in the system, and the 68 bare `ease` keywords are replaced by `var(--writ-motion)`.
 
 **Z-index**
 

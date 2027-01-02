@@ -307,7 +307,35 @@
   border-radius: var(--jotra-r-tab);
 }
 
-/* A tab dragged to the other pane's strip (ADR-056). */
+/* Where a dragged tab will land: a line in the gap between two tabs. */
+.tab {
+  position: relative;
+}
+
+.tab.is-drop-before::before,
+.tab.is-drop-after::after {
+  content: "";
+  position: absolute;
+  top: var(--jotra-space-1);
+  bottom: var(--jotra-space-1);
+  width: 2px;
+  background: var(--jotra-fg);
+  pointer-events: none;
+}
+
+.tab.is-drop-before::before {
+  left: -2px;
+}
+
+.tab.is-drop-before:first-child::before {
+  left: 0;
+}
+
+.tab.is-drop-after::after {
+  right: 0;
+}
+
+/* The tab being dragged, in its strip or to the other pane's (ADR-056). */
 .tab-label.is-dragged {
   opacity: 0.5;
 }

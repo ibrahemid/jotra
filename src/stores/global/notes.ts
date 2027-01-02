@@ -54,6 +54,16 @@ function createNotesStore() {
     return outcome;
   }
 
+  // Picks a folder that is already there and uses it. Nothing moves; answers
+  // whether the folder in use changed.
+  async function useAnother(): Promise<boolean> {
+    const before = root();
+    const chosen = await api.pickOtherNotesFolder();
+    if (chosen === null) return false;
+    await loadFolder();
+    return root() !== before;
+  }
+
   // Whether a path names a file the notes folder holds, so a row can be shown
   // the note actions rather than nothing. Comparison is on the string the
   // backend gave, which is already canonical; the backend re-checks before it
@@ -66,7 +76,7 @@ function createNotesStore() {
     return path.startsWith(prefix);
   }
 
-  return { root, folder, load, loadFolder, showInFileManager, copyPath, move, contains };
+  return { root, folder, load, loadFolder, showInFileManager, copyPath, move, useAnother, contains };
 }
 
 export const notesStore = createRoot(createNotesStore);

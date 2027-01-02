@@ -8,7 +8,6 @@
 use std::collections::HashMap;
 use std::sync::Mutex;
 
-use jotra_core::ai::providers::{self, ProviderGroup};
 use serde::Serialize;
 
 use crate::poison::recover_poison;
@@ -223,37 +222,30 @@ pub(crate) fn resolve_held_key(
     cache: &HashMap<String, Option<String>>,
     memory: &HashMap<String, String>,
     provider: &str,
+    is_read: bool,
 ) -> Result<Option<String>, KeyStoreUnread> {
     if let Some(stored) = cache.get(provider) {
         return Ok(resolve_key_from(stored.clone(), memory, provider));
     }
     match memory.get(provider) {
         Some(key) => Ok(Some(key.clone())),
-        None if !keeps_a_key(provider) => Ok(None),
+        None if !is_read => Ok(None),
         None => Err(KeyStoreUnread),
     }
-}
-
-/// Whether a provider's key is ever looked up. A local row never had one, so
-/// asking the store for it would raise a password prompt for nothing.
-pub(crate) fn keeps_a_key(provider: &str) -> bool {
-    !matches!(
-        providers::provider(provider).map(|row| row.group),
-        Some(ProviderGroup::Local)
-    )
 }
 
 /// The key stored for a provider, reading the store at most once per session.
 ///
 /// A cached answer, "there is no key" included, is the whole answer: every
 /// keychain read on macOS can raise a system password prompt, so a provider
-/// with no key must not re-prompt on every rewrite. A local row reads nothing
-/// at all. Nothing here, on any path, puts a key in a log line or an error
+/// with no key must not re-prompt on every rewrite. With `is_read` false (a
+/// local row no key was saved for) the store is not asked at all. Nothing here, on any path, puts a key in a log line or an error
 /// string.
 pub(crate) fn resolve_stored_key(
     store: &dyn KeyStore,
     cache: &Mutex<HashMap<String, Option<String>>>,
     provider: &str,
+    is_read: bool,
 ) -> Result<Option<String>, String> {
     {
         let hit = recover_poison(cache.lock(), "jotra_ai::keys::resolve_stored_key");
@@ -268,8 +260,8 @@ pub(crate) fn resolve_stored_key(
         answer
     };
 
-    if !keeps_a_key(provider) {
-        return Ok(remember(None));
+    if !is_read {
+        return Ok(None);
     }
     Ok(remember(store.get(provider)?))
 }

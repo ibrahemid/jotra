@@ -555,6 +555,9 @@ pub fn start_open_request_watcher(
                 if let Some(ask) = request.review_ask(now_ms()) {
                     crate::write_review::show_review(app, ask, request.sent_at_ms, now_ms());
                 }
+                if let Some(ask) = request.rewrite_ask(now_ms()) {
+                    crate::rewrite_order::start_order(app, ask);
+                }
                 if request.shows_the_window() {
                     deliver_forwarded(app, &request);
                 }

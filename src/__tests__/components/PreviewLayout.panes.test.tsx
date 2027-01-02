@@ -189,4 +189,77 @@ describe("the preview beside two panes", () => {
     expect(container.querySelectorAll(".pane-group .tabbar")).toHaveLength(2);
     await waitFor(() => expect(frame(container)!.src).toMatch(/document\/H2\?v=[1-9]\d*$/));
   });
+
+  describe("a file in Preview", () => {
+    async function mountSplit() {
+      const mounted = mount();
+      const win = mounted.win();
+      win.tabs.setActiveTabId("H1");
+      win.tabs.setActiveTabId("H2");
+      win.tabs.moveToOtherPane();
+      await waitFor(() => expect(mounted.container.querySelector('[data-testid="editor-right"]')).not.toBeNull());
+      await new Promise((done) => setTimeout(done, 0));
+      win.layout.setLocal("H1", { kind: "source" });
+      win.layout.setLocal("H2", { kind: "source" });
+      const covered = () =>
+        ["left", "right"].filter((pane) =>
+          mounted.container.querySelector(`[data-pane="${pane}"] .editor-pane-body`)!.classList.contains("is-covered"),
+        );
+      const slot = mounted.container.querySelector<HTMLElement>(".preview-pane-slot")!;
+      return { ...mounted, win, covered, slot };
+    }
+
+    it("covers its own pane and stays there while the other pane is used", async () => {
+      const { container, win, covered, slot } = await mountSplit();
+      const original = frame(container);
+      win.layout.setLocal("H2", { kind: "preview" });
+      expect(covered()).toEqual(["right"]);
+      expect(slot.classList.contains("is-covering")).toBe(true);
+      expect(container.querySelector<HTMLElement>(".preview-editor-slot")!.style.display).not.toBe("none");
+      expect(container.querySelectorAll(".pane-group .tabbar")).toHaveLength(2);
+      await waitFor(() => expect(frame(container)!.src).toMatch(/document\/H2\?v=[1-9]\d*$/));
+
+      win.tabs.focusOtherPane();
+      expect(win.panes.focused()).toBe("left");
+      expect(covered()).toEqual(["right"]);
+      expect(frame(container)!.src).toMatch(/document\/H2\?v=[1-9]\d*$/);
+      expect(win.preview.activeSearch?.() ?? null).toBeNull();
+
+      win.tabs.closeSplit();
+      await waitFor(() => expect(container.querySelector('[data-testid="editor-right"]')).toBeNull());
+      expect(slot.classList.contains("is-covering")).toBe(false);
+      expect(frame(container)).toBe(original);
+    });
+
+    it("gives the preview to the focused pane when both ask for it", async () => {
+      const { win, covered } = await mountSplit();
+      win.layout.setLocal("H1", { kind: "preview" });
+      win.layout.setLocal("H2", { kind: "preview" });
+      expect(covered()).toEqual(["right"]);
+      win.tabs.focusOtherPane();
+      expect(covered()).toEqual(["left"]);
+    });
+
+    it("leaves the source of one file editable beside its preview", async () => {
+      const { container, win, covered } = await mountSplit();
+      win.tabs.closeSplit();
+      win.tabs.setActiveTabId("H1");
+      win.tabs.splitRight();
+      await waitFor(() => expect(container.querySelector('[data-testid="editor-right"]')).not.toBeNull());
+      win.layout.setLocal("H1", { kind: "preview" });
+      expect(covered()).toEqual(["right"]);
+      win.tabs.focusOtherPane();
+      expect(covered()).toEqual(["right"]);
+    });
+
+    it("hands focus to its pane when the frame is clicked", async () => {
+      const { container, win } = await mountSplit();
+      win.layout.setLocal("H2", { kind: "preview" });
+      win.tabs.focusOtherPane();
+      document.body.append(container);
+      frame(container)!.focus();
+      window.dispatchEvent(new Event("blur"));
+      expect(win.panes.focused()).toBe("right");
+    });
+  });
 });

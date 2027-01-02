@@ -91,6 +91,11 @@ pub struct AiConfig {
     /// URL.
     #[serde(default)]
     pub consented_hosts: Vec<String>,
+    /// Local providers a key was saved for, by provider id. Never the key: it
+    /// says the key store holds one, so the store is not asked about a local
+    /// provider without one, which could raise a password prompt for nothing.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub local_keys: Vec<String>,
     /// Rewriting selected text.
     #[serde(default)]
     pub rewrite: AiRewriteConfig,
@@ -106,6 +111,7 @@ impl Default for AiConfig {
             base_url: String::new(),
             model: String::new(),
             consented_hosts: Vec::new(),
+            local_keys: Vec::new(),
             rewrite: AiRewriteConfig::default(),
             chat: AiChatConfig::default(),
         }
@@ -113,6 +119,25 @@ impl Default for AiConfig {
 }
 
 impl AiConfig {
+    /// Records whether a key is saved for `provider`, and answers whether that
+    /// changed anything. Only a local provider is recorded.
+    pub fn set_local_key(&mut self, provider: &str, saved: bool) -> bool {
+        if !providers::is_local(provider) {
+            return false;
+        }
+        let held = self.local_keys.iter().any(|id| id == provider);
+        if held == saved {
+            return false;
+        }
+        if saved {
+            self.local_keys.push(provider.to_string());
+            self.local_keys.sort();
+        } else {
+            self.local_keys.retain(|id| id != provider);
+        }
+        true
+    }
+
     /// Where requests go: the provider table's base URL, or the typed one for
     /// `custom` and for any id the table does not know. Nothing for the
     /// on-device row, which has no address: a typed URL left in the file is
@@ -168,6 +193,7 @@ impl AiConfig {
                 seed.to_string()
             },
             consented_hosts: self.consented_hosts.clone(),
+            local_keys: self.local_keys.clone(),
             rewrite: self.rewrite.clone(),
             chat: AiChatConfig {
                 enabled: self.chat.enabled,
@@ -235,6 +261,9 @@ pub struct AiConfigOnDisk {
     /// Consented hosts, unchanged in every shape.
     #[serde(default)]
     pub consented_hosts: Vec<String>,
+    /// Local providers with a saved key.
+    #[serde(default)]
+    pub local_keys: Vec<String>,
     /// The rewrite switch in the current shape.
     #[serde(default)]
     pub rewrite: AiRewriteConfigOnDisk,
@@ -246,6 +275,7 @@ pub struct AiConfigOnDisk {
 impl From<AiConfigOnDisk> for AiConfig {
     fn from(disk: AiConfigOnDisk) -> Self {
         let consented_hosts = disk.consented_hosts;
+        let local_keys = disk.local_keys;
 
         // The current shape names its provider; nothing else has to be read.
         if let Some(provider) = disk.provider {
@@ -261,6 +291,7 @@ impl From<AiConfigOnDisk> for AiConfig {
                 base_url: disk.base_url.unwrap_or_default(),
                 model: disk.model,
                 consented_hosts,
+                local_keys,
                 rewrite: AiRewriteConfig {
                     enabled: disk.rewrite.enabled,
                 },
@@ -289,6 +320,7 @@ impl From<AiConfigOnDisk> for AiConfig {
             base_url,
             model: disk.model,
             consented_hosts,
+            local_keys,
             rewrite: AiRewriteConfig {
                 enabled: disk.enabled,
             },
@@ -562,6 +594,7 @@ mod tests {
             base_url: "https://llm.example/v1".to_string(),
             model: "house-model".to_string(),
             consented_hosts: vec!["llm.example".to_string()],
+            local_keys: Vec::new(),
             rewrite: AiRewriteConfig { enabled: true },
             chat: AiChatConfig {
                 enabled: true,
@@ -585,5 +618,23 @@ mod tests {
         };
         assert_eq!(c.effective_base_url(), "");
         assert!(crate::polish::resolve_endpoint(&c.effective_base_url()).is_err());
+    }
+
+    #[test]
+    fn a_saved_local_key_is_recorded_by_provider_and_nothing_else_is() {
+        let mut c = AiConfig::default();
+        assert!(!toml::to_string(&c).unwrap().contains("local_keys"));
+        assert!(c.set_local_key("jan", true));
+        assert!(!c.set_local_key("jan", true));
+        assert!(!c.set_local_key("groq", true));
+        assert!(!c.set_local_key("custom", true));
+        assert_eq!(c.local_keys, ["jan"]);
+
+        let read: AiConfig = toml::from_str(&toml::to_string(&c).unwrap()).unwrap();
+        assert_eq!(read.local_keys, ["jan"]);
+        assert_eq!(read.with_provider("groq", "").local_keys, ["jan"]);
+
+        assert!(c.set_local_key("jan", false));
+        assert!(c.local_keys.is_empty());
     }
 }

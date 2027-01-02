@@ -902,6 +902,7 @@ impl JotraConfig {
     /// carrying their sections whole would make those controls dead.
     pub fn carry_rust_owned(&mut self, live: &JotraConfig) {
         self.ai.consented_hosts = live.ai.consented_hosts.clone();
+        self.ai.local_keys = live.ai.local_keys.clone();
         self.dictation.consented_hosts = live.dictation.consented_hosts.clone();
         self.mcp.approved_clients = live.mcp.approved_clients.clone();
         self.spelling.ignored_words = live.spelling.ignored_words.clone();

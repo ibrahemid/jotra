@@ -29,6 +29,7 @@ pub mod quit;
 #[cfg(target_os = "macos")]
 mod quit_macos;
 pub mod relaunch;
+pub mod rewrite_order;
 pub mod security;
 pub mod snap_overlay;
 pub mod startup;
@@ -457,6 +458,8 @@ pub fn run() {
             jotra_storage::open_context::clear_answers(&jotra_dir);
             // So have the held writes.
             jotra_storage::write_review::clear_reviews(&jotra_dir);
+            // And the texts `jotra rewrite` handed over.
+            jotra_storage::rewrite_order::clear_orders(&jotra_dir);
             Some(lock)
         }
         Err(error) => {
@@ -587,6 +590,8 @@ pub fn run() {
             commands::buffer::rename_buffer,
             commands::buffer::set_buffer_language,
             commands::buffer::set_buffer_view_position,
+            commands::buffer::reorder_tabs,
+            commands::buffer::set_buffer_view_choice,
             commands::buffer::reopen_with_encoding,
             commands::notes::new_note,
             commands::notes::new_note_in_folder,
@@ -610,6 +615,7 @@ pub fn run() {
             commands::notes::get_notes_folder,
             commands::notes::show_notes_folder_in_finder,
             commands::notes::pick_notes_folder,
+            commands::notes::pick_other_notes_folder,
             commands::notes::get_notes_migration_report,
             commands::notes::dismiss_notes_migration_report,
             commands::notes::move_archived_notes,
@@ -685,6 +691,7 @@ pub fn run() {
             commands::workspace::clear_workspace_root,
             commands::workspace::list_workspace_dir,
             commands::workspace::show_workspace_entry_in_file_manager,
+            commands::workspace::pick_new_file,
             commands::workspace::get_workspace_root,
             commands::workspace::search_workspace_files,
             commands::workspace::workspace_index_status,
@@ -809,6 +816,8 @@ pub fn run() {
                 let cfg_window = {
                     let state = app.state::<AppState>();
                     let cfg = recover_poison(state.config.lock(), "lib::setup:window_geometry");
+                    app.state::<commands::ai::AiState>()
+                        .restore_local_keys(&cfg.ai.local_keys);
                     cfg.window.clone()
                 };
                 if let Some(window) = app.get_webview_window("main") {

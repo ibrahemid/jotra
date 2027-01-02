@@ -53,16 +53,36 @@ pub(crate) fn key_state_for(app: &AppHandle, account: &str) -> AiKeyState {
 #[tauri::command]
 pub fn ai_set_api_key(
     ai: State<'_, AiState>,
+    state: State<'_, AppState>,
     provider: String,
     key: String,
 ) -> Result<AiKeyState, String> {
-    ai.set_key(&provider, &key)
+    let set = ai.set_key(&provider, &key)?;
+    record_local_key(&state, &provider, !set.memory_only);
+    Ok(set)
+}
+
+/// Keeps in config.toml whether the store holds a key for a local provider,
+/// never the key. One that cannot be written costs the key at the next launch,
+/// not now, so it is logged and the key still works for this session.
+pub fn record_local_key(state: &AppState, provider: &str, saved: bool) {
+    let recorded =
+        super::config::mutate_config(state, |config| config.ai.set_local_key(provider, saved));
+    if let Err(error) = recorded {
+        tracing::warn!(%error, "a local provider's key could not be recorded as saved");
+    }
 }
 
 /// Removes a provider key from both the keychain and memory.
 #[tauri::command]
-pub fn ai_clear_api_key(ai: State<'_, AiState>, provider: String) -> Result<AiKeyState, String> {
-    Ok(ai.clear_key(&provider))
+pub fn ai_clear_api_key(
+    ai: State<'_, AiState>,
+    state: State<'_, AppState>,
+    provider: String,
+) -> Result<AiKeyState, String> {
+    let cleared = ai.clear_key(&provider);
+    record_local_key(&state, &provider, false);
+    Ok(cleared)
 }
 
 /// Reports whether a key is set for a provider, without returning it.
@@ -81,8 +101,8 @@ pub fn ai_endpoint_state(app: AppHandle) -> Result<AiEndpointState, String> {
         let guard = recover_poison(state.config.lock(), "commands::ai::ai_endpoint_state");
         guard.ai.clone()
     };
-    // A local endpoint needs no key, so do not consult the keychain to answer a
-    // question nothing reads: on macOS that alone can raise a password prompt.
+    // An endpoint that takes no key has none to ask the keychain about: on macOS
+    // that alone can raise a password prompt.
     let key_state = if needs_key_lookup(&cfg) {
         key_state_for(&app, &cfg.provider)
     } else {
@@ -247,24 +267,24 @@ pub fn set_provider_inner(
     )
 }
 
-/// Emits one event of a rewrite's stream, whichever way it was reached.
-fn emit_stream_event(app: &AppHandle, request_id: &str, event: StreamEvent) {
-    match event {
-        StreamEvent::Chunk(content) => emit_ai(app, request_id, "chunk", Some(content)),
-        StreamEvent::Done => emit_ai(app, request_id, "done", None),
-        StreamEvent::Error(message) => emit_ai(app, request_id, "error", Some(message)),
+/// One event of a rewrite's stream as the window receives it.
+fn rewrite_frame(request_id: &str, event: StreamEvent) -> JotraFrontendEvent {
+    let (kind, text, truncated) = match event {
+        StreamEvent::Chunk(content) => ("chunk", Some(content), false),
+        StreamEvent::Done { truncated } => ("done", None, truncated),
+        StreamEvent::Error(message) => ("error", Some(message), false),
+    };
+    JotraFrontendEvent::AiRewrite {
+        request_id: request_id.to_string(),
+        kind: kind.to_string(),
+        text,
+        truncated,
     }
 }
 
-fn emit_ai(app: &AppHandle, request_id: &str, kind: &str, text: Option<String>) {
-    if let Err(e) = emit_event(
-        app,
-        JotraFrontendEvent::AiRewrite {
-            request_id: request_id.to_string(),
-            kind: kind.to_string(),
-            text,
-        },
-    ) {
+/// Emits one event of a rewrite's stream, whichever way it was reached.
+fn emit_stream_event(app: &AppHandle, request_id: &str, event: StreamEvent) {
+    if let Err(e) = emit_event(app, rewrite_frame(request_id, event)) {
         tracing::warn!(error = %e, "failed to emit ai-rewrite event");
     }
 }
@@ -505,6 +525,23 @@ mod tests {
         ] {
             assert!(LIB_RS.contains(command), "{command} is not registered");
         }
+    }
+
+    #[test]
+    fn the_end_of_a_rewrite_says_when_the_model_did_not_finish() {
+        let frame = |truncated| {
+            serde_json::to_value(rewrite_frame("r-1", StreamEvent::Done { truncated }))
+                .expect("the frame serializes")["payload"]
+                .clone()
+        };
+        assert_eq!(
+            frame(true),
+            serde_json::json!({ "request_id": "r-1", "kind": "done", "truncated": true })
+        );
+        assert_eq!(
+            frame(false),
+            serde_json::json!({ "request_id": "r-1", "kind": "done" })
+        );
     }
 
     #[test]

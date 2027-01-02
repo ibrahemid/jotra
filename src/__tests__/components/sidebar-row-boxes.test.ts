@@ -64,6 +64,13 @@ describe("sidebar row boxes", () => {
     );
   });
 
+  it("gives the line naming unread files a box of its own, so it can end in an ellipsis", () => {
+    const line = rule(css("src/components/Sidebar/FileTree.css"), ".file-tree-status-text");
+    expect(line).toMatch(/display:\s*block/);
+    expect(line).toMatch(/overflow:\s*hidden/);
+    expect(line).toMatch(/text-overflow:\s*ellipsis/);
+  });
+
   it("ellipsizes the search field rather than cutting a word", () => {
     const search = css("src/components/Sidebar/SearchBar.css");
     expect(rule(search, ".search-input")).toMatch(/text-overflow:\s*ellipsis/);

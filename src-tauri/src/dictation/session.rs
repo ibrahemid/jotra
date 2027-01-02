@@ -15,7 +15,7 @@ use std::time::Duration;
 
 use jotra_ai::connection::{build_client_for, OnDeviceRequest, PreparedRequest, StreamEvent};
 use jotra_ai::transcription::{
-    prepare_clean_up, run_clean_up, CleanUpRequest, PreparedTranscription,
+    prepare_clean_up, run_clean_up, CleanUpRequest, PreparedTranscription, CLEAN_UP_CUT,
 };
 use jotra_audio::{AudioFrame, CaptureError, Recorder};
 use jotra_core::config::AiConfig;
@@ -872,7 +872,8 @@ async fn clean_up_on_device(
     let mut ended: Option<Result<(), String>> = None;
     crate::on_device::run_rewrite(request, cancel, |event| match event {
         StreamEvent::Chunk(chunk) => text.push_str(&chunk),
-        StreamEvent::Done => ended = Some(Ok(())),
+        StreamEvent::Done { truncated: false } => ended = Some(Ok(())),
+        StreamEvent::Done { truncated: true } => ended = Some(Err(CLEAN_UP_CUT.to_string())),
         StreamEvent::Error(message) => ended = Some(Err(message)),
     })
     .await;

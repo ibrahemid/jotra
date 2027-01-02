@@ -50,7 +50,13 @@ export type JotraEvent =
   | { kind: "update:status"; payload: UpdatePhase }
   | {
       kind: "ai:rewrite";
-      payload: { request_id: string; kind: "chunk" | "done" | "error"; text?: string };
+      payload: {
+        request_id: string;
+        kind: "chunk" | "done" | "error";
+        text?: string;
+        /** The model stopped before the end of the text. */
+        truncated?: boolean;
+      };
     }
   | {
       kind: "ai:chat";

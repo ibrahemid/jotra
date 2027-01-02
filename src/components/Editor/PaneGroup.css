@@ -26,6 +26,25 @@
   overflow: hidden;
 }
 
+/* The preview lies over this editor. Hidden rather than unmounted, so it keeps
+   its state, and out of the keyboard's reach. */
+.editor-pane-body.is-covered {
+  visibility: hidden;
+}
+
+/* A bar in a pane stands its buttons under its text when the pane is narrow. */
+.editor-pane > .editor-bar {
+  flex-wrap: wrap;
+}
+
+.editor-pane > .editor-bar .editor-bar-text {
+  flex-basis: 200px;
+}
+
+.editor-pane > .editor-bar .editor-bar-actions {
+  flex-wrap: wrap;
+}
+
 /* The pane without focus names its tab in front without the strip's
    emphasis, so the pane taking keystrokes reads at a glance. */
 .pane-group .editor-pane:not(.is-focused) .tab-active .tab-title {

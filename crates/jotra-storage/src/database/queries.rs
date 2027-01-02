@@ -1,5 +1,5 @@
 use chrono::{DateTime, Utc};
-use jotra_core::buffer::document::{BufferDocument, BufferStatus};
+use jotra_core::buffer::document::{BufferDocument, BufferStatus, ViewChoices, ViewFeature};
 use jotra_core::notes::line_ending::LineEnding;
 use jotra_core::text_encoding::TextEncoding;
 use rusqlite::{params, Connection, OptionalExtension};
@@ -63,6 +63,10 @@ fn row_to_document(row: &rusqlite::Row) -> rusqlite::Result<BufferDocument> {
         // A label this build does not know reads as no encoding, which a save
         // writes as UTF-8, as a row from before the column did.
         encoding: encoding.as_deref().and_then(TextEncoding::from_label),
+        view_choices: ViewChoices {
+            wrap: row.get("wrap_choice")?,
+            highlight: row.get("highlight_choice")?,
+        },
     })
 }
 
@@ -77,8 +81,9 @@ pub fn insert_buffer(conn: &Connection, doc: &BufferDocument) -> StorageResult<(
         "INSERT INTO buffers
             (id, title, filename, status, language, source_path, cursor_pos, scroll_pos,
              tab_order, created_at, updated_at, closed_at, read_only, size_bytes,
-             line_ending, encoding)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+             line_ending, encoding, wrap_choice, highlight_choice)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16,
+                 ?17, ?18)",
         params![
             doc.id,
             doc.title,
@@ -96,6 +101,8 @@ pub fn insert_buffer(conn: &Connection, doc: &BufferDocument) -> StorageResult<(
             doc.size_bytes as i64,
             doc.line_ending.as_str(),
             doc.encoding.map(TextEncoding::label),
+            doc.view_choices.wrap,
+            doc.view_choices.highlight,
         ],
     )?;
     Ok(())
@@ -114,7 +121,7 @@ pub fn find_buffer(conn: &Connection, id: &str) -> StorageResult<Option<BufferDo
     let mut stmt = conn.prepare(
         "SELECT id, title, filename, status, language, source_path,
                 cursor_pos, scroll_pos, tab_order, created_at, updated_at, closed_at,
-                read_only, size_bytes, line_ending, encoding
+                read_only, size_bytes, line_ending, encoding, wrap_choice, highlight_choice
          FROM buffers WHERE id = ?1",
     )?;
     Ok(stmt.query_row(params![id], row_to_document).optional()?)
@@ -128,8 +135,8 @@ pub fn list_buffers_by_status(
     let mut stmt = conn.prepare(
         "SELECT id, title, filename, status, language, source_path,
                 cursor_pos, scroll_pos, tab_order, created_at, updated_at, closed_at,
-                read_only, size_bytes, line_ending, encoding
-         FROM buffers WHERE status = ?1 ORDER BY tab_order ASC",
+                read_only, size_bytes, line_ending, encoding, wrap_choice, highlight_choice
+         FROM buffers WHERE status = ?1 ORDER BY tab_order ASC, rowid ASC",
     )?;
     let rows = stmt.query_map(params![status], row_to_document)?;
     let mut docs = Vec::new();
@@ -164,6 +171,21 @@ pub fn delete_buffer(conn: &Connection, id: &str) -> StorageResult<()> {
     Ok(())
 }
 
+/// Puts an open buffer's tab after every other open one.
+pub fn place_tab_last(conn: &Connection, id: &str) -> StorageResult<()> {
+    conn.execute(
+        "UPDATE buffers
+         SET tab_order = (
+             SELECT COALESCE(MAX(tab_order), -1) + 1
+             FROM buffers
+             WHERE status = 'active' AND id <> ?1
+         )
+         WHERE id = ?1 AND status = 'active'",
+        params![id],
+    )?;
+    Ok(())
+}
+
 /// Updates the persistent tab order for a buffer.
 pub fn update_tab_order(conn: &Connection, id: &str, order: u32) -> StorageResult<()> {
     conn.execute(
@@ -190,7 +212,7 @@ pub fn find_active_by_source_path(
     let mut stmt = conn.prepare(
         "SELECT id, title, filename, status, language, source_path,
                 cursor_pos, scroll_pos, tab_order, created_at, updated_at, closed_at,
-                read_only, size_bytes, line_ending, encoding
+                read_only, size_bytes, line_ending, encoding, wrap_choice, highlight_choice
          FROM buffers WHERE source_path = ?1 AND status = 'active' LIMIT 1",
     )?;
     let result = stmt
@@ -209,7 +231,7 @@ pub fn find_history_by_source_path(
     let mut stmt = conn.prepare(
         "SELECT id, title, filename, status, language, source_path,
                 cursor_pos, scroll_pos, tab_order, created_at, updated_at, closed_at,
-                read_only, size_bytes, line_ending, encoding
+                read_only, size_bytes, line_ending, encoding, wrap_choice, highlight_choice
          FROM buffers WHERE source_path = ?1 AND status = 'history'
          ORDER BY updated_at DESC LIMIT 1",
     )?;
@@ -238,7 +260,7 @@ pub fn list_unsaved_notes(conn: &Connection) -> StorageResult<Vec<BufferDocument
     let mut stmt = conn.prepare(
         "SELECT id, title, filename, status, language, source_path,
                 cursor_pos, scroll_pos, tab_order, created_at, updated_at, closed_at,
-                read_only, size_bytes, line_ending, encoding
+                read_only, size_bytes, line_ending, encoding, wrap_choice, highlight_choice
          FROM buffers
          WHERE source_path IS NULL AND migrated_path IS NULL
            AND id NOT IN (SELECT buffer_id FROM unsaved_text)
@@ -499,6 +521,22 @@ pub fn update_language(conn: &Connection, id: &str, language: Option<&str>) -> S
     Ok(())
 }
 
+/// Records whether `feature` is on for a buffer's file. Not an edit to its
+/// text, so `updated_at` stays.
+pub fn update_view_choice(
+    conn: &Connection,
+    id: &str,
+    feature: ViewFeature,
+    on: bool,
+) -> StorageResult<()> {
+    let sql = match feature {
+        ViewFeature::Wrap => "UPDATE buffers SET wrap_choice = ?1 WHERE id = ?2",
+        ViewFeature::Highlight => "UPDATE buffers SET highlight_choice = ?1 WHERE id = ?2",
+    };
+    conn.execute(sql, params![on, id])?;
+    Ok(())
+}
+
 /// Rewrites a buffer's on-disk mirror `filename` without touching any
 /// other field, including `updated_at` (filename normalization is an
 /// internal repair, not a user edit).
@@ -593,6 +631,10 @@ mod tests {
             size_bytes: 99,
             line_ending: LineEnding::CrLf,
             encoding: Some(TextEncoding::windows_1252()),
+            view_choices: ViewChoices {
+                wrap: Some(true),
+                highlight: Some(false),
+            },
         }
     }
 
@@ -612,7 +654,8 @@ mod tests {
             .query_row(
                 "SELECT size_bytes, closed_at, id, read_only, language, status,
                         scroll_pos, encoding, title, source_path, updated_at, filename,
-                        cursor_pos, created_at, tab_order, line_ending
+                        cursor_pos, highlight_choice, created_at, tab_order, wrap_choice,
+                        line_ending
                  FROM buffers WHERE id = ?1",
                 params![doc.id],
                 row_to_document,
@@ -632,6 +675,7 @@ mod tests {
         assert_eq!(scrambled.encoding, Some(TextEncoding::windows_1252()));
         assert_eq!(scrambled.size_bytes, 99);
         assert_eq!(scrambled.line_ending, LineEnding::CrLf);
+        assert_eq!(scrambled.view_choices, doc.view_choices);
         assert!(scrambled.closed_at.is_some());
     }
 }

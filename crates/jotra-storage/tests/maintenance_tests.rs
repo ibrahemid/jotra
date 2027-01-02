@@ -60,6 +60,7 @@ fn note_row(id: &str) -> BufferDocument {
         size_bytes: 0,
         line_ending: jotra_core::notes::line_ending::LineEnding::Lf,
         encoding: None,
+        view_choices: Default::default(),
     }
 }
 

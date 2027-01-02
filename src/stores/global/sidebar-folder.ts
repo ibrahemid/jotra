@@ -18,6 +18,7 @@ export interface FolderTree {
   errorFor: (path: string) => string | null;
   /** How many entries of a folder its last listing could not read. */
   unreadableFor: (path: string) => number;
+  unreadableNamesFor: (path: string) => readonly string[];
   /** Whether a listing of a folder is running. */
   isLoading: (path: string) => boolean;
   /** Shows an entry in the platform's file manager. */

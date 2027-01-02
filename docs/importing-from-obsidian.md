@@ -1,10 +1,11 @@
 # Opening an Obsidian folder in Jotra
 
 There is no import step. Point Jotra at the folder Obsidian was using and the
-files open from where they are: Settings, General, Folder, Move… (the files
-already in Jotra's folder move into it), or run Jotra with `JOTRA_NOTES_DIR` set
-to the folder. Nothing in the folder is copied, converted or rewritten, and
-both apps can keep using the same files.
+files open from where they are. Settings, General, Folder, Use another folder…:
+choose the folder Obsidian uses. No file moves; the files in Jotra's own folder
+stay there. Or run Jotra with `JOTRA_NOTES_DIR` set to the folder. Nothing in
+the folder is copied, converted or rewritten, and both apps can keep using the
+same files.
 
 Jotra reads the folder once after it is set, then follows changes on disk.
 Links, properties, tags and headings come out of that read.

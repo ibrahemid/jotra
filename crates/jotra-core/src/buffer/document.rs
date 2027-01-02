@@ -17,6 +17,28 @@ pub enum BufferStatus {
     History,
 }
 
+/// What was turned on or off for one file from its file mode menu. `None` is no
+/// choice: the file's tier and its longest line decide.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ViewChoices {
+    /// Whether long lines wrap.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wrap: Option<bool>,
+    /// Whether the language is highlighted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub highlight: Option<bool>,
+}
+
+/// One of the features [`ViewChoices`] holds a choice for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ViewFeature {
+    /// [`ViewChoices::wrap`].
+    Wrap,
+    /// [`ViewChoices::highlight`].
+    Highlight,
+}
+
 /// A single buffer's metadata.
 ///
 /// Content bytes live on disk; this struct carries the identity, title,
@@ -85,4 +107,8 @@ pub struct BufferDocument {
     /// written before it existed was read as UTF-8 and records that.
     #[serde(default)]
     pub encoding: Option<TextEncoding>,
+    /// Wrapping and highlighting chosen for this file, over what its mode
+    /// gives it (ADR-022).
+    #[serde(default)]
+    pub view_choices: ViewChoices,
 }

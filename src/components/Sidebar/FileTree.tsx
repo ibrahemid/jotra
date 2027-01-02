@@ -12,6 +12,7 @@ import { showContextMenu, type MenuItem } from "../ContextMenu/ContextMenu";
 import { ConflictCopyBadge } from "./ConflictCopyBadge";
 import {
   confirmAndDeleteNote,
+  createFileInOpenedFolder,
   renameNoteAndLinks,
   showInFileManagerLabel,
 } from "../../lib/note-actions";
@@ -108,6 +109,7 @@ export default function FileTree(props: FileTreeProps) {
         entriesFor: props.folder.entriesFor,
         errorFor: props.folder.errorFor,
         unreadableFor: props.folder.unreadableFor,
+        unreadableNamesFor: props.folder.unreadableNamesFor,
         isExpanded: (path) => treeExpansionStore.isExpanded(base, path),
       },
       tagged(),
@@ -340,9 +342,9 @@ export default function FileTree(props: FileTreeProps) {
     }
   }
 
-  // Rename and Move to Trash act on a note by its id, which only exists once
-  // it is open, and only on a file the notes folder holds: a file elsewhere in
-  // an open folder is somebody else's.
+  // Rename and Move to Trash act on a file by its tab's id, so the file is
+  // opened first: outside the notes folder only a file an open tab holds may
+  // be written.
   async function openThen(path: string, action: (id: string) => void | Promise<void>) {
     const doc = await win.tabs.openFile(path).catch(() => null);
     if (!doc) return;
@@ -363,14 +365,19 @@ export default function FileTree(props: FileTreeProps) {
   function menuFor(row: EntryRow): MenuItem[] {
     const path = row.entry.path;
     const inNotes = notesStore.contains(path);
-    const isNote = !row.entry.is_dir && inNotes;
+    const isFile = !row.entry.is_dir;
     const items: MenuItem[] = [];
-    if (!row.entry.is_dir) {
+    if (isFile) {
       items.push({ label: "Open", action: () => activate(row) });
     } else if (inNotes) {
       items.push({ label: "New file", action: () => void newFileIn(path) });
+    } else {
+      items.push({
+        label: "New file…",
+        action: () => void createFileInOpenedFolder(path, win.tabs.openFile),
+      });
     }
-    if (isNote) {
+    if (isFile) {
       items.push({ label: "Rename", action: () => startRename(row) });
     }
     items.push({
@@ -379,7 +386,7 @@ export default function FileTree(props: FileTreeProps) {
       separator: items.length > 0,
     });
     items.push({ label: "Copy path", action: () => void copyPath(path) });
-    if (isNote) {
+    if (isFile) {
       items.push({
         label: "Move to Trash",
         action: () => void openThen(path, (id) => confirmAndDeleteNote(id)),
@@ -612,7 +619,9 @@ export default function FileTree(props: FileTreeProps) {
     return (
       <>
         <span class="file-tree-caret" aria-hidden="true" />
-        <span class="file-tree-status-text">{statusLine(statusProps.row)}</span>
+        <Tooltip label={statusLine(statusProps.row)} requiresTruncation>
+          <span class="file-tree-status-text">{statusLine(statusProps.row)}</span>
+        </Tooltip>
         <Show when={statusProps.row.status === "failed"}>
           <span class="file-tree-retry">Try again</span>
         </Show>

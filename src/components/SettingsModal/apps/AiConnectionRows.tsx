@@ -70,6 +70,12 @@ export default function AiConnectionRows(props: { withChatModel: boolean }) {
   const isOnDevice = () => provider()?.group === "on_device";
   const isCustom = () => cfg().provider === "custom";
   const needsKey = () => provider()?.needs_key === true || (isCustom() && !isLocal());
+  // A local server runs without a key unless it was set to ask for one.
+  const takesKey = () => needsKey() || isLocal();
+  const keyPlaceholder = () => {
+    if (keyState()?.is_set) return "Key set";
+    return needsKey() ? "Not set" : "Optional";
+  };
   const keyPageUrl = () => provider()?.key_page_url ?? null;
 
   void aiProvidersStore.load();
@@ -395,7 +401,7 @@ export default function AiConnectionRows(props: { withChatModel: boolean }) {
         </div>
       </Show>
 
-      <Show when={needsKey()}>
+      <Show when={takesKey()}>
         <SettingsRow
           id="ai.api_key"
           labelAside={
@@ -418,7 +424,7 @@ export default function AiConnectionRows(props: { withChatModel: boolean }) {
               data-setting="ai_api_key"
               spellcheck={false}
               autocomplete="off"
-              placeholder={keyState()?.is_set ? "Key set" : "Not set"}
+              placeholder={keyPlaceholder()}
               value={keyInput()}
               onInput={(e) => setKeyInput(e.currentTarget.value)}
             />

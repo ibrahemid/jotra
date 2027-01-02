@@ -262,6 +262,8 @@ describe("checkRanges", () => {
   });
 
   it("takes in the whole fenced block an edit lands in", () => {
+    // The parser stops after a wall-clock budget, which a busy machine spends.
+    vi.spyOn(Date, "now").mockReturnValue(0);
     const doc = "Prose before.\n\n```\nfirst code line\n\nsecond code line\n```\n\nProse after.";
     const state = insertAt(checkedState(doc, [spellingPending, markdown()]), doc.indexOf("second code"), "x");
     expect(sent(state)).toEqual(["```\nfirst code line\n\nxsecond code line\n```"]);

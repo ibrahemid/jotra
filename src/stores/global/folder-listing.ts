@@ -17,6 +17,8 @@ export interface FolderListing {
   errorFor(path: string): string | null;
   /** How many entries of `path` its last listing could not read. */
   unreadableFor(path: string): number;
+  /** The names of those entries, as far as the folder gave them. */
+  unreadableNamesFor(path: string): readonly string[];
   /** Whether a listing of `path` is running. */
   isLoading(path: string): boolean;
   /** Whether `path` is listed, or its listing failed. */
@@ -42,6 +44,7 @@ export function createFolderListing(
   const [dirs, setDirs] = createStore<Record<string, WorkspaceEntry[] | undefined>>({});
   const [errors, setErrors] = createStore<Record<string, string | undefined>>({});
   const [unreadable, setUnreadable] = createStore<Record<string, number | undefined>>({});
+  const [unreadableNames, setUnreadableNames] = createStore<Record<string, string[] | undefined>>({});
   const [loading, setLoading] = createStore<Record<string, boolean | undefined>>({});
   const running = new Map<string, Promise<void>>();
   const owed = new Set<string>();
@@ -63,6 +66,7 @@ export function createFolderListing(
             if (root() !== base) return;
             setDirs(path, reconcile(listing.entries, { key: "path" }));
             setUnreadable(path, listing.unreadable > 0 ? listing.unreadable : undefined);
+            setUnreadableNames(path, listing.unreadable_names?.length ? listing.unreadable_names : undefined);
             setErrors(path, undefined);
           } catch {
             if (root() !== base) return;
@@ -90,6 +94,7 @@ export function createFolderListing(
     entriesFor: (path) => dirs[path],
     errorFor: (path) => errors[path] ?? null,
     unreadableFor: (path) => unreadable[path] ?? 0,
+    unreadableNamesFor: (path) => unreadableNames[path] ?? [],
     isLoading: (path) => loading[path] === true,
     asked: (path) => dirs[path] !== undefined || errors[path] !== undefined,
     askedPaths: () => [...new Set([...Object.keys(dirs), ...Object.keys(errors)])],

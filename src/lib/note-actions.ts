@@ -1,6 +1,7 @@
 import { bufferRegistry } from "../stores/global/buffer-registry";
 import { notesStore } from "../stores/global/notes";
 import { saveStatusStore } from "../stores/global/save-status";
+import { workspaceStore } from "../stores/global/workspace";
 import { windowRegistry } from "../stores/global/window-registry";
 import { requestChoice, requestConfirm } from "../stores/global/dialogs";
 import { renameLinksStore } from "../stores/global/rename-links";
@@ -9,11 +10,12 @@ import { linkCountQuestion } from "./rename-copy";
 import { showToast } from "../stores/global/notifications";
 import { logFailure } from "./log";
 import { noteName } from "./note-name";
-import { basename } from "./path";
+import { basename, isSameOrInside } from "./path";
 import { formatSaveError } from "./save-error";
 import { detectPlatform } from "./platform";
 import { noteFiles } from "../stores/global/note-files";
 import type { ChangeChoice, ResolveOutcome } from "../types/buffer";
+import type { PickedNewFile } from "../types/workspace";
 import { userErrorText } from "./error-text";
 
 export { noteName };
@@ -77,19 +79,42 @@ async function undoRenameFromToast(token: string): Promise<void> {
 }
 
 /**
- * Whether Jotra may move this note to the Trash.
+ * Whether Jotra may move this note to the Trash: its file is in the notes
+ * folder or in the folder opened in the sidebar.
  *
- * A tab can hold a file opened from anywhere, and a Delete on it has to mean
- * "delete my note", never "delete somebody's file". The backend decides the
- * same way and stops the call regardless; this is what keeps the entry from
- * being offered at all. A note that never reached a file has nothing outside
- * the folder.
+ * A tab can hold a file opened from anywhere else, and a Delete on it never
+ * reaches that file. The backend decides the same way and stops the call
+ * regardless; this is what keeps the entry from being offered at all. A note
+ * that never reached a file has nothing outside the folder.
  */
 export function noteIsDeletable(id: string): boolean {
   const doc = bufferRegistry.buffers().find((b) => b.id === id);
   if (!doc) return false;
   if (!doc.source_path) return true;
-  return notesStore.contains(doc.source_path);
+  const opened = workspaceStore.root();
+  return notesStore.contains(doc.source_path) || (opened !== null && isSameOrInside(doc.source_path, opened));
+}
+
+/**
+ * New file… in the folder opened by hand: asks where the file goes, makes it
+ * and opens it. A file already at that place is opened as it is, and the toast
+ * says so, since the system's panel offered to replace it.
+ */
+export async function createFileInOpenedFolder(
+  folder: string,
+  open: (path: string) => Promise<unknown>,
+): Promise<void> {
+  let made: PickedNewFile | null;
+  try {
+    made = await workspaceStore.newFile(folder);
+  } catch (error) {
+    logFailure("a file could not be created in the opened folder");
+    showToast(`Could not create the file: ${formatSaveError(error)}`, "error");
+    return;
+  }
+  if (made === null) return;
+  await open(made.path);
+  if (made.existed) showToast(`"${basename(made.path)}" was already there. It was opened, not replaced.`);
 }
 
 /** What the platform calls its file manager. */
@@ -111,7 +136,7 @@ export function showInFileManagerLabel(): string {
 export async function confirmAndDeleteNote(id: string): Promise<void> {
   const name = noteName(id);
   if (!noteIsDeletable(id)) {
-    showToast("Only files in your folder can be moved to the Trash from here.", "error");
+    showToast("Only files in your folder or the folder you opened can be moved to the Trash from here.", "error");
     return;
   }
   const confirmed = await requestConfirm({

@@ -22,9 +22,9 @@ use tokio_util::sync::CancellationToken;
 
 pub use jotra_ai::chat::{
     apply_permissions, begin_request, chat_delete_inner, context_permissions, endpoint_state_from,
-    needs_key_lookup, note_file_in, prepare_chat, stop_live_chats, AttachedSize, ChatEndpointState,
-    ChatSendAccepted, ChatState, ConversationDto, EarlierTexts, LiveGuard, PreparedChat,
-    ProposalDto, ProposalOutcome, TurnDto, UndoSources, CHAT_SHUTDOWN_BUDGET, REPLY_IN_FLIGHT,
+    note_file_in, prepare_chat, stop_live_chats, AttachedSize, ChatEndpointState, ChatSendAccepted,
+    ChatState, ConversationDto, EarlierTexts, LiveGuard, PreparedChat, ProposalDto,
+    ProposalOutcome, TurnDto, UndoSources, CHAT_SHUTDOWN_BUDGET, REPLY_IN_FLIGHT,
 };
 
 use super::ai::AiKeyState;
@@ -193,7 +193,7 @@ fn chat_config(app: &AppHandle) -> AiConfig {
 #[tauri::command]
 pub fn chat_state(app: AppHandle) -> ChatEndpointState {
     let cfg = chat_config(&app);
-    let key_state = if needs_key_lookup(&cfg) {
+    let key_state = if jotra_ai::connection::needs_key_lookup(&cfg) {
         super::ai::key_state_for(&app, &cfg.provider)
     } else {
         AiKeyState {

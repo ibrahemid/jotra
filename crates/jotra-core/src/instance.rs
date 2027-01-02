@@ -62,6 +62,20 @@ pub struct OpenRequest {
     /// app brings the window forward itself when it shows the change.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub review: Option<ReviewAsk>,
+    /// `jotra rewrite` asking for a text to be rewritten. The text waits beside
+    /// it in `<data dir>/rewrite-orders/`. A request carrying one opens nothing
+    /// and leaves the window where it is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rewrite: Option<RewriteAsk>,
+}
+
+/// One text to rewrite, waited on in
+/// `<data dir>/rewrite-answers/<token>.json`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RewriteAsk {
+    /// Names the order and the answer. Only an [`is_wait_token`] token is acted
+    /// on.
+    pub token: String,
 }
 
 /// One held write, waiting for the person's answer in
@@ -121,12 +135,22 @@ impl OpenRequest {
         })
     }
 
+    /// The rewrite, when the request carries one still waited on at `now_ms`
+    /// and whose token may name a file.
+    pub fn rewrite_ask(&self, now_ms: i64) -> Option<&RewriteAsk> {
+        self.rewrite.as_ref().filter(|ask| {
+            let waited_ms =
+                i64::try_from(crate::rewrite_order::REWRITE_WAIT.as_millis()).unwrap_or(i64::MAX);
+            is_wait_token(&ask.token) && now_ms.saturating_sub(self.sent_at_ms) <= waited_ms
+        })
+    }
+
     /// Whether the request asks the window for anything: files, links, or,
     /// with neither and no ask of a program's, to come forward.
     pub fn shows_the_window(&self) -> bool {
         !self.paths.is_empty()
             || !self.links.is_empty()
-            || (self.context.is_none() && self.review.is_none())
+            || (self.context.is_none() && self.review.is_none() && self.rewrite.is_none())
     }
 
     /// The wait token, when the request carries one that may name a file.

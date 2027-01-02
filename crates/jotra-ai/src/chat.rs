@@ -544,7 +544,8 @@ pub fn endpoint_state_from(cfg: &AiConfig, key_state: AiKeyState) -> ChatEndpoin
     match polish::resolve_endpoint(&cfg.effective_base_url()) {
         Ok(target) => ChatEndpointState {
             is_consented: !target.is_hosted || is_consented(cfg, &target.host),
-            sends_key: base.key_state.is_set && target.takes_key(),
+            sends_key: base.key_state.is_set
+                && crate::connection::takes_key(&target, &cfg.provider),
             host: Some(target.host),
             host_port: Some(target.host_port),
             is_hosted: target.is_hosted,
@@ -553,17 +554,6 @@ pub fn endpoint_state_from(cfg: &AiConfig, key_state: AiKeyState) -> ChatEndpoin
             ..base
         },
         Err(_) => base,
-    }
-}
-
-/// Whether answering "is a key set?" would reach the keychain for nothing.
-///
-/// A local endpoint needs no key, and every keychain read on macOS can raise a
-/// system password prompt, so the question is not asked for a local one.
-pub fn needs_key_lookup(cfg: &AiConfig) -> bool {
-    match polish::resolve_endpoint(&cfg.effective_base_url()) {
-        Ok(target) => target.takes_key(),
-        Err(_) => false,
     }
 }
 
@@ -891,7 +881,7 @@ pub fn prepare_chat(
             None => None,
         }
     } else {
-        None
+        crate::connection::stored_key_for(&target, &cfg.provider, lookup_key)
     };
 
     // The turns are fitted to what the endpoint's context leaves after the
@@ -2139,6 +2129,7 @@ async fn run_chat_stream(
 
     let mut stream = response.bytes_stream();
     let mut lines = SseLines::default();
+    let mut is_whole = false;
     loop {
         let item = tokio::select! {
             biased;
@@ -2201,6 +2192,7 @@ async fn run_chat_stream(
                     )));
                     return;
                 }
+                Delta::Stopped => is_whole = true,
                 Delta::Ignore => {}
             }
         }
@@ -2209,7 +2201,11 @@ async fn run_chat_stream(
     if cancel.is_cancelled() {
         return;
     }
-    on_event(ChatEvent::Done { truncated: false });
+    // The server closed without marking the end. Its last word on whether the
+    // model was finished is all there is to go by.
+    on_event(ChatEvent::Done {
+        truncated: !is_whole,
+    });
 }
 
 /// What a reply has produced so far: everything the model wrote, and the part
@@ -3469,7 +3465,7 @@ mod tests {
         })
         .expect("prepared");
         assert!(prepared.api_key.is_none());
-        assert!(!needs_key_lookup(&cfg));
+        assert!(!crate::connection::needs_key_lookup(&cfg));
     }
 
     #[test]
@@ -3676,7 +3672,7 @@ mod tests {
     #[test]
     fn a_local_endpoint_reads_as_consented_and_raises_no_keychain_prompt() {
         let cfg = config(true, "http://localhost:11434/v1", "llama3");
-        assert!(!needs_key_lookup(&cfg));
+        assert!(!crate::connection::needs_key_lookup(&cfg));
         let state = endpoint_state_from(
             &cfg,
             AiKeyState {
@@ -4666,6 +4662,31 @@ data: [DONE]\n\n";
             events.last().map(String::as_str),
             Some("done:true"),
             "a reply that stopped at the ceiling read as a whole one"
+        );
+    }
+
+    #[test]
+    fn a_reply_whose_server_closed_mid_sentence_says_it_was_cut() {
+        let ended = |body: &'static str| {
+            let (base, _seen) = spawn_mock(
+                "HTTP/1.1 200 OK",
+                "Content-Type: text/event-stream\r\nConnection: close\r\n",
+                body,
+            );
+            let prepared = prepared_for(&base, Provider::OpenAiCompatible, None);
+            run_against(&prepared, token(false)).pop()
+        };
+        assert_eq!(
+            ended("data: {\"choices\":[{\"delta\":{\"content\":\"half an ans\"}}]}\n\n"),
+            Some("done:true".to_string())
+        );
+        assert_eq!(
+            ended(
+                "data: {\"choices\":[{\"delta\":{\"content\":\"an answer\"}}]}\n\n\
+                 data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n"
+            ),
+            Some("done:false".to_string()),
+            "a server that leaves out the end mark still said the reply was whole"
         );
     }
 

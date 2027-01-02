@@ -1,5 +1,6 @@
-import { Show, createSignal, createEffect, on, onMount, onCleanup, untrack } from "solid-js";
+import { Show, createMemo, createSignal, createEffect, on, onMount, onCleanup, untrack } from "solid-js";
 import type { BufferDocument } from "../../types/buffer";
+import type { PaneId } from "../../lib/pane-layout";
 import { configStore, EDITOR_FONT_DEFAULT } from "../../stores/global/config";
 import { editorZoom } from "../../stores/global/editor-zoom";
 import { themeStore } from "../../stores/global/theme";
@@ -33,12 +34,16 @@ interface Props {
   // renderable buffer). Gates the bidirectional scroll sync — only meaningful
   // when both surfaces are visible.
   isSplit?: boolean;
+  /** The pane whose tab the preview shows; the focused one when not given. */
+  pane?: PaneId;
 }
 
 const MB = 1024 * 1024;
 
 export default function PreviewPane(props: Props) {
   const win = useWindow();
+  const pane = () => props.pane ?? win.panes.focused();
+  const ed = createMemo(() => win.editor.forPane(pane()));
   const [renderVersion, setRenderVersion] = createSignal(0);
   // The same-origin near-empty document the iframe parks on when no preview is
   // active. Parking here instead of unmounting the element is what keeps the
@@ -64,7 +69,7 @@ export default function PreviewPane(props: Props) {
   let iframeEl: HTMLIFrameElement | undefined;
 
   function editorScroller(): HTMLElement | undefined {
-    return win.editor.getView()?.scrollDOM;
+    return ed().getView()?.scrollDOM;
   }
 
   // The iframe fills the pane, so its size is the box the confirmation
@@ -181,7 +186,7 @@ export default function PreviewPane(props: Props) {
       const doc = await win.tabs.openFile(note.path).catch(() => undefined);
       // `[[Note#Section]]` asks for a place in the note, the same on both
       // surfaces; the preview carries the heading as the href's fragment.
-      if (doc && note.headingLine != null) win.editor.requestReveal(doc.id, note.headingLine);
+      if (doc && note.headingLine != null) ed().requestReveal(doc.id, note.headingLine);
       return;
     }
     setLinkRequest(request);
@@ -204,7 +209,7 @@ export default function PreviewPane(props: Props) {
     // buffer's live text. During a tab switch props.buffer.id flips reactively
     // while the editor is still mid-load on the outgoing buffer (#97). A null
     // loaded id means the editor hasn't published a buffer yet (or is stubbed).
-    const loadedId = win.editor.currentBufferId();
+    const loadedId = ed().currentBufferId();
     if (loadedId !== null && loadedId !== buffer.id) return;
 
     // Capture the target id once: the pane is persistent, so props.buffer can
@@ -213,7 +218,7 @@ export default function PreviewPane(props: Props) {
     // Null when no view holds a document: a tab whose open has not answered
     // shows a pane in the editor's place, and renders here as empty rather
     // than as the note shown before it.
-    const doc = win.editor.liveDoc();
+    const doc = ed().liveDoc();
     // Skip a debounced re-render that would reproduce the already-cached HTML.
     if (!force && doc !== null && lastRenderedDoc !== null && doc.eq(lastRenderedDoc)) return;
 
@@ -277,7 +282,7 @@ export default function PreviewPane(props: Props) {
       () => props.isActive,
       (active) => {
         if (active) {
-          if (props.buffer && win.editor.currentBufferId() === props.buffer.id) {
+          if (props.buffer && ed().currentBufferId() === props.buffer.id) {
             void doRender(true);
           }
         } else {
@@ -296,7 +301,7 @@ export default function PreviewPane(props: Props) {
   // an identical-text sibling still renders on switch.
   createEffect(
     on(
-      () => win.editor.currentBufferId(),
+      () => ed().currentBufferId(),
       (id) => {
         if (props.isActive && props.buffer && id === props.buffer.id) void doRender(true);
       },
@@ -307,7 +312,7 @@ export default function PreviewPane(props: Props) {
   // when the render runs.
   createEffect(
     on(
-      () => win.editor.docVersion(),
+      () => ed().docVersion(),
       () => {
         if (!props.isActive) return;
         if (debounceTimer) clearTimeout(debounceTimer);
@@ -369,7 +374,7 @@ export default function PreviewPane(props: Props) {
     on(
       () => previewUrlPrefixLoaded(),
       (loaded) => {
-        if (loaded && props.isActive && props.buffer && win.editor.currentBufferId() === props.buffer.id) {
+        if (loaded && props.isActive && props.buffer && ed().currentBufferId() === props.buffer.id) {
           void doRender(true);
         }
       },
@@ -381,14 +386,21 @@ export default function PreviewPane(props: Props) {
   // this pane's iframe (the only jotra-preview:// frame).
   onMount(() => {
     window.addEventListener("message", onWindowMessage);
+    window.addEventListener("blur", onWindowBlur);
   });
+
+  // A click inside the frame reaches the app only as the window losing focus
+  // to the frame, which is how the pane under it takes focus.
+  function onWindowBlur() {
+    if (props.isActive && document.activeElement === iframeEl) win.panes.focus(pane());
+  }
 
   // (Re)bind the editor scroll listener to the live view, and forget any
   // remembered scroll position, whenever the loaded buffer changes — a tab
   // switch destroys and recreates the EditorView.
   createEffect(
     on(
-      () => win.editor.currentBufferId(),
+      () => ed().currentBufferId(),
       () => {
         bridge.reset();
         const el = editorScroller();
@@ -400,11 +412,11 @@ export default function PreviewPane(props: Props) {
     ),
   );
 
-  // Own find only when the preview is shown alone — in split the editor is
-  // visible and remains the find target. Clear preview highlights when handing
+  // Own find only when the preview is shown alone in the focused pane. With an
+  // editor in view beside it, that editor remains the find target. Clear preview highlights when handing
   // find back to the editor.
   createEffect(() => {
-    const previewOnly = props.isActive && props.isSplit !== true;
+    const previewOnly = props.isActive && props.isSplit !== true && win.panes.focused() === pane();
     if (previewOnly) {
       win.preview.registerSearch(search);
     } else {
@@ -420,6 +432,7 @@ export default function PreviewPane(props: Props) {
   onCleanup(() => {
     if (debounceTimer) clearTimeout(debounceTimer);
     window.removeEventListener("message", onWindowMessage);
+    window.removeEventListener("blur", onWindowBlur);
     win.preview.registerSearch(null);
     if (props.buffer) win.preview.close(props.buffer.id);
   });

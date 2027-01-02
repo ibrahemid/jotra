@@ -9,11 +9,11 @@ use jotra_storage::buffer_store::BufferStore;
 use jotra_storage::database::connection::open_database;
 use jotra_storage::database::migrations::run_migrations;
 use jotra_tauri_lib::commands::buffer::{
-    decide_create_buffer, note_file_unchanged_inner, peek_buffer_content_inner,
-    read_buffer_content_inner, record_unsaved_notes_inner, save_buffer_content_inner,
-    save_failure_message, CreateDecision, UnsavedNote, ERR_FILE_CHANGED_ON_DISK, ERR_FILE_IN_USE,
-    ERR_FILE_NOT_DOWNLOADED, ERR_FOLDER_NOT_WRITABLE, ERR_HARD_LINKED, ERR_READ_ONLY_DESTINATION,
-    ERR_WRITE_FAILED,
+    decide_create_buffer, list_active_buffers_inner, note_file_unchanged_inner,
+    peek_buffer_content_inner, read_buffer_content_inner, record_unsaved_notes_inner,
+    reorder_tabs_inner, save_buffer_content_inner, save_failure_message, CreateDecision,
+    UnsavedNote, ERR_FILE_CHANGED_ON_DISK, ERR_FILE_IN_USE, ERR_FILE_NOT_DOWNLOADED,
+    ERR_FOLDER_NOT_WRITABLE, ERR_HARD_LINKED, ERR_READ_ONLY_DESTINATION, ERR_WRITE_FAILED,
 };
 use jotra_tauri_lib::commands::file::open_file_from_path;
 use jotra_tauri_lib::security::canonicalize_for_authorization;
@@ -606,4 +606,22 @@ fn a_read_no_tab_takes_leaves_the_record_where_the_tab_left_it() {
         .expect_err("the next save must not land over the change");
     assert!(refused.starts_with(ERR_FILE_CHANGED_ON_DISK), "{refused}");
     assert_eq!(std::fs::read_to_string(&path).unwrap(), outside);
+}
+
+#[test]
+fn a_moved_tab_is_listed_where_it_was_put_and_a_new_one_goes_last() {
+    let dir = TempDir::new().expect("temp dir");
+    let state = AppStateBuilder::new(dir.path()).build();
+    let (a, _) = open_note(&state, &dir, "a.md", "a");
+    let (b, _) = open_note(&state, &dir, "b.md", "b");
+
+    reorder_tabs_inner(&state, &[b.clone(), a.clone()]).expect("reorder");
+    let (c, _) = open_note(&state, &dir, "c.md", "c");
+
+    let listed: Vec<String> = list_active_buffers_inner(&state)
+        .expect("list")
+        .into_iter()
+        .map(|doc| doc.id)
+        .collect();
+    assert_eq!(listed, [b, a, c]);
 }

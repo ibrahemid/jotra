@@ -20,6 +20,7 @@ interface Fixture {
   listed: Record<string, WorkspaceEntry[]>;
   errors?: Record<string, string>;
   unreadable?: Record<string, number>;
+  unreadableNames?: Record<string, string[]>;
   open?: string[];
 }
 
@@ -29,6 +30,7 @@ function source(f: Fixture): TreeSource {
     entriesFor: (path) => f.listed[path],
     errorFor: (path) => f.errors?.[path] ?? null,
     unreadableFor: (path) => f.unreadable?.[path] ?? 0,
+    unreadableNamesFor: (path) => f.unreadableNames?.[path] ?? [],
     isExpanded: (path) => open.has(path),
   };
 }
@@ -158,5 +160,31 @@ describe("findByPrefix", () => {
     expect(findByPrefix(rows, 3, "d")).toBe(0);
     expect(findByPrefix(rows, 0, "READ")).toBe(4);
     expect(findByPrefix(rows, 0, "zz")).toBeNull();
+  });
+});
+
+describe("findByPrefix on a name stored decomposed", () => {
+  it("finds it by the composed letter", () => {
+    const rows = flattenTree(
+      ROOT,
+      source({ listed: { "/w": [file("/w/a.md"), file("/w/\u00c9cole.md".normalize("NFD"))] } }),
+      null,
+    );
+    expect(findByPrefix(rows, 0, "\u00e9")).toBe(1);
+    expect(findByPrefix(rows, 0, "\u00c9c")).toBe(1);
+  });
+});
+
+describe("the line for files that could not be read", () => {
+  const line = (count: number, names: string[]) =>
+    statusLine(
+      flattenTree("/w", source({ listed: { "/w": [] }, unreadable: { "/w": count }, unreadableNames: { "/w": names } }), null)[0] as never,
+    );
+
+  it("names what the folder named, and counts the rest", () => {
+    expect(line(1, ["locked.md"])).toBe("Could not read locked.md");
+    expect(line(2, ["a.md", "b.md"])).toBe("Could not read 2 items: a.md, b.md");
+    expect(line(4, ["a.md"])).toBe("Could not read 4 items: a.md and 3 more");
+    expect(line(3, [])).toBe("Could not read 3 items");
   });
 });

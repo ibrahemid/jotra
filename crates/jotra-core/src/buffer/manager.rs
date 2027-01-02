@@ -5,7 +5,7 @@ use std::sync::Arc;
 use chrono::Utc;
 use uuid::Uuid;
 
-use crate::buffer::document::{BufferDocument, BufferStatus};
+use crate::buffer::document::{BufferDocument, BufferStatus, ViewChoices};
 use crate::errors::{JotraError, JotraResult};
 use crate::events::bus::{EventBus, JotraEvent};
 use crate::notes::line_ending::LineEnding;
@@ -122,6 +122,7 @@ impl BufferManager {
             size_bytes: 0,
             line_ending: LineEnding::default(),
             encoding: Some(TextEncoding::utf8()),
+            view_choices: ViewChoices::default(),
         };
 
         self.buffers.insert(id, doc.clone());
@@ -169,6 +170,7 @@ impl BufferManager {
             size_bytes: 0,
             line_ending: LineEnding::default(),
             encoding: Some(TextEncoding::utf8()),
+            view_choices: ViewChoices::default(),
         };
 
         self.buffers.insert(id, doc.clone());

@@ -66,6 +66,7 @@ const mocks = vi.hoisted(() => ({
   notesShowInFileManager: vi.fn(),
   notesCopyPath: vi.fn(),
   notesMove: vi.fn(),
+  notesUseAnother: vi.fn(),
   activityRecent: vi.fn().mockResolvedValue([]),
   activityClear: vi.fn().mockResolvedValue(undefined),
   mcpClients: vi.fn().mockResolvedValue({ approved: [], waiting: [] }),
@@ -288,6 +289,7 @@ vi.mock("../../stores/global/notes", () => ({
     showInFileManager: mocks.notesShowInFileManager,
     copyPath: mocks.notesCopyPath,
     move: mocks.notesMove,
+    useAnother: mocks.notesUseAnother,
   },
 }));
 
@@ -2245,9 +2247,11 @@ describe("AI section", () => {
     expect(custom.container.querySelector('[data-setting-id="ai.base_url"]')).not.toBeNull();
   });
 
-  it("hides the key row for a provider on this machine", async () => {
+  it("offers an optional key for a provider on this machine", async () => {
     const { container } = await openAiSection({ provider: "ollama", model: "" });
-    expect(container.querySelector('[data-setting-id="ai.api_key"]')).toBeNull();
+    await waitFor(() =>
+      expect(container.querySelector<HTMLInputElement>('[data-setting="ai_api_key"]')?.placeholder).toBe("Optional"),
+    );
   });
 
   it("offers the provider's own key page", async () => {
@@ -2602,6 +2606,27 @@ describe("Files section — the folder row", () => {
     await waitFor(() =>
       expect(toasts().map((toast) => toast.text)).toContain("Pick a folder outside your current one."),
     );
+  });
+
+  it("uses a folder that is already there and says nothing moved", async () => {
+    mocks.notesUseAnother.mockResolvedValue(true);
+    const { container } = await openNotes();
+    fireEvent.click(container.querySelector("[data-action='notes-use-another']")!);
+    await waitFor(() =>
+      expect(toasts().map((toast) => toast.text)).toContain("Jotra now uses ~/Jotra. Nothing moved from ~/Jotra."),
+    );
+    expect(mocks.notesMove).not.toHaveBeenCalled();
+  });
+
+  it("says nothing when the folder dialog is dismissed", async () => {
+    mocks.notesUseAnother.mockResolvedValue(false);
+    const { container } = await openNotes();
+    const before = toasts().length;
+    mocks.notesUseAnother.mockClear();
+    fireEvent.click(container.querySelector("[data-action='notes-use-another']")!);
+    await waitFor(() => expect(mocks.notesUseAnother).toHaveBeenCalled());
+    await Promise.resolve();
+    expect(toasts()).toHaveLength(before);
   });
 
   it("keeps an OS error's own text out of the move failure", async () => {

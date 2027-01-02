@@ -17,17 +17,20 @@
 //! answered by a file the app leaves in `<data dir>/context-answers/`, which
 //! this process looks for only while that one call waits. So does a write held
 //! for the person's answer: the proposal waits in `write-reviews/`, and the
-//! answer lands in `review-answers/`.
+//! answer lands in `review-answers/`. And so does a text `jotra rewrite` hands
+//! over: it waits in `rewrite-orders/`, and the rewritten one lands in
+//! `rewrite-answers/`.
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use jotra_core::instance::{ContextAsk, OpenRequest, ReviewAsk, OPEN_REQUEST_FRESH_MS};
+use jotra_core::instance::{ContextAsk, OpenRequest, ReviewAsk, RewriteAsk, OPEN_REQUEST_FRESH_MS};
 use jotra_core::open_context::OpenContext;
+use jotra_core::rewrite_order::{RewriteAnswer, RewriteOrder, RewriteUnavailable};
 use jotra_core::write_review::{ReviewAnswer, ReviewUnavailable, WriteProposal};
 use jotra_storage::instance::{create_wait_marker, new_wait_token, send_request};
 use jotra_storage::open_context::{take_answer, withdraw_answer};
-use jotra_storage::write_review;
+use jotra_storage::{rewrite_order, write_review};
 
 use crate::verbs::OpenPlan;
 
@@ -154,6 +157,7 @@ pub fn deliver(
         links: Vec::new(),
         context: None,
         review: None,
+        rewrite: None,
     };
     let withdraw_marker = |wait: &Option<(String, PathBuf)>| {
         if let Some((_, marker)) = wait {
@@ -344,6 +348,83 @@ pub fn ask_review(
     };
     let _ = std::fs::remove_file(&sent);
     write_review::withdraw(jotra_dir, &token);
+    outcome
+}
+
+/// How long a rewrite may take.
+#[derive(Debug, Clone, Copy)]
+pub struct RewriteTimings {
+    /// For the running app to take the text.
+    pub taken: Duration,
+    /// For the rewritten text to come back.
+    pub answered: Duration,
+    /// Between two looks.
+    pub poll: Duration,
+}
+
+impl Default for RewriteTimings {
+    fn default() -> Self {
+        Self {
+            taken: TAKE_WAIT_RUNNING,
+            answered: jotra_core::rewrite_order::REWRITE_WAIT,
+            poll: POLL,
+        }
+    }
+}
+
+/// Hands `order` to the app holding `jotra_dir` and returns its answer.
+///
+/// [`RewriteUnavailable::NotRunning`] at once when no app holds the folder:
+/// this never starts one, and never makes the request itself. Whatever
+/// happens, the request, the order and any answer are gone when this returns.
+///
+/// # Errors
+///
+/// [`RewriteUnavailable`]: no app to ask, the order could not be left, or the
+/// app did not take it or answer it in time.
+pub fn ask_rewrite(
+    jotra_dir: &Path,
+    order: &RewriteOrder,
+    timings: RewriteTimings,
+) -> Result<RewriteAnswer, RewriteUnavailable> {
+    if !is_app_running(jotra_dir) {
+        return Err(RewriteUnavailable::NotRunning);
+    }
+    let token = new_wait_token();
+    rewrite_order::write_order(jotra_dir, &token, order)
+        .map_err(|_| RewriteUnavailable::NotSent)?;
+    let request = OpenRequest {
+        sent_at_ms: now_ms(),
+        rewrite: Some(RewriteAsk {
+            token: token.clone(),
+        }),
+        ..OpenRequest::default()
+    };
+    let sent = match send_request(jotra_dir, &request) {
+        Ok(sent) => sent,
+        Err(_) => {
+            rewrite_order::withdraw(jotra_dir, &token);
+            return Err(RewriteUnavailable::NotSent);
+        }
+    };
+    let asked = Instant::now();
+    let outcome = loop {
+        if let Some(answer) = rewrite_order::take_answer(jotra_dir, &token) {
+            break Ok(answer);
+        }
+        let waited = asked.elapsed();
+        let is_ignored =
+            waited >= timings.taken && rewrite_order::is_order_waiting(jotra_dir, &token);
+        if is_ignored || waited >= timings.answered {
+            break Err(RewriteUnavailable::Unanswered);
+        }
+        if !is_app_running(jotra_dir) {
+            break Err(RewriteUnavailable::NotRunning);
+        }
+        std::thread::sleep(timings.poll);
+    };
+    let _ = std::fs::remove_file(&sent);
+    rewrite_order::withdraw(jotra_dir, &token);
     outcome
 }
 
@@ -847,5 +928,74 @@ mod tests {
         );
         assert_eq!(answer, Err(HandoffError::Unanswered));
         assert!(take_requests(dir.path()).is_empty());
+    }
+
+    fn order() -> RewriteOrder {
+        RewriteOrder {
+            instruction: "shorten".to_string(),
+            text: "a long line\n".to_string(),
+        }
+    }
+
+    fn quick_rewrite() -> RewriteTimings {
+        RewriteTimings {
+            taken: Duration::from_millis(50),
+            answered: Duration::from_secs(5),
+            poll: Duration::from_millis(5),
+        }
+    }
+
+    fn rewrite_files_left(jotra_dir: &Path) -> usize {
+        left_in(rewrite_order::orders_dir(jotra_dir))
+            + left_in(rewrite_order::answers_dir(jotra_dir))
+    }
+
+    #[test]
+    fn with_no_app_running_nothing_is_rewritten_and_no_text_is_left() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        assert_eq!(
+            ask_rewrite(dir.path(), &order(), quick_rewrite()),
+            Err(RewriteUnavailable::NotRunning)
+        );
+        assert!(take_requests(dir.path()).is_empty());
+        assert_eq!(rewrite_files_left(dir.path()), 0);
+    }
+
+    #[test]
+    fn a_running_app_is_handed_the_text_and_its_answer_is_returned() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let _app = acquire(dir.path()).expect("the test plays the running app");
+        let given = RewriteAnswer::Rewritten {
+            text: "a line\n".to_string(),
+        };
+        let left = given.clone();
+        app(dir.path().to_path_buf(), move |jotra_dir, request| {
+            assert!(!request.shows_the_window());
+            let ask = request.rewrite.expect("a rewrite ask");
+            assert_eq!(
+                rewrite_order::take_order(jotra_dir, &ask.token),
+                Some(order())
+            );
+            // Longer than an untaken order waits: a slow model is not silence.
+            std::thread::sleep(Duration::from_millis(150));
+            rewrite_order::write_answer(jotra_dir, &ask.token, &left).expect("answer");
+        });
+        assert_eq!(
+            ask_rewrite(dir.path(), &order(), quick_rewrite()),
+            Ok(given)
+        );
+        assert_eq!(rewrite_files_left(dir.path()), 0);
+    }
+
+    #[test]
+    fn a_text_the_app_does_not_take_is_withdrawn() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let _app = acquire(dir.path()).expect("the test plays the running app");
+        assert_eq!(
+            ask_rewrite(dir.path(), &order(), quick_rewrite()),
+            Err(RewriteUnavailable::Unanswered)
+        );
+        assert!(take_requests(dir.path()).is_empty());
+        assert_eq!(rewrite_files_left(dir.path()), 0);
     }
 }

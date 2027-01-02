@@ -1046,11 +1046,13 @@ fn reindex_after_rename(state: &AppState, from_key: &str, to: &Path, updated: &[
     );
 }
 
-/// What the editor says when a delete names a file the notes folder does not
-/// hold.
-const NOT_YOURS_TO_DELETE: &str = "Only files in your folder can be moved to the Trash from here.";
+/// What the editor says when a delete names a file neither the notes folder nor
+/// the opened folder holds.
+const NOT_YOURS_TO_DELETE: &str =
+    "Only files in your folder or the folder you opened can be moved to the Trash from here.";
 const NOTHING_TO_PUT_BACK: &str = "There is nothing to put back.";
-const FOLDER_MOVED_SINCE: &str = "Your folder has moved since, so the file stays in the Trash.";
+const FOLDER_GONE_SINCE: &str =
+    "That folder is no longer open in Jotra, so the file stays in the Trash.";
 
 /// The largest file the Undo after Move to Trash keeps the bytes of. A note is
 /// text; a file past this goes to the Trash without an Undo.
@@ -1058,12 +1060,12 @@ pub const TRASH_UNDO_MAX_BYTES: u64 = 8 * 1024 * 1024;
 
 /// Moves a note to the operating system's trash and drops its row.
 ///
-/// Only a file inside the notes folder. A tab can hold a file opened from
-/// anywhere — a colleague's repository, a mounted volume, a file the user is
-/// reading and not keeping — and a Delete on the tab bar has to mean "delete
-/// my note", never "delete somebody's file". The file the tab came from is
-/// closed rather than deleted; the containment check is the same resolution
-/// the write gate runs, so a symlink cannot carry a delete out of the folder.
+/// Only a file inside the notes folder, or one inside the folder opened in the
+/// sidebar that an open tab holds ([`may_trash`]). A tab can hold a file opened
+/// from anywhere else, a mounted volume or an attachment being read, and a
+/// Delete on the tab bar never reaches those. The containment check is the same
+/// resolution the write gate runs, so a symlink cannot carry a delete out of
+/// either folder.
 ///
 /// The row goes only after the file has gone, so a platform that will not take
 /// the file leaves the note both on disk and in Jotra rather than leaving a row
@@ -1088,7 +1090,8 @@ pub fn delete_note_inner(state: &AppState, id: &str) -> Result<Option<String>, S
     let mut trashed = None;
     let mut undo = None;
     if let Some(path) = source_path.as_deref() {
-        if !path_is_inside_notes(state, path) {
+        let indexed = path_is_inside_notes(state, path);
+        if !indexed && !may_trash(state, path) {
             return Err(NOT_YOURS_TO_DELETE.to_string());
         }
         let path = Path::new(path);
@@ -1112,7 +1115,7 @@ pub fn delete_note_inner(state: &AppState, id: &str) -> Result<Option<String>, S
                 "the notes index kept a deleted note"
             );
         }
-        trashed = Some(key);
+        trashed = indexed.then_some(key);
     }
 
     let deleted = crate::commands::buffer::delete_buffer_in_turn(state, &turn);
@@ -1120,6 +1123,13 @@ pub fn delete_note_inner(state: &AppState, id: &str) -> Result<Option<String>, S
         announce_indexed(&state.event_bus, [key]);
     }
     deleted.map(|()| undo)
+}
+
+/// Whether `path`, a file outside the notes folder, may go to the Trash: the
+/// folder opened in the sidebar holds it, and an open tab may write it.
+fn may_trash(state: &AppState, path: &str) -> bool {
+    path_is_inside_workspace(state, path)
+        && crate::commands::file::authorize_source_write(state, path).is_ok()
 }
 
 /// The bytes of a file small enough for the Undo to keep, read once.
@@ -1147,22 +1157,25 @@ pub async fn delete_note<R: Runtime>(
 /// answers that path for the caller to open.
 ///
 /// `token` is what [`delete_note_inner`] answered. A token that is not the one
-/// held, a path no longer inside the notes folder, and a path something else
-/// now holds are each refused, and the file there is left alone.
+/// held, a path no longer inside the notes folder or the opened one, and a path
+/// something else now holds are each refused, and the file there is left alone.
 pub fn undo_delete_note_inner(state: &AppState, token: &str) -> Result<String, String> {
     let undo = state
         .authorized_paths
         .take_trash_undo(token)
         .ok_or_else(|| NOTHING_TO_PUT_BACK.to_string())?;
     let text = path_text(&undo.path);
-    if !path_is_inside_notes(state, &text) {
-        return Err(FOLDER_MOVED_SINCE.to_string());
+    let indexed = path_is_inside_notes(state, &text);
+    if !indexed && !path_is_inside_workspace(state, &text) {
+        return Err(FOLDER_GONE_SINCE.to_string());
     }
     let stamp = ignore_stamper(state);
     let lock = WriteLock::in_data_folder(&state.jotra_dir);
     note_ops::restore_trashed(&undo.path, &undo.bytes, Some(&stamp), Some(&lock))
         .map_err(|error| note_failure_message(&error))?;
-    announce_indexed(&state.event_bus, index_copy(state, &undo.path));
+    if indexed {
+        announce_indexed(&state.event_bus, index_copy(state, &undo.path));
+    }
     Ok(text)
 }
 
@@ -1355,6 +1368,15 @@ pub fn path_is_inside_notes(state: &AppState, path: &str) -> bool {
     }
 }
 
+/// Whether `path` is a file the folder opened in the sidebar contains, resolved
+/// as [`path_is_inside_notes`] resolves it.
+pub fn path_is_inside_workspace(state: &AppState, path: &str) -> bool {
+    match crate::security::resolve_for_containment(Path::new(path)) {
+        Some(resolved) => state.is_within_workspace(&resolved),
+        None => false,
+    }
+}
+
 /// Where the notes folder is, what to call it, and whether it is the one the
 /// user asked for.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -1439,10 +1461,9 @@ fn canonical_jotra_dir(state: &AppState) -> PathBuf {
     crate::security::canonicalize_root(&state.jotra_dir).unwrap_or_else(|_| state.jotra_dir.clone())
 }
 
-/// Applies [`jotra_core::notes::refuse_notes_root`] and puts the answer in the
-/// words Settings shows. The home folder is canonical for the same reason the
-/// data folder is.
-fn refuse_destination(state: &AppState, from: &Path, candidate: &Path) -> Result<(), String> {
+/// Applies [`jotra_core::notes::refuse_notes_root`]. The home folder is
+/// canonical for the same reason the data folder is.
+fn notes_root_refusal(state: &AppState, from: &Path, candidate: &Path) -> Option<NotesRootRefusal> {
     let in_force = canonical_jotra_dir(state);
     let home =
         dirs::home_dir().map(|home| crate::security::canonicalize_root(&home).unwrap_or(home));
@@ -1450,7 +1471,12 @@ fn refuse_destination(state: &AppState, from: &Path, candidate: &Path) -> Result
         in_force: &in_force,
         home: home.as_deref(),
     };
-    match jotra_core::notes::refuse_notes_root(candidate, from, guard) {
+    jotra_core::notes::refuse_notes_root(candidate, from, guard)
+}
+
+/// [`notes_root_refusal`] in the words Settings shows for a move.
+fn refuse_destination(state: &AppState, from: &Path, candidate: &Path) -> Result<(), String> {
+    match notes_root_refusal(state, from, candidate) {
         Some(NotesRootRefusal::HoldsJotraData) => Err(WOULD_HOLD_JOTRA_DATA.to_string()),
         Some(NotesRootRefusal::InsideNotesFolder) => Err(WOULD_HOLD_ITSELF.to_string()),
         None => Ok(()),
@@ -1541,6 +1567,62 @@ pub fn move_notes_folder_to(
         collided: Vec::new(),
         left_behind: outcome.left_behind,
     })
+}
+
+/// Points Jotra at `destination`, a folder that is already there, and answers
+/// the folder in force. No file moves, and none is written.
+///
+/// Every open note's turn is held, so a save under way lands while its file is
+/// still in the notes folder. A tab on a file of the old folder keeps that
+/// file: it is no longer inside the notes folder, so it stays writable as any
+/// file opened from elsewhere is, while its tab is open.
+///
+/// The old folder's index rows go with the walk [`follow_new_root`] asks for,
+/// which reads the new folder and prunes what it did not find there.
+pub fn use_notes_folder_at(state: &AppState, destination: &Path) -> Result<String, String> {
+    let _one_move = NOTES_MOVE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let from = state.notes_root();
+    let to = crate::security::canonicalize_root(destination)
+        .map_err(|_| CANNOT_BE_CHECKED.to_string())?;
+    if !to.is_dir() {
+        return Err(CANNOT_BE_CHECKED.to_string());
+    }
+    let text = path_text(&to);
+    if to == from {
+        return Ok(text);
+    }
+    // A folder inside the old one is a folder like any other when nothing moves.
+    if notes_root_refusal(state, &from, &to) == Some(NotesRootRefusal::HoldsJotraData) {
+        return Err(WOULD_HOLD_JOTRA_DATA.to_string());
+    }
+    crate::commands::config::check_notes_root_writable(state, &text)?;
+
+    let _turns = open_note_turns(state)?;
+    let watcher = PausedNotesWatcher::stop(state, &from);
+    bless_open_tabs(state)?;
+    // A walk that started against the old folder must not finish against the
+    // new one's rows.
+    state.notes_index.bump_generation();
+    adopt_notes_root(state, &to, &text)?;
+    watcher.moved();
+    follow_new_root(state, &to);
+    Ok(text)
+}
+
+/// Records the file of every open tab as one its tab may write.
+fn bless_open_tabs(state: &AppState) -> Result<(), String> {
+    let docs = state
+        .lock_store()
+        .list_by_status(jotra_core::buffer::document::BufferStatus::Active)
+        .map_err(|e| e.to_string())?;
+    for path in docs.iter().filter_map(|doc| doc.source_path.as_deref()) {
+        if let Ok(canonical) = canonicalize_for_authorization(Path::new(path)) {
+            state.authorized_paths.record_blessed_source(canonical);
+        }
+    }
+    Ok(())
 }
 
 /// Moves the files of a move Jotra could not adopt back to the folder it still
@@ -1739,7 +1821,11 @@ fn follow_notes_root(state: &AppState, from: &Path, to: &Path) {
         Ok(rekeyed) => info!(rekeyed, "notes index followed the folder"),
         Err(e) => warn!(error = %e, "notes index could not follow the folder"),
     }
+    follow_new_root(state, to);
+}
 
+/// The part of [`follow_notes_root`] that reads only the folder now in use.
+fn follow_new_root(state: &AppState, to: &Path) {
     refollow_open_tabs(state);
     // Every row changed its key at once, so the folder is named rather than
     // each file in it.
@@ -1824,6 +1910,33 @@ fn repoint_notes(state: &AppState, from: &Path, to: &Path) -> Result<(), String>
 /// `Ok(None)` when the dialog was dismissed.
 #[tauri::command]
 pub async fn pick_notes_folder(app: tauri::AppHandle) -> Result<Option<MoveNotesOutcome>, String> {
+    let Some(destination) = ask_for_folder(&app).await? else {
+        return Ok(None);
+    };
+    run_blocking(app, ERR_COMMAND_STOPPED, move |state| {
+        move_notes_folder_to(state, &destination).map(Some)
+    })
+    .await
+}
+
+/// IPC: asks for a folder and uses it as it is ([`use_notes_folder_at`]),
+/// answering the folder in force. The folder comes from the dialog and never
+/// from the webview.
+///
+/// `Ok(None)` when the dialog was dismissed.
+#[tauri::command]
+pub async fn pick_other_notes_folder(app: tauri::AppHandle) -> Result<Option<String>, String> {
+    let Some(destination) = ask_for_folder(&app).await? else {
+        return Ok(None);
+    };
+    run_blocking(app, ERR_COMMAND_STOPPED, move |state| {
+        use_notes_folder_at(state, &destination).map(Some)
+    })
+    .await
+}
+
+/// The folder picked in the OS dialog, or `None` when it was dismissed.
+async fn ask_for_folder(app: &tauri::AppHandle) -> Result<Option<PathBuf>, String> {
     use tauri_plugin_dialog::DialogExt;
 
     let (tx, rx) = tokio::sync::oneshot::channel::<Option<tauri_plugin_dialog::FilePath>>();
@@ -1834,15 +1947,10 @@ pub async fn pick_notes_folder(app: tauri::AppHandle) -> Result<Option<MoveNotes
             let _ = tx.send(path);
         });
 
-    let picked = rx.await.map_err(|e| e.to_string())?;
-    let Some(file_path) = picked else {
-        return Ok(None);
-    };
-    let destination = file_path.into_path().map_err(|e| e.to_string())?;
-    run_blocking(app, ERR_COMMAND_STOPPED, move |state| {
-        move_notes_folder_to(state, &destination).map(Some)
-    })
-    .await
+    match rx.await.map_err(|e| e.to_string())? {
+        Some(picked) => picked.into_path().map(Some).map_err(|e| e.to_string()),
+        None => Ok(None),
+    }
 }
 
 /// [`get_notes_migration_report`] without the IPC wrapper.

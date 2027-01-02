@@ -419,13 +419,14 @@ export default function EditorInstance(props: Props) {
         ...(active && recheck ? [recheckSpelling.of()] : []),
       ],
     });
-    // The checker holds one view: the focused pane's (ADR-056).
-    if (!isFocused()) return;
+    // Both panes are checked; the chip and the fixes act on the focused
+    // pane's view (ADR-056).
     if (active) {
-      spellingStore.attach(view);
-      spellingStore.requestCheck();
+      if (isFocused()) spellingStore.attach(view);
+      spellingStore.requestCheck(view);
     } else {
-      spellingStore.deactivate();
+      spellingStore.detach(view);
+      if (isFocused()) spellingStore.release();
     }
   }
 
@@ -717,10 +718,9 @@ export default function EditorInstance(props: Props) {
           if (
             now.spelling &&
             configStore.config().spelling.enabled &&
-            update.state.doc.length <= SPELLING_MAX_CHARS &&
-            isFocused()
+            update.state.doc.length <= SPELLING_MAX_CHARS
           ) {
-            spellingStore.requestCheck();
+            spellingStore.requestCheck(update.view);
           }
           if (!mirrored) {
             // Keep any live rewrite preview's anchored range in sync, and abort
@@ -1002,13 +1002,14 @@ export default function EditorInstance(props: Props) {
 
   async function loadBuffer(buffer: BufferDocument) {
     const ticket = ++loadTicket;
+    ed.restoreOverrides(buffer.id, buffer.view_choices);
     freezeOutgoingView();
     await saveCurrentContent();
     if (ticket !== loadTicket) return;
     keepTextOfOutgoingHeldNote();
     // Drop the outgoing buffer's spell-check state so an in-flight result can
     // never land on the incoming buffer's view.
-    if (isFocused()) spellingStore.detach();
+    if (view) spellingStore.detach(view);
     keepOutgoingState();
     closedTabs.delete(buffer.id);
 
@@ -1661,7 +1662,7 @@ export default function EditorInstance(props: Props) {
     stopClosedListener?.();
     stopImageDrops?.();
     if (ownedCommands) unregisterOwnedCommands();
-    if (isFocused()) spellingStore.detach();
+    if (view) spellingStore.detach(view);
     // This runs before whatever unmounted the editor (the last tab closing, a
     // file whose bytes are not here, a crash screen) has written the typing,
     // so the text stays where that path finds it; only an explicit discard

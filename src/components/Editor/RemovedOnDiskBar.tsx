@@ -1,6 +1,7 @@
 import { Show } from "solid-js";
 import { noteName, saveCopyOfNote, saveNoteAs } from "../../lib/note-actions";
 import { useWindow } from "../WindowProvider/WindowProvider";
+import type { PaneId } from "../../lib/pane-layout";
 import Button from "../Button/Button";
 import StatusIcon from "../Icon/StatusIcon";
 import "./EditorBar.css";
@@ -18,14 +19,14 @@ import "./EditorBar.css";
  * it was never deleted: the bar names the file it was to be and the folder
  * that would not take it, and offers a place the person picks instead.
  */
-export default function RemovedOnDiskBar(props: { noteId: string | null }) {
+export default function RemovedOnDiskBar(props: { noteId: string | null; pane: PaneId }) {
   const win = useWindow();
   // A note whose read failed shows the failure in place of a document, so
   // there is no text here and nothing for "Put the file back" to write.
   const removed = () => {
     const id = props.noteId;
     if (id === null || !win.editor.isRemovedOnDisk(id)) return null;
-    return win.editor.readFailure()?.bufferId === id ? null : id;
+    return win.editor.forPane(props.pane).readFailure()?.bufferId === id ? null : id;
   };
   const name = () => {
     const id = removed();
@@ -50,7 +51,7 @@ export default function RemovedOnDiskBar(props: { noteId: string | null }) {
                   Put the file back
                 </Button>
                 <Button onClick={() => void saveCopyOfNote(id())}>Save a copy…</Button>
-                <Button onClick={() => void win.tabs.closeTab(id())}>Close</Button>
+                <Button onClick={() => void win.tabs.closeTab(id(), props.pane)}>Close</Button>
               </div>
             </div>
           }
@@ -63,7 +64,7 @@ export default function RemovedOnDiskBar(props: { noteId: string | null }) {
               </p>
               <div class="editor-bar-actions">
                 <Button onClick={() => void saveNoteAs(id())}>Save As…</Button>
-                <Button onClick={() => void win.tabs.closeTab(id())}>Close</Button>
+                <Button onClick={() => void win.tabs.closeTab(id(), props.pane)}>Close</Button>
               </div>
             </div>
           )}

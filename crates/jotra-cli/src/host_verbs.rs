@@ -34,7 +34,7 @@ use crate::verbs::{
 const TODAY_ATTEMPTS: usize = 2;
 
 /// What a read verb holds: everything that reads and nothing that writes.
-fn read_permissions() -> PermissionSet {
+pub(crate) fn read_permissions() -> PermissionSet {
     [
         Capability::ListNotes,
         Capability::ReadNote,

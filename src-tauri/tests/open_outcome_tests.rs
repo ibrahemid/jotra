@@ -771,6 +771,7 @@ fn cli_request(
         links: Vec::new(),
         context: None,
         review: None,
+        rewrite: None,
     }
 }
 

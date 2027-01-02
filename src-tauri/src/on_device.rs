@@ -287,7 +287,11 @@ mod tests {
             &CancellationToken::new(),
             |event| events.push(event),
         ));
-        assert_eq!(events.last(), Some(&StreamEvent::Done), "{events:?}");
+        assert_eq!(
+            events.last(),
+            Some(&StreamEvent::Done { truncated: false }),
+            "{events:?}"
+        );
         let text: String = events
             .iter()
             .filter_map(|event| match event {

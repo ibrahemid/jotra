@@ -527,7 +527,12 @@ pub async fn ai_openrouter_connect(app: AppHandle) -> Result<AiKeyState, String>
     let stored = match exchange_key(&code, verifier.as_str(), move |_, _| fetched) {
         // The same path a typed key takes: the store, the cache invalidation
         // and the memory fallback are not written twice.
-        Ok(key) => ai::ai_set_api_key(app.state::<AiState>(), PROVIDER.to_string(), key),
+        Ok(key) => ai::ai_set_api_key(
+            app.state::<AiState>(),
+            app.state::<AppState>(),
+            PROVIDER.to_string(),
+            key,
+        ),
         Err(_) => {
             tracing::info!(
                 outcome = ConnectError::Exchange.outcome(),

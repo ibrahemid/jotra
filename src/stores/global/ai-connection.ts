@@ -44,11 +44,11 @@ function localLabel(): string {
   return aiProvidersStore.byId(id)?.label ?? id;
 }
 
-/** A local runtime set to require its own key refuses every request, since
- * a server on this computer is sent none. */
+/** A local runtime can be set to require its own key. Without one saved, or
+ * with another, it refuses every request. */
 function localKeyRefused(): ConnectionDisplay {
   return {
-    text: `${localLabel()} asks for an API key. Jotra sends no key to a server on this computer.`,
+    text: `${localLabel()} asks for an API key. Save the one it uses under API key.`,
     tone: "error",
   };
 }

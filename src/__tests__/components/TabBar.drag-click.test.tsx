@@ -35,7 +35,7 @@ const mocks = vi.hoisted(() => ({
   renameBuffer: vi.fn(() => Promise.resolve()),
   showContextMenu: vi.fn(),
   focusEditor: vi.fn(),
-  moveToOtherPane: vi.fn(),
+  dropTab: vi.fn(),
 }));
 
 vi.mock("../../components/WindowProvider/WindowProvider", () => ({
@@ -50,7 +50,7 @@ vi.mock("../../components/WindowProvider/WindowProvider", () => ({
     tabs: {
       selectIn: (_pane: string, id: string) => mocks.setActiveTabId(id),
       showDownloadPane: () => mocks.setActiveTabId(null),
-      moveToOtherPane: mocks.moveToOtherPane,
+      dropTab: mocks.dropTab,
       activeTabId: mocks.activeTabId,
       setActiveTabId: mocks.setActiveTabId,
       closeTab: mocks.closeTab,
@@ -110,7 +110,7 @@ describe("TabBar after a tab is dragged to the other pane", () => {
   });
 
   it("selects the next tab picked with Enter or Space", () => {
-    const stopRight = registerStrip("right", stripAt(500));
+    const stopRight = registerStrip("right", { el: stripAt(500), tabAfter: () => "buf-9" });
     const { container } = render(() => <TabBar />);
     const [first, second] = [...container.querySelectorAll<HTMLButtonElement>(".tab-label")];
     first.setPointerCapture = () => {};
@@ -118,7 +118,7 @@ describe("TabBar after a tab is dragged to the other pane", () => {
     fireEvent.pointerDown(first, { button: 0, pointerId: 1, clientX: 10, clientY: 10 });
     fireEvent.pointerMove(first, { pointerId: 1, clientX: 520, clientY: 10 });
     fireEvent.pointerUp(first, { pointerId: 1, clientX: 520, clientY: 10 });
-    expect(mocks.moveToOtherPane).toHaveBeenCalledWith("buf-1", "left");
+    expect(mocks.dropTab).toHaveBeenCalledWith("buf-1", "left", "right", "buf-9");
 
     fireEvent.click(second, { detail: 0 });
     expect(mocks.setActiveTabId).toHaveBeenCalledWith("buf-2");
@@ -135,5 +135,29 @@ describe("TabBar after a tab is dragged to the other pane", () => {
     fireEvent.pointerUp(first, { pointerId: 1, clientX: 60, clientY: 10 });
     fireEvent.click(first, { detail: 1 });
     expect(mocks.setActiveTabId).not.toHaveBeenCalled();
+  });
+
+  it("marks the gap the tab lands in, and drops it there", () => {
+    mocks.dropTab.mockClear();
+    const { container } = render(() => <TabBar />);
+    const strip = container.querySelector<HTMLElement>(".tabbar")!;
+    strip.getBoundingClientRect = () => ({ left: 0, right: 400, top: 0, bottom: 30 }) as DOMRect;
+    const tabs = [...container.querySelectorAll<HTMLElement>(".tab")];
+    tabs.forEach((tab, i) => {
+      tab.getBoundingClientRect = () => ({ left: i * 100, width: 100 }) as DOMRect;
+    });
+    const [first] = [...container.querySelectorAll<HTMLButtonElement>(".tab-label")];
+    first.setPointerCapture = () => {};
+    const marked = () => tabs.map((tab) => [...tab.classList].filter((name) => name.startsWith("is-drop")));
+
+    fireEvent.pointerDown(first, { button: 0, pointerId: 1, clientX: 10, clientY: 10 });
+    fireEvent.pointerMove(first, { pointerId: 1, clientX: 120, clientY: 10 });
+    expect(marked()).toEqual([[], []]);
+    fireEvent.pointerMove(first, { pointerId: 1, clientX: 180, clientY: 10 });
+    expect(marked()).toEqual([[], ["is-drop-after"]]);
+
+    fireEvent.pointerUp(first, { pointerId: 1, clientX: 180, clientY: 10 });
+    expect(mocks.dropTab).toHaveBeenCalledWith("buf-1", "left", "left", null);
+    expect(marked()).toEqual([[], []]);
   });
 });

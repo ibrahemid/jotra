@@ -68,6 +68,7 @@ fn make_source_doc(id: &str, title: &str, source_path: &str) -> BufferDocument {
         size_bytes: 0,
         line_ending: jotra_core::notes::line_ending::LineEnding::Lf,
         encoding: None,
+        view_choices: Default::default(),
     }
 }
 
@@ -90,6 +91,7 @@ fn make_scratch_doc(id: &str, title: &str) -> BufferDocument {
         size_bytes: 0,
         line_ending: jotra_core::notes::line_ending::LineEnding::Lf,
         encoding: None,
+        view_choices: Default::default(),
     }
 }
 
