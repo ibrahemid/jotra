@@ -252,7 +252,8 @@ pub fn list_unsaved_notes(conn: &Connection) -> StorageResult<Vec<BufferDocument
     Ok(docs)
 }
 
-/// Rewrites the path of the file a note lives in, stamping `updated_at`.
+/// Rewrites the path of the file a note lives in. `updated_at` stays: it records
+/// when Jotra last read the file.
 ///
 /// The row's `filename` is left alone: it identifies the row and names no
 /// path (ADR-028 §1).
