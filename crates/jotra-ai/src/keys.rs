@@ -216,20 +216,23 @@ pub(crate) fn resolve_key_from(
 }
 
 /// The key for `provider` from what this session already holds: the store's
-/// cached answer, or a key kept in memory. A local row holds none. Anything
-/// else would read the store, so it is declined.
+/// cached answer, or a key kept in memory. With `may_hold` false (a local
+/// provider no key was saved for) the store holds none, so memory is the whole
+/// answer. Anything else would read the store, so it is declined.
 pub(crate) fn resolve_held_key(
     cache: &HashMap<String, Option<String>>,
     memory: &HashMap<String, String>,
     provider: &str,
-    is_read: bool,
+    may_hold: bool,
 ) -> Result<Option<String>, KeyStoreUnread> {
+    if !may_hold {
+        return Ok(memory.get(provider).cloned());
+    }
     if let Some(stored) = cache.get(provider) {
         return Ok(resolve_key_from(stored.clone(), memory, provider));
     }
     match memory.get(provider) {
         Some(key) => Ok(Some(key.clone())),
-        None if !is_read => Ok(None),
         None => Err(KeyStoreUnread),
     }
 }
@@ -238,15 +241,19 @@ pub(crate) fn resolve_held_key(
 ///
 /// A cached answer, "there is no key" included, is the whole answer: every
 /// keychain read on macOS can raise a system password prompt, so a provider
-/// with no key must not re-prompt on every rewrite. With `is_read` false (a
-/// local row no key was saved for) the store is not asked at all. Nothing here, on any path, puts a key in a log line or an error
-/// string.
+/// with no key must not re-prompt on every rewrite. With `may_hold` false (a
+/// local provider no key was saved for) neither the store nor its cached
+/// answer is asked. Nothing here, on any path, puts a key in a log line or an
+/// error string.
 pub(crate) fn resolve_stored_key(
     store: &dyn KeyStore,
     cache: &Mutex<HashMap<String, Option<String>>>,
     provider: &str,
-    is_read: bool,
+    may_hold: bool,
 ) -> Result<Option<String>, String> {
+    if !may_hold {
+        return Ok(None);
+    }
     {
         let hit = recover_poison(cache.lock(), "jotra_ai::keys::resolve_stored_key");
         if let Some(answer) = hit.get(provider) {
@@ -254,14 +261,8 @@ pub(crate) fn resolve_stored_key(
         }
     }
 
-    let remember = |answer: Option<String>| {
-        let mut cache = recover_poison(cache.lock(), "jotra_ai::keys::resolve_stored_key");
-        cache.insert(provider.to_string(), answer.clone());
-        answer
-    };
-
-    if !is_read {
-        return Ok(None);
-    }
-    Ok(remember(store.get(provider)?))
+    let answer = store.get(provider)?;
+    let mut cache = recover_poison(cache.lock(), "jotra_ai::keys::resolve_stored_key");
+    cache.insert(provider.to_string(), answer.clone());
+    Ok(answer)
 }

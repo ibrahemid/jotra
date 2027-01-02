@@ -146,7 +146,7 @@ fn a_private_network_server_over_http_goes_without_a_key() {
     })
     .expect("prepares");
     assert!(!p.has_key());
-    assert!(p.is_private_network());
+    assert!(p.goes_direct());
     assert_eq!(
         p.endpoint,
         "http://192.168.1.20:8000/v1/audio/transcriptions"
@@ -170,7 +170,7 @@ fn the_key_comes_from_the_ai_account_only_when_both_name_the_same_service() {
     })
     .expect("prepares");
     assert!(shared.has_key());
-    assert!(!shared.is_private_network());
+    assert!(!shared.goes_direct());
     assert_eq!(shared.host, "api.openai.com");
     assert!(shared.endpoint.starts_with("https://api.openai.com/"));
     assert!(shared.endpoint.ends_with("/audio/transcriptions"));
@@ -485,14 +485,6 @@ fn statuses_map_to_their_errors() {
             host: "127.0.0.1".to_string()
         })
     );
-    let (base, _) = mock(vec![Reply::Respond("HTTP/1.1 404 Not Found", "{}")]);
-    assert_eq!(
-        run_transcribe(&local(&base), None, CancellationToken::new()),
-        Err(DictationError::ModelNotFound {
-            host: "127.0.0.1".to_string(),
-            model: "whisper-1".to_string()
-        })
-    );
     let (base, _) = mock(vec![Reply::Respond(
         "HTTP/1.1 400 Bad Request",
         r#"{"error":{"message":"Invalid file format. See https://platform.example.com/docs?key=1 for help."}}"#,
@@ -511,6 +503,83 @@ fn statuses_map_to_their_errors() {
         !detail.contains("example.com"),
         "the refusal detail carries a link"
     );
+}
+
+#[test]
+fn a_404_that_names_the_model_is_about_the_model() {
+    for body in [
+        r#"{"error":{"message":"No such model.","type":"invalid_request_error","code":"model_not_found"}}"#,
+        r#"{"detail":"Model 'whisper-1' is not installed."}"#,
+    ] {
+        let (base, seen) = mock(vec![Reply::Respond("HTTP/1.1 404 Not Found", body)]);
+        assert_eq!(
+            run_transcribe(&local(&base), None, CancellationToken::new()),
+            Err(DictationError::ModelNotFound {
+                host: "127.0.0.1".to_string(),
+                model: "whisper-1".to_string()
+            }),
+            "{body}"
+        );
+        assert_eq!(seen.lock().expect("seen").len(), 1);
+    }
+}
+
+#[test]
+fn a_404_that_names_no_model_is_about_the_base_url() {
+    for body in [
+        "404 page not found",
+        "{}",
+        r#"{"detail":"Not Found"}"#,
+        // What llama.cpp's server answers for a route it does not have.
+        r#"{"error":{"code":404,"message":"File Not Found","type":"not_found_error"}}"#,
+    ] {
+        let (base, seen) = mock(vec![Reply::Respond("HTTP/1.1 404 Not Found", body)]);
+        assert_eq!(
+            run_transcribe(&local(&base), None, CancellationToken::new()),
+            Err(DictationError::EndpointNotFound {
+                host: "127.0.0.1".to_string()
+            }),
+            "{body}"
+        );
+        assert_eq!(seen.lock().expect("seen").len(), 1, "{body}");
+    }
+}
+
+#[test]
+fn an_account_out_of_credit_is_a_refusal_and_not_a_rate_limit() {
+    let (base, seen) = mock(vec![
+        Reply::Respond(
+            "HTTP/1.1 429 Too Many Requests",
+            r#"{"error":{"message":"You exceeded your current quota.","type":"insufficient_quota","param":null,"code":"insufficient_quota"}}"#,
+        ),
+        Reply::Respond("HTTP/1.1 200 OK", r#"{"text":"no"}"#),
+    ]);
+    assert_eq!(
+        run_transcribe(&local(&base), None, CancellationToken::new()),
+        Err(DictationError::Refused {
+            host: "127.0.0.1".to_string(),
+            detail: "the account is out of credit.".to_string(),
+        })
+    );
+    assert_eq!(seen.lock().expect("seen").len(), 1);
+}
+
+#[test]
+fn a_rate_limit_that_names_itself_is_retried() {
+    let limited = || {
+        Reply::Respond(
+            "HTTP/1.1 429 Too Many Requests",
+            r#"{"error":{"message":"Slow down.","type":"requests","code":"rate_limit_exceeded"}}"#,
+        )
+    };
+    let (base, seen) = mock(vec![limited(), limited()]);
+    assert_eq!(
+        run_transcribe(&local(&base), None, CancellationToken::new()),
+        Err(DictationError::RateLimited {
+            host: "127.0.0.1".to_string()
+        })
+    );
+    assert_eq!(seen.lock().expect("seen").len(), 2);
 }
 
 #[test]

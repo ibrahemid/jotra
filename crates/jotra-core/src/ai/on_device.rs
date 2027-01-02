@@ -108,7 +108,7 @@ pub enum OnDeviceFailure {
     #[error("Apple's on-device model is still downloading. Try again later.")]
     ModelNotReady,
     /// The instructions and the text exceed the model's context window.
-    #[error("The text is too long for the on-device model. Select a shorter passage.")]
+    #[error("The text is too long for the on-device model. Use a shorter text.")]
     TooLong,
     /// The model's guardrails, or the model itself, declined the text.
     #[error("Apple's on-device model declined this text.")]

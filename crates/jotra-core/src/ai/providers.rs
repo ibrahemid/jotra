@@ -12,7 +12,8 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ProviderGroup {
-    /// On this machine, over loopback. No key, and a port that can be probed.
+    /// On this machine, over loopback. A key is optional, and the port can be
+    /// probed.
     Local,
     /// A remote service. Needs a key, and needs host consent before a send.
     Hosted,
@@ -49,7 +50,9 @@ pub struct ProviderInfo {
     /// The wire format requests are written in.
     pub wire: Wire,
     /// The API base requests are built on, ending before `/chat/completions`.
-    /// Empty for `custom`, whose base URL is typed.
+    /// Empty for `custom`, whose base URL is typed. A local row names
+    /// `127.0.0.1`, where the probe knocks: `localhost` can resolve to `::1`,
+    /// and another program may listen there.
     pub base_url: &'static str,
     /// Absolute URL of the model list. Empty for `custom`, where it is
     /// derived as `{base_url}/models` by [`models_url_for`].
@@ -89,8 +92,8 @@ pub const PROVIDERS: &[ProviderInfo] = &[
         label: "Ollama",
         group: ProviderGroup::Local,
         wire: Wire::OpenAi,
-        base_url: "http://localhost:11434/v1",
-        models_url: "http://localhost:11434/api/tags",
+        base_url: "http://127.0.0.1:11434/v1",
+        models_url: "http://127.0.0.1:11434/api/tags",
         key_page_url: None,
         default_model: "",
         needs_key: false,
@@ -103,8 +106,8 @@ pub const PROVIDERS: &[ProviderInfo] = &[
         label: "LM Studio",
         group: ProviderGroup::Local,
         wire: Wire::OpenAi,
-        base_url: "http://localhost:1234/v1",
-        models_url: "http://localhost:1234/v1/models",
+        base_url: "http://127.0.0.1:1234/v1",
+        models_url: "http://127.0.0.1:1234/v1/models",
         key_page_url: None,
         default_model: "",
         needs_key: false,
@@ -117,8 +120,8 @@ pub const PROVIDERS: &[ProviderInfo] = &[
         label: "llama.cpp",
         group: ProviderGroup::Local,
         wire: Wire::OpenAi,
-        base_url: "http://localhost:8080/v1",
-        models_url: "http://localhost:8080/v1/models",
+        base_url: "http://127.0.0.1:8080/v1",
+        models_url: "http://127.0.0.1:8080/v1/models",
         key_page_url: None,
         default_model: "",
         needs_key: false,
@@ -131,8 +134,8 @@ pub const PROVIDERS: &[ProviderInfo] = &[
         label: "Jan",
         group: ProviderGroup::Local,
         wire: Wire::OpenAi,
-        base_url: "http://localhost:1337/v1",
-        models_url: "http://localhost:1337/v1/models",
+        base_url: "http://127.0.0.1:1337/v1",
+        models_url: "http://127.0.0.1:1337/v1/models",
         key_page_url: None,
         default_model: "",
         needs_key: false,
@@ -537,6 +540,23 @@ mod tests {
     }
 
     #[test]
+    fn every_local_row_names_this_machine_by_the_address_its_probe_asks() {
+        let local: Vec<_> = PROVIDERS
+            .iter()
+            .filter(|p| p.group == ProviderGroup::Local)
+            .collect();
+        assert!(!local.is_empty());
+        for row in local {
+            assert!(is_local(row.id), "{}", row.id);
+            for address in [row.base_url, row.models_url] {
+                let url = url::Url::parse(address).expect("a local row's address parses");
+                assert_eq!(url.host_str(), Some("127.0.0.1"), "{}", row.id);
+                assert_eq!(url.port(), row.probe_port, "{}", row.id);
+            }
+        }
+    }
+
+    #[test]
     fn the_on_device_row_is_offered_only_where_the_system_has_the_model() {
         let row = provider(super::super::on_device::ON_DEVICE_PROVIDER).expect("the on-device row");
         assert_eq!(row.group, ProviderGroup::OnDevice);
@@ -571,11 +591,11 @@ mod tests {
     #[test]
     fn llama_cpp_and_jan_speak_the_openai_path_on_their_own_ports() {
         let llamacpp = provider("llamacpp").unwrap();
-        assert_eq!(llamacpp.base_url, "http://localhost:8080/v1");
-        assert_eq!(llamacpp.models_url, "http://localhost:8080/v1/models");
+        assert_eq!(llamacpp.base_url, "http://127.0.0.1:8080/v1");
+        assert_eq!(llamacpp.models_url, "http://127.0.0.1:8080/v1/models");
         let jan = provider("jan").unwrap();
-        assert_eq!(jan.base_url, "http://localhost:1337/v1");
-        assert_eq!(jan.models_url, "http://localhost:1337/v1/models");
+        assert_eq!(jan.base_url, "http://127.0.0.1:1337/v1");
+        assert_eq!(jan.models_url, "http://127.0.0.1:1337/v1/models");
         for row in [llamacpp, jan] {
             assert_eq!(row.wire, Wire::OpenAi);
             assert!(row.curated_models.is_empty(), "{}", row.id);
@@ -623,7 +643,7 @@ mod tests {
         );
         assert_eq!(
             models_url_for("ollama", "").as_deref(),
-            Some("http://localhost:11434/api/tags")
+            Some("http://127.0.0.1:11434/api/tags")
         );
         assert_eq!(models_url_for("nope", "https://x.example/v1"), None);
     }
@@ -738,6 +758,7 @@ mod tests {
     #[test]
     fn every_other_host_takes_the_defaults() {
         for host in [
+            "127.0.0.1",
             "localhost",
             "openrouter.ai",
             "api.groq.com",

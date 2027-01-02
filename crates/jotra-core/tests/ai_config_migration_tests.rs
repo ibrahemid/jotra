@@ -80,8 +80,22 @@ fn row_8_an_empty_table_is_the_default_connection() {
         assert!(c.ai.model.is_empty());
         assert!(c.ai.base_url.is_empty());
         assert!(c.ai.consented_hosts.is_empty());
-        assert_eq!(c.ai.effective_base_url(), "http://localhost:11434/v1");
+        assert_eq!(c.ai.effective_base_url(), "http://127.0.0.1:11434/v1");
     }
+}
+
+#[test]
+fn a_provider_the_table_does_not_list_has_no_address() {
+    let typed = "base_url = \"https://llm.example/v1\"\nmodel = \"house\"\n";
+    for id in ["dictation.openai", "perplexity", "Custom"] {
+        let c = parse(&whole_file(&format!("provider = \"{id}\"\n{typed}")));
+        assert_eq!(c.ai.provider, id);
+        assert_eq!(c.ai.base_url, "https://llm.example/v1");
+        assert_eq!(c.ai.effective_base_url(), "", "{id}");
+    }
+
+    let custom = parse(&whole_file(&format!("provider = \"custom\"\n{typed}")));
+    assert_eq!(custom.ai.effective_base_url(), "https://llm.example/v1");
 }
 
 #[test]

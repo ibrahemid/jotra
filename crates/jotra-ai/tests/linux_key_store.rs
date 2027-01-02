@@ -77,9 +77,9 @@ fn the_relaunched_process_reads_the_key() {
         return;
     }
     let relaunched = AiState::new();
-    let state = relaunched.key_state(ACCOUNT);
+    let state = relaunched.key_state(ACCOUNT, true);
     assert!(state.is_set && !state.memory_only, "{state:?}");
-    assert_eq!(relaunched.key(ACCOUNT).as_deref(), Some(KEY));
+    assert_eq!(relaunched.key(ACCOUNT, true).as_deref(), Some(KEY));
 }
 
 /// The secret of every item stored for `account`, in any collection.

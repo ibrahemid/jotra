@@ -104,8 +104,13 @@ pub enum ModelListError {
     Unreachable,
     /// The request ran out of time.
     Timeout,
-    /// The provider rejected the credential.
+    /// The provider rejected the key it was sent.
     Unauthorized,
+    /// The provider asks for a key. None is saved, and one would be sent.
+    KeyRequired,
+    /// The provider asks for a key at an address that is sent none, whichever
+    /// is saved ([`crate::polish::EndpointTarget::takes_key`]).
+    KeyWithheld,
     /// The provider answered with another error status.
     Status {
         /// The HTTP status code.
@@ -125,6 +130,8 @@ impl std::fmt::Display for ModelListError {
             Self::Unreachable => write!(f, "Nothing answered at that address."),
             Self::Timeout => write!(f, "The provider did not answer in time."),
             Self::Unauthorized => write!(f, "The provider rejected the request."),
+            Self::KeyRequired => write!(f, "The provider asks for a credential."),
+            Self::KeyWithheld => write!(f, "The provider asks for a credential it is not sent."),
             Self::Status { code } => write!(f, "The provider answered with status {code}."),
             Self::Malformed => write!(f, "The answer was not a model list."),
             Self::ConsentRequired => write!(f, "Allow this host first."),
@@ -647,6 +654,14 @@ mod tests {
             "{\"kind\":\"unauthorized\"}"
         );
         assert_eq!(
+            serde_json::to_string(&ModelListError::KeyRequired).unwrap(),
+            "{\"kind\":\"key_required\"}"
+        );
+        assert_eq!(
+            serde_json::to_string(&ModelListError::KeyWithheld).unwrap(),
+            "{\"kind\":\"key_withheld\"}"
+        );
+        assert_eq!(
             serde_json::to_string(&ModelListError::Malformed).unwrap(),
             "{\"kind\":\"malformed\"}"
         );
@@ -666,6 +681,8 @@ mod tests {
             ModelListError::Unreachable,
             ModelListError::Timeout,
             ModelListError::Unauthorized,
+            ModelListError::KeyRequired,
+            ModelListError::KeyWithheld,
             ModelListError::Malformed,
             ModelListError::ConsentRequired,
             ModelListError::Status { code: 500 },

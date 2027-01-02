@@ -12,6 +12,7 @@ use std::time::Duration;
 
 use futures_util::StreamExt;
 use jotra_core::ai::on_device;
+use jotra_core::chat::RejectCode;
 use jotra_core::config::AiConfig;
 use jotra_core::dictation::{
     clean_transcript, key_account, presets, DictationConfig, DictationEngine, DictationError,
@@ -23,8 +24,9 @@ use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
 use crate::connection::{
-    prepare_action, prepare_on_device_action, run_rewrite_stream, sanitize_ai_error,
-    stored_key_for, url_for_debug, OnDeviceRequest, PreparedRequest, StreamEvent,
+    prepare_action, prepare_on_device_action, reject_code_of, run_rewrite_stream,
+    sanitize_ai_error, stored_key_for, url_for_debug, OnDeviceRequest, PreparedRequest,
+    StreamEvent,
 };
 use crate::keys::AiKeyState;
 
@@ -54,7 +56,7 @@ pub struct PreparedTranscription {
     /// detect the language per segment.
     pub language: Option<String>,
     api_key: Option<String>,
-    is_private_network: bool,
+    goes_direct: bool,
     /// The longest one attempt may take.
     deadline: Duration,
 }
@@ -67,7 +69,7 @@ impl std::fmt::Debug for PreparedTranscription {
             .field("model", &self.model)
             .field("language", &self.language)
             .field("has_key", &self.api_key.is_some())
-            .field("is_private_network", &self.is_private_network)
+            .field("goes_direct", &self.goes_direct)
             .field("deadline", &self.deadline)
             .finish()
     }
@@ -79,10 +81,11 @@ impl PreparedTranscription {
         self.api_key.is_some()
     }
 
-    /// Whether the host is an address on a private network, which
-    /// [`crate::connection::build_client_for`] reaches without a proxy.
-    pub fn is_private_network(&self) -> bool {
-        self.is_private_network
+    /// Whether the audio goes past the system proxy
+    /// ([`polish::EndpointTarget::goes_direct`]), which is the client
+    /// [`crate::connection::build_client_for`] is asked for.
+    pub fn goes_direct(&self) -> bool {
+        self.goes_direct
     }
 }
 
@@ -143,7 +146,7 @@ pub fn endpoint_state(
         Ok(target) => DictationEndpointState {
             is_consented: !target.is_hosted || is_audio_consented(d, &target.host),
             needs_key: target.needs_key(),
-            key: if target.takes_key() {
+            key: if target.takes_key(&account.account) {
                 key_state(&account.account)
             } else {
                 no_key
@@ -233,11 +236,11 @@ pub fn prepare_transcription(
     let language = Some(d.language.trim().to_string()).filter(|code| !code.is_empty());
     Ok(PreparedTranscription {
         endpoint: transcription_endpoint(&base_url),
+        goes_direct: target.goes_direct(),
         host: target.host,
         model: model.to_string(),
         language,
         api_key,
-        is_private_network: target.is_private_network,
         deadline: ATTEMPT_TIMEOUT,
     })
 }
@@ -381,10 +384,21 @@ async fn send(
         401 | 403 => Err(DictationError::Unauthorized {
             host: p.host.clone(),
         }),
-        404 => Err(DictationError::ModelNotFound {
-            host: p.host.clone(),
-            model: p.model.clone(),
-        }),
+        404 => {
+            let body = read_capped(response, MAX_REFUSAL_BYTES)
+                .await
+                .unwrap_or_default();
+            Err(if is_about_model(&body, &p.model) {
+                DictationError::ModelNotFound {
+                    host: p.host.clone(),
+                    model: p.model.clone(),
+                }
+            } else {
+                DictationError::EndpointNotFound {
+                    host: p.host.clone(),
+                }
+            })
+        }
         400 | 422 => {
             let body = read_capped(response, MAX_REFUSAL_BYTES)
                 .await
@@ -394,8 +408,14 @@ async fn send(
                 detail: refusal_detail(&body, status, p.api_key.as_deref()),
             })
         }
-        429 => Err(DictationError::RateLimited {
-            host: p.host.clone(),
+        429 => Err(match reject_code_of(response).await {
+            Some(code @ RejectCode::InsufficientQuota) => DictationError::Refused {
+                host: p.host.clone(),
+                detail: format!("{}.", code.reason()),
+            },
+            _ => DictationError::RateLimited {
+                host: p.host.clone(),
+            },
         }),
         _ => Err(DictationError::Server {
             host: p.host.clone(),
@@ -416,6 +436,13 @@ async fn read_capped(response: reqwest::Response, cap: usize) -> Result<Vec<u8>,
         }
     }
     Ok(body)
+}
+
+/// Whether a 404 is about the model rather than the route. A `not_found_error`
+/// does not say so: llama.cpp's server answers it for a route it lacks.
+fn is_about_model(body: &[u8], model: &str) -> bool {
+    let text = String::from_utf8_lossy(body);
+    text.contains(RejectCode::ModelNotFound.as_str()) || text.contains(model)
 }
 
 /// The reason a refusal gives, as one short line with any URL, the key, and
@@ -542,6 +569,8 @@ mod tests {
     use std::net::TcpListener;
     use std::sync::{Arc, Mutex};
 
+    use jotra_core::dictation::DictationProvider;
+
     use super::*;
 
     const KEY: &str = "ZZ-dictation-key";
@@ -555,9 +584,32 @@ mod tests {
             model: "whisper-1".to_string(),
             language: None,
             api_key: Some(KEY.to_string()),
-            is_private_network: false,
+            goes_direct: true,
             deadline: ATTEMPT_TIMEOUT,
         }
+    }
+
+    #[test]
+    fn audio_goes_direct_to_this_machine_and_to_a_private_address() {
+        let goes_direct = |base: &str, host: &str| {
+            let d = DictationConfig {
+                engine: Some(DictationEngine::Api),
+                provider: DictationProvider::Custom,
+                base_url: base.to_string(),
+                model: "whisper-1".to_string(),
+                consented_hosts: vec![host.to_string()],
+                ..DictationConfig::default()
+            };
+            prepare_transcription(&d, &AiConfig::default(), false, |_| Some(KEY.to_string()))
+                .expect("prepared")
+                .goes_direct()
+        };
+        assert!(goes_direct("http://localhost:8000/v1", "localhost"));
+        assert!(goes_direct("http://192.168.1.20:8000/v1", "192.168.1.20"));
+        assert!(!goes_direct(
+            "https://api.example.com/v1",
+            "api.example.com"
+        ));
     }
 
     fn recording_mock(

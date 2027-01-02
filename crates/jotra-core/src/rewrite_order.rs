@@ -3,15 +3,11 @@
 //! The command makes no network request. It leaves a [`RewriteOrder`] for the
 //! app, which checks its own Rewrite switch, model, key and host consent, makes
 //! the request, and answers with a [`RewriteAnswer`]. The order and the answer
-//! travel as files (`jotra_storage::rewrite_order`).
-
-use std::time::Duration;
+//! travel as files, and each side holds a file of its own that says it is still
+//! there (`jotra_storage::rewrite_order`). No clock runs on the whole rewrite: a
+//! long text and a slow model take as long as they take.
 
 use serde::{Deserialize, Serialize};
-
-/// How long the command waits for the rewritten text, and how long the app
-/// works on one before it gives up.
-pub const REWRITE_WAIT: Duration = Duration::from_secs(5 * 60);
 
 /// The text to rewrite and what to do to it.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -47,6 +43,15 @@ pub enum RewriteAnswer {
     },
 }
 
+impl RewriteAnswer {
+    /// Nothing was rewritten, for `reason`.
+    pub fn refused(reason: impl std::fmt::Display) -> Self {
+        Self::NotRewritten {
+            reason: reason.to_string(),
+        }
+    }
+}
+
 impl std::fmt::Debug for RewriteAnswer {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -62,18 +67,27 @@ impl std::fmt::Debug for RewriteAnswer {
     }
 }
 
-/// Why no answer came.
+/// Why no answer came. Each says what to do next, for a person at a terminal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum RewriteUnavailable {
     /// No app holds the data folder.
     #[error("Jotra is not running. Open it, then run this again")]
     NotRunning,
     /// The order could not be left for the app.
-    #[error("the text could not be handed to Jotra")]
+    #[error(
+        "The text could not be written to Jotra's data folder. Check that the disk is not full, then run this again"
+    )]
     NotSent,
-    /// The app did not take the order, or did not answer in time.
-    #[error("Jotra did not answer, so nothing was rewritten")]
-    Unanswered,
+    /// The app left the order where it was: one from before the command could
+    /// ask for a rewrite, or one that is stuck. The command cannot tell them
+    /// apart.
+    #[error(
+        "Jotra did not take the text. If it was just updated, restart it, then run this again"
+    )]
+    NotTaken,
+    /// The app took the order and let go of it, or ended, with no answer left.
+    #[error("No answer came back from Jotra. Run this again")]
+    NoAnswer,
 }
 
 #[cfg(test)]
@@ -92,5 +106,20 @@ mod tests {
         let shown = format!("{order:?} {answer:?}");
         assert!(!shown.contains("secret"), "{shown}");
         assert!(!shown.contains("private"), "{shown}");
+    }
+
+    #[test]
+    fn every_reason_no_answer_came_says_what_to_do_next() {
+        for why in [
+            RewriteUnavailable::NotRunning,
+            RewriteUnavailable::NotSent,
+            RewriteUnavailable::NotTaken,
+            RewriteUnavailable::NoAnswer,
+        ] {
+            let said = why.to_string();
+            assert!(said.to_lowercase().contains("run this again"), "{said}");
+        }
+        let not_taken = RewriteUnavailable::NotTaken.to_string();
+        assert!(not_taken.contains("restart"), "{not_taken}");
     }
 }
