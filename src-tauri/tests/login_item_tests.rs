@@ -3,15 +3,17 @@
 //! a hand edit (U44).
 
 use std::cell::{Cell, RefCell};
+use std::sync::atomic::AtomicBool;
 use std::sync::Mutex as StdMutex;
 
 use jotra_core::config::JotraConfig;
 use jotra_core::login_item::LoginReconcile;
 use jotra_storage::login_item_record;
 use jotra_tauri_lib::commands::login_item::{
-    apply_first_run_choice, reconcile_login_item, set_launch_at_login_inner, LoginItem,
-    LoginItemError, LoginItemStatus, LoginLaunch, ERR_LOGIN_ITEM_UNSAVED,
+    apply_first_run_choice, follow_entry, reconcile_login_item, set_launch_at_login_inner,
+    LoginItem, LoginItemError, LoginItemStatus, LoginLaunch, ERR_LOGIN_ITEM_UNSAVED,
 };
+use jotra_tauri_lib::login_relaunch::{settle, LoginRelaunch};
 use jotra_tauri_lib::state::AppState;
 use tempfile::TempDir;
 
@@ -288,4 +290,86 @@ fn nothing_moves_on_a_first_launch_a_held_config_or_a_launch_without_the_entry()
     }
     assert!(login.asks.borrow().is_empty());
     assert!(login.enabled.get());
+}
+
+/// The asks macOS gets about starting Jotra again at login, in order.
+#[derive(Default)]
+struct RelaunchAsks(RefCell<Vec<&'static str>>);
+
+impl LoginRelaunch for RelaunchAsks {
+    fn disable(&self) {
+        self.0.borrow_mut().push("disable");
+    }
+
+    fn enable(&self) {
+        self.0.borrow_mut().push("enable");
+    }
+}
+
+#[test]
+fn macos_is_asked_once_per_change_of_the_entry() {
+    let asks = RelaunchAsks::default();
+    let left_out = AtomicBool::new(false);
+
+    settle(&left_out, false, &asks);
+    assert!(asks.0.borrow().is_empty(), "no entry changes nothing");
+
+    settle(&left_out, true, &asks);
+    settle(&left_out, true, &asks);
+    assert_eq!(*asks.0.borrow(), ["disable"]);
+
+    settle(&left_out, false, &asks);
+    settle(&left_out, false, &asks);
+    assert_eq!(*asks.0.borrow(), ["disable", "enable"]);
+}
+
+#[test]
+fn the_relaunch_follows_the_entry_the_os_has_whatever_the_change_answered() {
+    let followed = |login: &FakeLoginItem, launch| {
+        let on = Cell::new(None);
+        follow_entry(login, launch, |entry_on| on.set(Some(entry_on)));
+        on.get()
+    };
+
+    let (data, notes) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    with_config(&data, "[general]\nlaunch_at_login = true\n");
+    let state = launch(data.path(), notes.path());
+
+    let kept = FakeLoginItem::default();
+    kept.enabled.set(true);
+    let plan = reconcile_login_item(&state, &kept, INSTALLED).expect("reconciled");
+    assert_eq!(plan, LoginReconcile::Leave);
+    assert_eq!(followed(&kept, INSTALLED), Some(true));
+
+    let refusing = FakeLoginItem {
+        refuse: true,
+        ..FakeLoginItem::default()
+    };
+    refusing.enabled.set(true);
+    set_launch_at_login_inner(&state, &refusing, INSTALLED, false).expect_err("refused");
+    assert_eq!(followed(&refusing, INSTALLED), Some(true));
+
+    let made = FakeLoginItem::default();
+    set_launch_at_login_inner(&state, &made, INSTALLED, true).expect("turned on");
+    assert_eq!(followed(&made, INSTALLED), Some(true));
+    set_launch_at_login_inner(&state, &made, INSTALLED, false).expect("turned off");
+    assert_eq!(followed(&made, INSTALLED), Some(false));
+
+    for launched in [DEBUG, FROM_DISK_IMAGE] {
+        assert_eq!(followed(&kept, launched), None, "{launched:?}");
+    }
+}
+
+#[test]
+fn every_path_that_changes_the_entry_is_followed() {
+    const LOGIN_ITEM_RS: &str = include_str!("../src/commands/login_item.rs");
+    for path in [
+        "pub fn spawn_reconcile(",
+        "pub async fn set_launch_at_login(",
+        "pub async fn apply_first_run_choice_detached(",
+    ] {
+        let body = LOGIN_ITEM_RS.split(path).nth(1).expect(path);
+        let body = &body[..body.find("\n}\n").expect("the end of the function")];
+        assert!(body.contains("with_login_item(&app, "), "{path}");
+    }
 }

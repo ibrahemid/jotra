@@ -9,6 +9,7 @@
 //! ([`reconcile_login_item`]).
 
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 use jotra_core::login_item::{may_point_login_item_at, plan_login_reconcile, LoginReconcile};
 use jotra_storage::login_item_record;
@@ -19,6 +20,7 @@ use tracing::{info, warn};
 
 use crate::commands::config::mutate_config;
 use crate::commands::offload::run_detached;
+use crate::login_relaunch;
 use crate::poison::recover_poison;
 use crate::state::AppState;
 
@@ -228,17 +230,42 @@ pub fn reconcile_login_item(
     Ok(plan)
 }
 
+/// Hands `follow` whether the OS has the entry now: the one answer that holds
+/// after a change, a refused one and a reconcile that left the entry alone. A
+/// launch that cannot hold the entry hands over nothing.
+pub fn follow_entry(login: &impl LoginItem, launch: LoginLaunch, follow: impl FnOnce(bool)) {
+    // Read and handed over one at a time, so the last answer handed over is
+    // the newest.
+    static TURN: Mutex<()> = Mutex::new(());
+    if !launch.holds_entry() {
+        return;
+    }
+    let _turn = recover_poison(TURN.lock(), "commands::login_item::follow_entry");
+    match login.is_enabled() {
+        Ok(on) => follow(on),
+        Err(error) => warn!(%error, "whether the login item is on could not be read"),
+    }
+}
+
+/// Runs `change` on the OS entry, then tells macOS's own relaunch about the
+/// entry it left ([`login_relaunch`]), whatever `change` answered.
+fn with_login_item<T>(
+    app: &AppHandle,
+    change: impl FnOnce(&AppState, &AutoLaunchManager, LoginLaunch) -> T,
+) -> T {
+    let login = app.autolaunch();
+    let launch = LoginLaunch::current();
+    let answer = change(&app.state::<AppState>(), login.inner(), launch);
+    follow_entry(login.inner(), launch, |on| login_relaunch::follow(app, on));
+    answer
+}
+
 /// Runs [`reconcile_login_item`] off the calling thread. A failure is logged
 /// and costs the login item only.
 pub fn spawn_reconcile(app: &AppHandle) {
     let app = app.clone();
     std::thread::spawn(move || {
-        let login = app.autolaunch();
-        if let Err(error) = reconcile_login_item(
-            &app.state::<AppState>(),
-            login.inner(),
-            LoginLaunch::current(),
-        ) {
+        if let Err(error) = with_login_item(&app, reconcile_login_item) {
             warn!(%error, "open at login could not be brought in line with config.toml");
         }
     });
@@ -269,13 +296,9 @@ pub async fn launch_at_login_status(app: AppHandle) -> Result<LoginItemStatus, S
 #[tauri::command]
 pub async fn set_launch_at_login(app: AppHandle, on: bool) -> Result<LoginItemStatus, String> {
     run_detached(ERR_LOGIN_ITEM, move || {
-        let login = app.autolaunch();
-        set_launch_at_login_inner(
-            &app.state::<AppState>(),
-            login.inner(),
-            LoginLaunch::current(),
-            on,
-        )
+        with_login_item(&app, |state, login, launch| {
+            set_launch_at_login_inner(state, login, launch, on)
+        })
         .map_err(|e| e.to_string())
     })
     .await
@@ -285,13 +308,7 @@ pub async fn set_launch_at_login(app: AppHandle, on: bool) -> Result<LoginItemSt
 /// launch's answers are written. A failure costs the login item only.
 pub async fn apply_first_run_choice_detached(app: AppHandle) {
     let outcome = run_detached(ERR_LOGIN_ITEM, move || {
-        let login = app.autolaunch();
-        apply_first_run_choice(
-            &app.state::<AppState>(),
-            login.inner(),
-            LoginLaunch::current(),
-        )
-        .map_err(|e| e.to_string())
+        with_login_item(&app, apply_first_run_choice).map_err(|e| e.to_string())
     })
     .await;
     if let Err(error) = outcome {

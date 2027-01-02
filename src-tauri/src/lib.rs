@@ -17,6 +17,7 @@ pub mod links;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 mod linux_rename;
 pub mod logging;
+pub mod login_relaunch;
 pub mod menu;
 pub mod navigation;
 pub mod notes;
