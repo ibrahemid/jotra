@@ -430,6 +430,33 @@ describe("recovering from an error", () => {
     );
     expect(chatStore.status()).toBe("thinking");
   });
+
+  it("leaves the message being typed in the composer", async () => {
+    mocks.chatNew.mockResolvedValue(conversation("c1"));
+    chatStore.setDraft("what does it argue");
+    await chatStore.send();
+    fileAfter("c1", [userTurn("what does it argue", [])]);
+    chatStore.handleStreamEvent({
+      conversation_id: "c1", request_id: rid("c1"),
+      kind: "error",
+      text: "The model did not answer.",
+    });
+    await flush();
+
+    chatStore.setDraft("and who wrote it");
+    let refuse: (reason: string) => void = () => {};
+    mocks.chatSend.mockImplementationOnce(
+      () => new Promise((_, reject) => { refuse = reject; }),
+    );
+    const again = chatStore.retry();
+    await flush();
+    expect(chatStore.draft()).toBe("and who wrote it");
+
+    chatStore.setDraft("and who wrote it, and when");
+    refuse("No connection.");
+    await again;
+    expect(chatStore.draft()).toBe("and who wrote it, and when");
+  });
 });
 
 describe("editing a sent turn", () => {
