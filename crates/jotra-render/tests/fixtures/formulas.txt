@@ -1,0 +1,40 @@
+It costs $5-$10, or US$5 and US$6.
+Between $1,000-$2,000 a month, $20/$30 each
+يكلف $٥-$١٠ في الشهر
+Die Karte kostet **$5**-**$10**
+$5-$10 for $x$ of them
+=> $x$
+$1-$2-$3-x$ and $4-$5
+=> $3-x$
+$5 x$1 y$z w$7
+=> $1 y$
+A price of $5, then $x$2 and $y$
+=> $y$
+The $n$th of $2x$, $y$-axis
+=> $n$
+=> $2x$
+=> $y$
+so $$x$$2 then
+=> $$x$$
+$$x$$ and $5-$6
+=> $$x$$
+A $ alone, and $ x$ and $x $ too
+\$5-$10 and $x$
+=> $x$
+$x_{$5}$ and $y$ for $5-$6
+=> $x_{$5}$
+=> $y$
+`$a` costs $5-$10, `$1-$2` less
+$5 `a$1` b$6
+[US$5-$10](https://example.com/$5-$10) and $x$
+=> $x$
+<https://example.com/$5-$10> and $x$
+=> $x$
+https://example.com/$5-$10 and $x$
+=> $x$
+# From $5-$10 to $x$
+=> $x$
+- From $5-$10 to $x$
+=> $x$
+> From $5-$10 to $x$
+=> $x$

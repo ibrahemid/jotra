@@ -21,6 +21,8 @@
 
 use std::path::{Component, Path, PathBuf};
 
+use crate::file_ops::strip_unc_prefix;
+
 /// Scope side of the `jotra-preview://` split — ADR-009 §A1.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PreviewScope {
@@ -516,20 +518,6 @@ fn percent_encode_segment(segment: &str) -> String {
         }
     }
     out
-}
-
-#[cfg(windows)]
-fn strip_unc_prefix(path: PathBuf) -> PathBuf {
-    const UNC: &str = r"\\?\";
-    match path.to_str() {
-        Some(s) if s.starts_with(UNC) => PathBuf::from(&s[UNC.len()..]),
-        _ => path,
-    }
-}
-
-#[cfg(not(windows))]
-fn strip_unc_prefix(path: PathBuf) -> PathBuf {
-    path
 }
 
 /// The most leading bytes [`sniff_image_mime`] looks at; reading this many is
