@@ -113,6 +113,27 @@ describe("installFocusTrap", () => {
     expect(called).toBe(true);
   });
 
+  it("leaves the keys an input method is composing with to it", () => {
+    const container = document.createElement("div");
+    const a = btn("a");
+    const b = btn("b");
+    container.append(a, b);
+    document.body.appendChild(container);
+    const onEscape = vi.fn();
+    installFocusTrap(container, { onEscape });
+    a.focus();
+
+    for (const held of [{ isComposing: true }, { keyCode: 229 }]) {
+      for (const key of ["Escape", "Tab"]) {
+        const e = new KeyboardEvent("keydown", { key, ...held, bubbles: true, cancelable: true });
+        a.dispatchEvent(e);
+        expect(e.defaultPrevented).toBe(false);
+      }
+    }
+    expect(onEscape).not.toHaveBeenCalled();
+    expect(document.activeElement).toBe(a);
+  });
+
   it("does not preventDefault on arrow keys", () => {
     const container = document.createElement("div");
     const a = btn("a");
