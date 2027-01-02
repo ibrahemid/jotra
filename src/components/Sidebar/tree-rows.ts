@@ -176,11 +176,12 @@ export function findByPrefix(
   from: number,
   prefix: string,
 ): number | null {
-  const wanted = prefix.toLocaleLowerCase();
+  const wanted = prefix.normalize("NFC").toLocaleLowerCase();
   for (let step = 1; step <= rows.length; step++) {
     const at = (from + step) % rows.length;
     const row = rows[at];
-    if (row.kind === "entry" && row.entry.name.toLocaleLowerCase().startsWith(wanted)) return at;
+    if (row.kind !== "entry") continue;
+    if (row.entry.name.normalize("NFC").toLocaleLowerCase().startsWith(wanted)) return at;
   }
   return null;
 }

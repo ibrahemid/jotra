@@ -163,6 +163,18 @@ describe("findByPrefix", () => {
   });
 });
 
+describe("findByPrefix on a name stored decomposed", () => {
+  it("finds it by the composed letter", () => {
+    const rows = flattenTree(
+      ROOT,
+      source({ listed: { "/w": [file("/w/a.md"), file("/w/\u00c9cole.md".normalize("NFD"))] } }),
+      null,
+    );
+    expect(findByPrefix(rows, 0, "\u00e9")).toBe(1);
+    expect(findByPrefix(rows, 0, "\u00c9c")).toBe(1);
+  });
+});
+
 describe("the line for files that could not be read", () => {
   const line = (count: number, names: string[]) =>
     statusLine(
