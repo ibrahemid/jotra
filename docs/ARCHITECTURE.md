@@ -92,8 +92,8 @@ stays there.
 
 The enforced constraint is the dependency direction: `jotra-core` depends on no other
 workspace crate, and if any Tauri type appears here the workspace fails to build. Its
-external dependencies are `serde`, `serde_json`, `uuid`, `chrono`, `tracing`, `thiserror`,
-`sha2`, `url` and `unicode-segmentation`.
+external dependencies are listed in
+[`crates/jotra-core/Cargo.toml`](../crates/jotra-core/Cargo.toml).
 
 ### jotra-storage
 All persistence. Depends on `jotra-core` for domain types, but not on Tauri.

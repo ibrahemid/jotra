@@ -2,14 +2,16 @@
 //!
 //! `jotra-core` is the policy layer of Jotra: it defines the buffer model,
 //! configuration schema, conflict resolution, command registry, history,
-//! and event payloads. It has no knowledge of Tauri, SQLite, the
-//! filesystem, or any specific runtime.
+//! and event payloads. It has no knowledge of Tauri, SQLite, or any
+//! specific runtime.
 //!
 //! # Crate boundary
 //!
 //! This crate is intentionally framework-free. It depends only on `serde`,
-//! `tracing`, and small utility crates. Persistence lives in the sibling
-//! `jotra-storage` crate, and the IPC adapter lives in `jotra-tauri`.
+//! `tracing`, and small utility crates. It makes bounded file probes, such
+//! as a file's size, the bytes at its head and its canonical path; reading
+//! and writing file contents is the sibling `jotra-storage` crate's job,
+//! like all persistence. The IPC adapter lives in `jotra-tauri`.
 //!
 //! # Module layout
 //!
