@@ -335,6 +335,24 @@ fn note_folder_candidates_offer_a_folder_and_count_the_notes_under_it() {
 }
 
 #[test]
+fn note_folder_candidates_match_an_accent_however_it_is_written() {
+    // macOS keeps a name as it was made, often decomposed; a keyboard types it
+    // composed.
+    for (folder, query) in [("Cafe\u{301}", "caf\u{e9}"), ("Caf\u{e9}", "CAFE\u{301}/")] {
+        let (_dir, root, index) = indexed(&[(&format!("{folder}/Menu.md"), "one\n")]);
+        let hits = note_folder_candidates_inner(&index, query, &root, None).expect("folders");
+        assert_eq!(
+            hits,
+            vec![NoteFolderHit {
+                folder: folder.to_string(),
+                notes: 1,
+            }],
+            "{query:?}"
+        );
+    }
+}
+
+#[test]
 fn note_folder_candidates_honour_the_limit_and_offer_nothing_for_an_empty_query() {
     let (_dir, root, index) = indexed(&[
         ("Archive/Old.md", "one\n"),

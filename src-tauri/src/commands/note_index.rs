@@ -451,7 +451,7 @@ pub fn note_folder_candidates_inner(
     notes_root: &Path,
     limit: Option<usize>,
 ) -> Result<Vec<NoteFolderHit>, String> {
-    let needle = query.trim().trim_end_matches(['/', '\\']).to_lowercase();
+    let needle = links::name_key(query.trim().trim_end_matches(['/', '\\']));
     if needle.is_empty() {
         return Ok(Vec::new());
     }
@@ -473,7 +473,7 @@ pub fn note_folder_candidates_inner(
     }
     let mut hits: Vec<NoteFolderHit> = counts
         .into_iter()
-        .filter(|(folder, _)| folder.to_lowercase().contains(&needle))
+        .filter(|(folder, _)| links::name_key(folder).contains(&needle))
         .map(|(folder, notes)| NoteFolderHit { folder, notes })
         .collect();
     // The folder that holds the others first, then alphabetically, which is the
