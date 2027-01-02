@@ -91,7 +91,6 @@ export interface ZTokens {
   palette: number;
   modal: number;
   toast: number;
-  drag: number;
 }
 
 export interface ShadowTokens {
@@ -302,7 +301,6 @@ export const Z: Readonly<ZTokens> = {
   palette: 300,
   modal: 400,
   toast: 500,
-  drag: 600,
 };
 
 export const ICON: Readonly<{

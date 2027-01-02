@@ -272,17 +272,21 @@ system, and the 68 bare `ease` keywords are replaced by `var(--writ-motion)`.
 **Z-index**
 
 The baseline has no depth scale, and the app has ten unrelated literals. The
-scale is seven named layers, and a component picks a layer rather than a number:
+scale is named layers, and a component picks a layer rather than a number:
 
 | Token | Value | Layer |
 |---|---|---|
 | `--writ-z-base` | 0 | Editor, sidebar, in-flow chrome |
 | `--writ-z-chrome` | 100 | Sticky headers, the toolbar, the tab strip |
-| `--writ-z-popover` | 200 | Menus, tooltips, the spelling popover |
+| `--jotra-z-window-lights` | 150 | The window's own controls |
+| `--jotra-z-banner` | 160 | The update banner, the migration report, the program notice |
+| `--writ-z-popover` | 200 | Tooltips, the Find bar, the chat's menus, the spelling popover |
 | `--writ-z-palette` | 300 | The command palette sheet |
 | `--writ-z-modal` | 400 | Settings, dialogs, the theme editor |
-| `--writ-z-toast` | 500 | Toasts and the update banner |
-| `--writ-z-drag` | 600 | The drag image |
+| `--writ-z-toast` | 500 | Toasts |
+
+The context menu sits one step above `--writ-z-modal`: a field in a dialog or the
+palette opens its menu over it.
 
 ### 4. The platform layer is a token overlay, not a fork
 

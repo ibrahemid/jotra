@@ -117,7 +117,6 @@ const BASELINE_ROOT_TOKENS = [
   "--jotra-z-palette",
   "--jotra-z-modal",
   "--jotra-z-toast",
-  "--jotra-z-drag",
 ];
 
 function blockBody(css: string, selector: string): string {
@@ -507,7 +506,7 @@ describe("authored stylesheets reference declared tokens", () => {
     expect(DECLARED.has("--jotra-r-tooltip")).toBe(true);
     expect(DECLARED.has("--jotra-r-indicator")).toBe(true);
     expect(DECLARED.has("--jotra-r-action")).toBe(true);
-    expect(DECLARED.has("--jotra-z-drag")).toBe(true);
+    expect(DECLARED.has("--jotra-z-drag")).toBe(false);
     expect(DECLARED.has("--jotra-z-sidebar")).toBe(false);
   });
 });

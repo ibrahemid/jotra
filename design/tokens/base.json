@@ -511,7 +511,7 @@
     },
     "z": {
       "$type": "number",
-      "$description": "[derived] Eight named layers (ADR-030). A component picks a layer, never a number.",
+      "$description": "[derived] The named layers (ADR-030). A component picks a layer, never a number.",
       "chrome": {
         "$value": 100
       },
@@ -534,9 +534,6 @@
       },
       "toast": {
         "$value": 500
-      },
-      "drag": {
-        "$value": 600
       }
     },
     "editor": {
