@@ -144,6 +144,43 @@ describe("native context menu suppression", () => {
     }
   });
 
+  it("types nowhere else once the field is gone, and over the same words once their selection is", async () => {
+    const execCommand = vi.fn(() => true);
+    Object.assign(document, { execCommand });
+    try {
+      dispose = installNativeContextMenuSuppressor();
+      const elsewhere = document.body.appendChild(document.createElement("textarea"));
+      const field = document.body.appendChild(document.createElement("input"));
+      field.type = "text";
+      field.value = "hello wide world";
+      field.setSelectionRange(6, 10);
+      const open = () => {
+        rightClick(field);
+        return mocks.showContextMenu.mock.lastCall?.[2] as { label: string; action: () => void }[];
+      };
+      const paste = (items: { label: string; action: () => void }[]) =>
+        items.find((item) => item.label === "Paste")?.action();
+
+      mocks.readClipboardText.mockResolvedValue("new");
+      const items = open();
+      field.setSelectionRange(0, 0);
+      paste(items);
+      await vi.waitFor(() => expect(execCommand).toHaveBeenCalledTimes(1));
+      expect([field.selectionStart, field.selectionEnd]).toEqual([6, 10]);
+
+      const late = open();
+      field.remove();
+      elsewhere.focus();
+      paste(late);
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(execCommand).toHaveBeenCalledTimes(1);
+      expect(document.activeElement).toBe(elsewhere);
+    } finally {
+      mocks.readClipboardText.mockResolvedValue("");
+      Reflect.deleteProperty(document, "execCommand");
+    }
+  });
+
   it("omits cut and copy in a field with no selection", () => {
     dispose = installNativeContextMenuSuppressor();
     const input = document.createElement("input");
