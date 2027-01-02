@@ -17,10 +17,13 @@ import {
   type DecorationSet,
   type PluginValue,
 } from "@codemirror/view";
-import { syntaxTree } from "@codemirror/language";
+import { forceParsing, syntaxTree } from "@codemirror/language";
+import { SENTENCE_MARKS } from "../lib/dictation-text";
 import { isFrontmatterFence } from "../lib/frontmatter";
+import { definedAddress, headingAt, isDestination, withoutAngles } from "../lib/open-target";
 import { IS_MAC } from "../lib/platform";
 import { rangesWithinLineLimit } from "./line-limit";
+import { urlPaste } from "./url-paste";
 
 // Minimal structural type matching @lezer/common, mirroring the shape used by
 // editor/markdown-typography.ts so this module keeps out of the direct
@@ -38,6 +41,7 @@ interface SyntaxNodeFull {
   readonly to: number;
   readonly firstChild: SyntaxNodeFull | null;
   readonly nextSibling: SyntaxNodeFull | null;
+  readonly prevSibling: SyntaxNodeFull | null;
   readonly parent: SyntaxNodeFull | null;
 }
 
@@ -51,7 +55,8 @@ export interface LinkRange {
    * Where the range leads, when that is not the text under it.
    *
    * A `[label](url)` whose url is hidden is clicked on its label, so the
-   * destination cannot be read back off the document at `from`.
+   * destination cannot be read back off the document at `from`. A bare
+   * `www.example.com` is written without the scheme it opens with.
    */
   target?: string;
 }
@@ -86,8 +91,8 @@ const WIKILINK_RUN = /\[\[([^\n]{1,512}?)\]\]/g;
 // (`C:\notes`), never a scheme.
 const HAS_SCHEME = /^[a-zA-Z][a-zA-Z0-9+.-]+:/;
 const IDENT_CHAR = /[\p{L}\p{N}_]/u;
-const TRAILING_PUNCTUATION = ".,;:!?*_~'\"";
-const CLOSERS: Record<string, string> = { ")": "(", "]": "[", "}": "{" };
+const TRAILING_MARKS = new Set([...SENTENCE_MARKS, "*", "_", "~"]);
+const CLOSERS: Record<string, string> = { ")": "(", "]": "[", "}": "{", "）": "（" };
 
 // Code is not prose, so a wikilink written inside it is an example rather than
 // a destination. jotra-core's scanner and the preview renderer both leave code
@@ -223,27 +228,46 @@ function countChar(text: string, char: string): number {
 // `https://x/wiki/Foo_(bar)` keeps it.
 export function trimUrlTail(text: string): string {
   let end = text.length;
+  // How many more of each closing bracket than of its opener are left, counted
+  // once: an address can end in thousands of them.
+  const spare = new Map<string, number>();
   while (end > 0) {
     const char = text[end - 1];
-    if (TRAILING_PUNCTUATION.includes(char)) {
-      end--;
-      continue;
-    }
     const opener = CLOSERS[char];
     if (opener !== undefined) {
-      const slice = text.slice(0, end);
-      if (countChar(slice, char) > countChar(slice, opener)) {
-        end--;
-        continue;
-      }
+      const left = spare.get(char) ?? countChar(text, char) - countChar(text, opener);
+      if (left <= 0) break;
+      spare.set(char, left - 1);
+    } else if (!TRAILING_MARKS.has(char)) {
+      break;
     }
-    break;
+    end--;
   }
   return text.slice(0, end);
 }
 
+/** Where the address at a URL node ends. One that is set apart, as in `[label](address)`, is all of the node. */
+export function addressEnd(state: EditorState, url: SyntaxNodeFull): number {
+  if (isDestination(url) || url.parent?.name === "Autolink") return url.to;
+  return url.from + trimUrlTail(state.doc.sliceString(url.from, url.to)).length;
+}
+
 function kindOf(destination: string): LinkKind {
   return HAS_SCHEME.test(destination) ? "url" : "path";
+}
+
+/**
+ * What an address written in the text opens: Markdown links a `www.` address
+ * and an e-mail address that are written without a scheme.
+ *
+ * Null for the `react@18.2.0` its grammar takes for the second. An e-mail
+ * address ends in a letter, unless angle brackets enclose it.
+ */
+export function fullAddress(written: string, isEnclosed: boolean): string | null {
+  // Ahead of the scheme: the port of `www.example.com:8080` makes it look like one.
+  if (/^www\./i.test(written)) return `https://${written}`;
+  if (HAS_SCHEME.test(written) || !written.includes("@")) return written;
+  return isEnclosed || /[a-z]$/i.test(written) ? `mailto:${written}` : null;
 }
 
 // Sorted, non-overlapping, zero-length ranges dropped — the shape
@@ -290,43 +314,53 @@ export function isInsideFrontmatter(state: EditorState, pos: number): boolean {
   return pos < frontmatterEndOf(state);
 }
 
-// The label of `[label](destination)` and where it leads, read off the tree.
-// Returns null for a link with no label text or no destination.
-function linkLabelRange(
-  link: SyntaxNodeFull,
-  sliceText: (from: number, to: number) => string,
-): LinkRange | null {
-  let labelFrom = -1;
-  let labelTo = -1;
-  let inLabel = false;
-  let destination: string | null = null;
-  let destinationFrom = -1;
-  let destinationTo = -1;
+// Whether `node` is in code. `isInsideCode` answers for a position, and counts
+// the one right behind code as in it.
+function isInCode(node: SyntaxNodeFull): boolean {
+  for (let outer = node.parent; outer; outer = outer.parent) {
+    if (CODE_NODES.has(outer.name)) return true;
+  }
+  return false;
+}
 
+// The address the file defines for a link that carries none of its own. The
+// inside of a `[[…]]` is a file's name, `[^1]` is a footnote, and brackets in
+// front matter and in code are neither.
+function referenceTarget(state: EditorState, link: SyntaxNodeFull, label: string): string | null {
+  const isInsideWikilink =
+    state.sliceDoc(Math.max(0, link.from - 1), link.from) === "[" &&
+    state.sliceDoc(link.to, link.to + 1) === "]";
+  if (isInsideWikilink || label.startsWith("^")) return null;
+  if (isInsideFrontmatter(state, link.from) || isInCode(link)) return null;
+  return definedAddress(state, label);
+}
+
+// The label of a link and where it leads, read off the tree: a
+// `[label](address)` to its address, a `[label][name]`, `[label][]` or
+// `[label]` to the one the file defines. Returns null for a link with no label
+// text or no address, which brackets in plain text are too.
+function linkLabelRange(state: EditorState, link: SyntaxNodeFull): LinkRange | null {
+  const marks: SyntaxNodeFull[] = [];
+  let address: SyntaxNodeFull | null = null;
+  let name: SyntaxNodeFull | null = null;
   for (let child = link.firstChild; child; child = child.nextSibling) {
-    if (child.name === "LinkMark") {
-      if (!inLabel && labelFrom === -1) {
-        labelFrom = child.to;
-        inLabel = true;
-      } else if (inLabel) {
-        labelTo = child.from;
-        inLabel = false;
-      }
-    } else if (child.name === "URL" && destination === null) {
-      destinationFrom = child.from;
-      destinationTo = child.to;
-    }
+    if (child.name === "LinkMark") marks.push(child);
+    else if (child.name === "URL" && isDestination(child)) address = child;
+    else if (child.name === "LinkLabel") name = child;
   }
-  if (labelFrom < 0 || labelTo <= labelFrom || destinationFrom < 0) return null;
+  if (marks.length < 2) return null;
+  const from = marks[0].to;
+  const to = marks[1].from;
+  if (to <= from) return null;
 
-  let text = sliceText(destinationFrom, destinationTo);
-  // A pointy-bracket destination, `[label](<a b.md>)`, carries its
-  // delimiters in the node.
-  if (text.length > 1 && text.startsWith("<") && text.endsWith(">")) {
-    text = text.slice(1, -1);
+  let target: string | null = null;
+  if (address) {
+    target = withoutAngles(state.sliceDoc(address.from, address.to));
+  } else if (marks.length === 2) {
+    const named = name ? state.sliceDoc(name.from + 1, name.to - 1).trim() : "";
+    target = referenceTarget(state, link, named || state.sliceDoc(from, to));
   }
-  if (text.length === 0) return null;
-  return { from: labelFrom, to: labelTo, kind: kindOf(text), target: text };
+  return target ? { from, to, kind: kindOf(target), target } : null;
 }
 
 /**
@@ -338,13 +372,16 @@ function linkLabelRange(
  * than the text, because the text at `pos` is the label, not the address.
  */
 export function inlineLinkTargetAt(state: EditorState, pos: number): LinkRange | null {
-  const resolved = syntaxTree(state).resolveInner(pos, 1) as unknown as SyntaxNodeFull | null;
-  let link: SyntaxNodeFull | null = resolved;
-  while (link && link.name !== "Link") link = link.parent;
-  if (!link) return null;
-  const range = linkLabelRange(link, (from, to) => state.doc.sliceString(from, to));
-  if (!range) return null;
-  return pos >= range.from && pos < range.to ? range : null;
+  const link = linkNodeAt(state, pos);
+  const range = link && linkLabelRange(state, link);
+  return range && pos >= range.from && pos < range.to ? range : null;
+}
+
+// The link or the brackets around `pos`.
+function linkNodeAt(state: EditorState, pos: number): SyntaxNodeFull | null {
+  let node = syntaxTree(state).resolveInner(pos, 1) as unknown as SyntaxNodeFull | null;
+  while (node && node.name !== "Link") node = node.parent;
+  return node;
 }
 
 // Link runs inside `[from, to)`, widened to whole lines so a URL straddling a
@@ -400,24 +437,27 @@ export function findLinkTargets(state: EditorState, from: number, to: number): L
       // The label carries the mark and the click, because the destination is
       // replaced on every line the cursor is not on.
       if (node.name === "Link") {
-        const label = linkLabelRange(node.node, (from, to) =>
-          state.doc.sliceString(from, to),
-        );
+        const label = linkLabelRange(state, node.node);
         if (label) found.push(label);
         return;
       }
       if (node.name !== "URL") return;
       if (node.node.parent?.name === "Image") return;
-      let { from: nodeFrom, to: nodeTo } = node;
-      let text = state.doc.sliceString(nodeFrom, nodeTo);
+      const written = state.doc.sliceString(node.from, addressEnd(state, node.node));
       // A pointy-bracket destination, `[label](<a b.md>)`, carries its
       // delimiters in the node.
-      if (text.length > 1 && text.startsWith("<") && text.endsWith(">")) {
-        nodeFrom++;
-        nodeTo--;
-        text = text.slice(1, -1);
-      }
-      found.push({ from: nodeFrom, to: nodeTo, kind: kindOf(text) });
+      const text = withoutAngles(written);
+      const from = node.from + (written.length - text.length) / 2;
+      const target = isDestination(node.node)
+        ? text
+        : fullAddress(text, node.node.parent?.name === "Autolink");
+      if (target === null) return;
+      found.push({
+        from,
+        to: from + text.length,
+        kind: kindOf(target),
+        ...(target === text ? {} : { target }),
+      });
     },
   });
 
@@ -431,6 +471,14 @@ export function findLinkTargets(state: EditorState, from: number, to: number): L
   }
 
   return mergeLinkRanges(found);
+}
+
+// Where an address pasted over the text makes no link of it.
+function isTaken(state: EditorState, from: number, to: number): boolean {
+  return (
+    isInsideFrontmatter(state, from) ||
+    findLinkTargets(state, from, to).some((link) => link.from < to && link.to > from)
+  );
 }
 
 // The click decision, isolated from the DOM so it can be driven directly.
@@ -467,6 +515,56 @@ export function linkRangeAt(
   const inline = inlineLinkTargetAt(state, pos);
   if (inline) return inline;
   return ranges.find((range) => pos >= range.from && pos < range.to) ?? null;
+}
+
+/** What `range` opens: where it leads, or the text under it. */
+export function linkTarget(state: EditorState, range: LinkRange): string {
+  return range.target ?? state.doc.sliceString(range.from, range.to);
+}
+
+// The longest a click waits for the rest of a long file to be parsed. The
+// editor parses a little past the screen, and definitions tend to stand at the
+// end of a file.
+const FULL_PARSE_MS = 500;
+
+// Where a press is. One on a drawn link is at the link: in a line of both
+// directions its point can resolve to a place beside what is drawn there.
+function pressedPosition(view: EditorView, event: MouseEvent): number | null {
+  const pressed =
+    event.target instanceof Element ? event.target.closest(".jotra-link, .cm-md-wikilink") : null;
+  return pressed
+    ? view.posAtDOM(pressed)
+    : view.posAtCoords({ x: event.clientX, y: event.clientY });
+}
+
+// The link at brackets whose definition is not parsed yet.
+function linkDefinedBelow(view: EditorView, pos: number): LinkRange | null {
+  if (!linkNodeAt(view.state, pos)) return null;
+  forceParsing(view, view.state.doc.length, FULL_PARSE_MS);
+  return inlineLinkTargetAt(view.state, pos);
+}
+
+// Puts the caret on the heading `#fragment` names, in the pane that was
+// clicked. A file without that heading stays where it is.
+function goToHeading(view: EditorView, fragment: string): void {
+  forceParsing(view, view.state.doc.length, FULL_PARSE_MS);
+  const { state } = view;
+  const heading = headingAt(state, fragment, frontmatterEndOf(state));
+  if (heading === null) return;
+  view.dispatch({
+    selection: { anchor: state.doc.lineAt(heading).from },
+    scrollIntoView: true,
+  });
+  view.focus();
+}
+
+/** Opens what `range` leads to: an address, a note, a file, or a heading of this file. */
+export function followLink(view: EditorView, range: LinkRange, deps: LinkDeps): void {
+  const target = linkTarget(view.state, range);
+  if (range.kind === "url") deps.openUrl(target);
+  else if (range.kind === "wikilink") deps.openNoteLink?.(target);
+  else if (target.startsWith("#")) goToHeading(view, target.slice(1));
+  else deps.openWorkspaceFile(target);
 }
 
 function rangesForView(view: EditorView): LinkRange[] {
@@ -544,6 +642,7 @@ export function linkLayer(deps: LinkDeps): Extension {
     frontmatterField,
     modifierField,
     linkPlugin,
+    urlPaste(isTaken),
     // Above the newline binding, which claims every Enter, and below the
     // completion panel's own Enter, registered at the highest precedence, so
     // accepting a name from the `[[` list still wins. Handing the keystroke
@@ -599,27 +698,18 @@ export function linkLayer(deps: LinkDeps): Extension {
       // untouched.
       mousedown(event, view) {
         const instance = view.plugin(linkPlugin);
-        if (!instance) return false;
-        const pos = view.posAtCoords({ x: event.clientX, y: event.clientY });
-        const modifierHeld = isLinkModifier(event);
+        if (!instance || event.button !== 0 || !isLinkModifier(event)) return false;
+        const pos = pressedPosition(view, event);
+        if (pos === null) return false;
         // The tree first: it answers from the document as parsed, where the
         // plugin's ranges answer from its last scan.
-        const fromTree =
-          pos !== null && modifierHeld && event.button === 0
-            ? inlineLinkTargetAt(view.state, pos)
-            : null;
         const hit =
-          fromTree ?? linkClickTarget(instance.ranges, pos, modifierHeld, event.button);
+          inlineLinkTargetAt(view.state, pos) ??
+          linkClickTarget(instance.ranges, pos, true, event.button) ??
+          linkDefinedBelow(view, pos);
         if (!hit) return false;
         event.preventDefault();
-        const target = hit.target ?? view.state.doc.sliceString(hit.from, hit.to);
-        if (hit.kind === "url") {
-          deps.openUrl(target);
-        } else if (hit.kind === "wikilink") {
-          deps.openNoteLink?.(target);
-        } else {
-          deps.openWorkspaceFile(target);
-        }
+        followLink(view, hit, deps);
         return true;
       },
       keydown(event, view) {

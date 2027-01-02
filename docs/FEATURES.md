@@ -61,7 +61,8 @@ What Jotra does, at the level of detail that answers "does it do X".
 
 ## Links in any file
 
-- `Cmd+click` (`Ctrl+click` on Windows and Linux) opens `http`, `https` and `mailto` links. Links are underlined only while the modifier is held.
+- `Cmd+click` (`Ctrl+click` on Windows and Linux) opens `http`, `https` and `mailto` links, and in a Markdown file a bare `www.` or e-mail address and a `[text][name]` link too. Links are underlined only while the modifier is held.
+- A link to a heading of the same file, such as `[Install](#install)`, goes to the heading.
 - A relative link such as `[spec](./docs/spec.md)` opens in Jotra when it resolves inside the folder.
 
 ## Window

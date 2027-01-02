@@ -52,6 +52,7 @@ const JOTRA_OWNED: readonly LanguageDescription[] = [
         base: m.markdownLanguage,
         codeLanguages: LANGUAGE_CATALOG,
         extensions: MARKDOWN_EXTENSIONS,
+        pasteURLAsLink: false,
       }),
     ),
   ),

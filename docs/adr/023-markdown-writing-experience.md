@@ -127,3 +127,4 @@ Decisions O-1 and O-4 of the v1 plan. Tables, display math (a paragraph that is 
 - While `editor.reading_width` is on, `editor.reading_measure` picks one of three widths: `narrow` is `--jotra-prose-measure-narrow`, `medium` is `--jotra-prose-measure`, `wide` is `--jotra-prose-measure-wide`.
 - Folding is two commands, `editor.fold` and `editor.unfold`. The palette lists them and Settings, Shortcuts rebinds them; the chords above are the ones they come with. On a right-to-left heading the chevron hangs on the right.
 - Inline code is Cmd+Shift+E, not the Cmd+E of decision 2.
+- `pasteURLAsLink` is off. `src/editor/url-paste.ts`, installed by the link layer, makes the link and leaves code, math and front matter as text.
