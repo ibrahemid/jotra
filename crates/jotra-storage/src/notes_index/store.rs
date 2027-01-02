@@ -10,19 +10,20 @@ use jotra_core::file_ops::THRESHOLD_NORMAL_BYTES;
 use jotra_core::notes::links::{self, Resolution};
 use jotra_core::search::{SearchHit, SearchQuery};
 use jotra_core::workspace::file_search::FileHit;
-use rusqlite::Connection;
+use rusqlite::{Connection, Transaction, TransactionBehavior};
 use tracing::warn;
 
-use super::queries;
+use super::queries::{self, SearchPage};
 use super::reconcile::{self, IndexAccess, RecentWrites, ReconcileOutcome};
 use super::resolve::{NameIndex, NameSource};
 use super::upsert::{self, Expect};
-use super::walk::{is_dataless, should_index};
+use super::walk::{has_text_extension, is_dataless, should_index};
 use super::writer::{WriteGuard, Writer};
 use super::{
     index_key, schema, BacklinkRow, GraphRows, IndexedBy, IndexedNote, LinkRow, NoteFactsRow,
 };
 use crate::database::connection::{open_database, open_database_read_only};
+use crate::database::index_repair;
 use crate::errors::StorageResult;
 use crate::paths::file_name_only;
 
@@ -280,6 +281,23 @@ impl NotesIndexStore {
         })
     }
 
+    /// Forgets every file, for a folder Jotra stops using, so nothing of it is
+    /// found while the folder it uses now is read. The walk of that folder
+    /// fills the index again.
+    ///
+    /// A walk that started before this writes and removes nothing more, as
+    /// after a move ([`Self::rekey_root`]).
+    pub fn start_over(&self) -> StorageResult<()> {
+        self.holding(self.writer(), |writer| {
+            let tx = Transaction::new_unchecked(writer, TransactionBehavior::Immediate)?;
+            index_repair::empty_notes_index(&tx)?;
+            schema::bump_names_version(&tx)?;
+            tx.commit()?;
+            recover(self.recent_writes.lock()).moved_every_path();
+            self.load_names(writer)
+        })
+    }
+
     /// Up to `limit` ranked content hits. See [`super::NotesIndex::search_hits`].
     pub fn search_hits(
         &self,
@@ -316,7 +334,18 @@ impl NotesIndexStore {
         offset: usize,
         limit: usize,
     ) -> StorageResult<Vec<SearchHit>> {
-        self.read(|conn| queries::search(conn, query, offset, limit))
+        Ok(self.search_page(query, offset, limit)?.hits)
+    }
+
+    /// [`NotesIndexStore::search`] with the number of notes the whole search
+    /// finds, which the same reads give.
+    pub fn search_page(
+        &self,
+        query: &SearchQuery,
+        offset: usize,
+        limit: usize,
+    ) -> StorageResult<SearchPage> {
+        self.read(|conn| queries::search_page(conn, query, offset, limit))
     }
 
     /// Total number of notes a planned search matches. See
@@ -333,7 +362,8 @@ impl NotesIndexStore {
         notes_root: &Path,
         limit: usize,
     ) -> StorageResult<Vec<FileHit>> {
-        self.with_names(|names| queries::search_names(names, query, notes_root, limit))
+        let prefix = super::root_prefix(notes_root);
+        self.with_names(|names| queries::search_names(names, query, &prefix, limit))
     }
 
     /// Every link written in the note at `path`. See
@@ -439,10 +469,17 @@ impl NotesIndexStore {
     /// maintenance, whose `VACUUM` holds the database's write lock for as long
     /// as it takes.
     ///
-    /// A write the buffer store asked for meanwhile is made once `f` returns,
-    /// before the writer is let go.
+    /// The names are read first when nothing has read them yet, so a link asked
+    /// about while `f` runs answers from memory rather than waiting for the
+    /// writer. A write the buffer store asked for meanwhile is made once `f`
+    /// returns, before the writer is let go.
     pub fn holding_writes<R>(&self, f: impl FnOnce() -> R) -> R {
-        self.holding(self.writer(), |_| f())
+        self.holding(self.writer(), |writer| {
+            if let Err(error) = self.sync_names(writer) {
+                warn!(%error, "the folder's names could not be read before a long write");
+            }
+            f()
+        })
     }
 
     /// The line a heading anchor is on. See
@@ -492,17 +529,27 @@ impl NotesIndexStore {
 
     /// Records the file at `path` in the index, reading its text.
     ///
-    /// The watcher's create-or-modify arm. A file the filesystem reports as not
-    /// downloaded, one over [`THRESHOLD_NORMAL_BYTES`], or one that is not note
-    /// text is left alone rather than materialised or indexed as bytes; `false`
-    /// says nothing was recorded. The file is read before the writer is taken.
+    /// The watcher's create-or-modify arm. A file over
+    /// [`THRESHOLD_NORMAL_BYTES`], or one that is not note text, is left alone
+    /// rather than indexed as bytes; `false` says nothing was recorded. The
+    /// file is read before the writer is taken.
+    ///
+    /// A file the filesystem reports as not downloaded is recorded by its name
+    /// with no text, as a walk records it, and never read: the read would
+    /// download it.
     pub fn index_path(&self, path: &Path) -> StorageResult<bool> {
-        if is_dataless(path) {
-            return Ok(false);
-        }
+        self.index_file(path, is_dataless(path))
+    }
+
+    /// [`NotesIndexStore::index_path`] for a file the filesystem reports as
+    /// not downloaded when `dataless` says so.
+    fn index_file(&self, path: &Path, dataless: bool) -> StorageResult<bool> {
         let Some(note) = IndexedNote::from_file(path) else {
             return Ok(false);
         };
+        if dataless {
+            return self.index_name(path, note);
+        }
         if note.size > THRESHOLD_NORMAL_BYTES || !should_index(path) {
             return Ok(false);
         }
@@ -514,6 +561,30 @@ impl NotesIndexStore {
         };
         self.upsert(&note, &decoded.text)?;
         Ok(true)
+    }
+
+    /// Records `note`, the file at `path` without its bytes, by its name.
+    ///
+    /// Only the extension says whether it is text, because looking inside
+    /// would download it. A row that already stands for this size and mtime is
+    /// left alone: the text of a note whose bytes left this machine is still
+    /// the text it holds.
+    fn index_name(&self, path: &Path, note: IndexedNote) -> StorageResult<bool> {
+        if !has_text_extension(path) {
+            return Ok(false);
+        }
+        let note = IndexedNote {
+            indexed_by: IndexedBy::Name,
+            ..note
+        };
+        self.write_ahead(|conn, names| {
+            if schema::holds_state(conn, &note.path, note.size, note.mtime)? {
+                return Ok(false);
+            }
+            upsert::write_file(conn, names, &note, "", Expect::Anything)?;
+            recover(self.recent_writes.lock()).wrote(&note.path);
+            Ok(true)
+        })
     }
 
     /// Removes the file at `path` from the index.
@@ -529,17 +600,16 @@ impl NotesIndexStore {
         self.forget_key(&index_key(path))
     }
 
-    /// [`NotesIndexStore::forget_path`] for a caller that must not wait for
+    /// [`NotesIndexStore::forget_key`] for a caller that must not wait for
     /// the writer, the way [`NotesIndexStore::upsert_or_defer`] is.
-    pub fn forget_path_or_defer(&self, path: &Path) -> StorageResult<()> {
-        let key = index_key(path);
+    pub fn forget_key_or_defer(&self, key: &str) -> StorageResult<()> {
         let Some(writer) = self.writer.try_lock() else {
-            self.defer(key, DeferredWrite::Forget);
+            self.defer(key.to_owned(), DeferredWrite::Forget);
             return Ok(());
         };
         self.holding(writer, |conn| {
-            upsert::forget_file(conn, &self.names, &key)?;
-            recover(self.recent_writes.lock()).wrote(&key);
+            upsert::forget_file(conn, &self.names, key)?;
+            recover(self.recent_writes.lock()).wrote(key);
             Ok(())
         })
     }
@@ -742,7 +812,7 @@ mod tests {
     use crate::database::connection::open_database;
     use crate::database::migrations::run_migrations;
     use crate::notes_index::reconcile::IndexAccess;
-    use crate::notes_index::{index_key, IndexedNote};
+    use crate::notes_index::{index_key, IndexedBy, IndexedNote};
 
     /// The walk holds the writer for one file when Cmd+N's write arrives. The
     /// walk's next write finds the new note recorded: it let Cmd+N go first
@@ -937,6 +1007,64 @@ mod tests {
         index.search_hits(&query, &terms, 10).expect("search").len()
     }
 
+    /// A note another machine added, whose bytes are not here yet: the watcher
+    /// reports it, and quick open lists it as it does after a walk.
+    #[test]
+    fn a_note_that_is_not_downloaded_yet_is_found_by_its_name() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let (index, notes) = open_index(&dir);
+        let path = notes.join("Budget 2027.md");
+        std::fs::write(&path, "kestrel\n").expect("write note");
+        let named = |query: &str| {
+            index
+                .search_names(query, &notes, 10)
+                .expect("names")
+                .into_iter()
+                .map(|hit| hit.name)
+                .collect::<Vec<_>>()
+        };
+
+        assert!(index.index_file(&path, true).expect("index_path"));
+
+        assert_eq!(named("budget"), vec!["Budget 2027.md"]);
+        assert_eq!(hits(&index, "kestrel"), 0, "the file was not read");
+        assert_eq!(
+            index.indexed_by(&index_key(&path)).expect("indexed_by"),
+            Some(IndexedBy::Name)
+        );
+
+        assert!(index.index_file(&path, false).expect("index_path"));
+        assert_eq!(hits(&index, "kestrel"), 1, "the download is read");
+    }
+
+    #[test]
+    fn a_note_whose_bytes_left_this_machine_keeps_its_text() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let (index, notes) = open_index(&dir);
+        let path = notes.join("Trip.md");
+        std::fs::write(&path, "kestrel\n").expect("write note");
+        assert!(index.index_file(&path, false).expect("index_path"));
+
+        assert!(!index.index_file(&path, true).expect("index_path"));
+        assert_eq!(hits(&index, "kestrel"), 1, "nothing about it changed");
+
+        std::fs::write(&path, "a longer text from elsewhere\n").expect("write note");
+        assert!(index.index_file(&path, true).expect("index_path"));
+        assert_eq!(hits(&index, "kestrel"), 0, "the old text is not the file's");
+    }
+
+    #[test]
+    fn only_a_text_file_is_recorded_before_its_download() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let (index, notes) = open_index(&dir);
+        let path = notes.join("photo.jpg");
+        std::fs::write(&path, "kestrel\n").expect("write file");
+
+        assert!(!index.index_file(&path, true).expect("index_path"));
+
+        assert!(index.note_paths().expect("paths").is_empty());
+    }
+
     fn noted(path: &Path, content: &str) -> IndexedNote {
         std::fs::write(path, content).expect("write note");
         IndexedNote::from_file(path).expect("metadata")
@@ -973,7 +1101,9 @@ mod tests {
         assert_eq!(hits(&index, "kestrel"), 1);
 
         let during = index.holding_writes(|| {
-            index.forget_path_or_defer(&path).expect("forget");
+            index
+                .forget_key_or_defer(&index_key(&path))
+                .expect("forget");
             hits(&index, "kestrel")
         });
 

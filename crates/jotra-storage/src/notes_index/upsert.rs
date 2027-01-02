@@ -7,14 +7,19 @@
 //! at a time rather than for a whole walk.
 
 use std::cell::RefCell;
-use std::path::Path;
+use std::collections::HashSet;
+use std::path::{Path, MAIN_SEPARATOR};
 
+use jotra_core::notes::containment::lookup;
 use jotra_core::notes::{facts, links};
-use rusqlite::{params, Connection, Transaction, TransactionBehavior};
+use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 
+use super::reconcile::IndexAccess;
 use super::resolve::{self, NameIndex, NameSource};
 use super::schema::{self, link_name_key};
-use super::{is_note_file, root_prefix, IndexedNote, NotesIndex};
+use super::{
+    file_name_of, index_key, is_note_file, root_prefix, IndexedNote, NotesIndex, NotesIndexStore,
+};
 use crate::errors::StorageResult;
 
 /// What a write expects the `files` row it replaces to hold.
@@ -117,7 +122,7 @@ pub(crate) fn write_file<N: NameSource>(
         "INSERT INTO files_fts (rowid, name, content) VALUES (?1, ?2, ?3)",
         params![rowid, note.name, content],
     )?;
-    schema::write_folded(&tx, rowid, &note.name, content)?;
+    schema::write_search_text(&tx, rowid, &note.name, content)?;
     names.read(|index| write_facts(&tx, &note.path, content, index))?;
 
     let added = names.insert(&note.path);
@@ -201,8 +206,8 @@ fn update_row(
 
 /// Removes `key` from the index.
 ///
-/// The text entries go first (`files_fts`, and `files_folded` for a note that
-/// has one), while the `files` row they join on still exists; the row itself
+/// The text entries go first (`files_fts`, `files_folded` and `files_short`),
+/// while the `files` row they join on still exists; the row itself
 /// follows, and `links`, `properties`, `tags` and `headings` cascade with it.
 /// Losing the row without losing the text entry is what produces a hit
 /// nothing can open, so every step propagates its error.
@@ -221,16 +226,17 @@ pub(crate) fn forget_file<N: NameSource>(
     key: &str,
 ) -> StorageResult<()> {
     let tx = begin_write(conn, names)?;
-    tx.execute(
-        "DELETE FROM files_fts
-         WHERE rowid = (SELECT rowid FROM files WHERE path = ?1)",
-        params![key],
-    )?;
-    tx.execute(
-        "DELETE FROM files_folded
-         WHERE rowid = (SELECT rowid FROM files WHERE path = ?1)",
-        params![key],
-    )?;
+    let rowid: Option<i64> = tx
+        .query_row(
+            "SELECT rowid FROM files WHERE path = ?1",
+            params![key],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if let Some(rowid) = rowid {
+        tx.execute("DELETE FROM files_fts WHERE rowid = ?1", params![rowid])?;
+        schema::forget_search_text(&tx, rowid)?;
+    }
     let deleted = tx.execute("DELETE FROM files WHERE path = ?1", params![key])?;
     tx.execute(
         "UPDATE links SET to_path = NULL WHERE to_path = ?1",
@@ -373,6 +379,83 @@ pub(crate) fn rekey(conn: &Connection, from: &Path, to: &Path) -> StorageResult<
     }
     tx.commit()?;
     Ok(changed)
+}
+
+impl NotesIndexStore {
+    /// Whether the index holds a file somewhere below `folder`, whether or not
+    /// the folder is still there.
+    ///
+    /// Removing a path takes the row of that one file ([`forget_file`]), and a
+    /// folder has no row. A folder that was renamed or deleted is named by its
+    /// own path alone, so this is what says that the rows of its files were left
+    /// behind.
+    ///
+    /// A folder that is there is spelled as the disk has it. One that went is
+    /// spelled as the program that took it away typed its name, so every
+    /// spelling of it counts.
+    pub fn holds_files_in(&self, folder: &Path) -> StorageResult<bool> {
+        let below = root_prefix(folder);
+        // Paths are kept in byte order, so the ones below the folder sit
+        // between its separator and the character after it.
+        let past = format!(
+            "{}{}",
+            below.trim_end_matches(MAIN_SEPARATOR),
+            char::from(MAIN_SEPARATOR as u8 + 1)
+        );
+        let is_held: bool = IndexAccess::read(self, |conn| {
+            Ok(conn.query_row(
+                "SELECT EXISTS (SELECT 1 FROM files WHERE path > ?1 AND path < ?2)",
+                params![below, past],
+                |row| row.get(0),
+            )?)
+        })?;
+        if is_held || lookup::symlink_metadata(folder).is_ok() {
+            return Ok(is_held);
+        }
+
+        let gone = below.trim_end_matches(MAIN_SEPARATOR);
+        let depth = gone.matches(MAIN_SEPARATOR).count();
+        let gone = links::name_key(gone);
+        IndexAccess::with_names(self, |names| {
+            // Most files share a folder with others, so each is folded once.
+            let folders: HashSet<&str> = names
+                .paths()
+                .filter_map(|file| {
+                    let (end, _) = file.match_indices(MAIN_SEPARATOR).nth(depth)?;
+                    file.get(..end)
+                })
+                .collect();
+            folders
+                .into_iter()
+                .any(|folder| links::name_key(folder) == gone)
+        })
+    }
+
+    /// Removes the files whose paths are other spellings of `path`, but for the
+    /// ones the disk has under that very spelling.
+    ///
+    /// A file that was renamed or deleted is named as the program that did it
+    /// typed its name, in another case or Unicode form than the row was written
+    /// under, and a name that changed only so goes on leading to the file. On a
+    /// disk that keeps two spellings as two files, each keeps its row.
+    pub fn forget_other_spellings(&self, path: &Path) -> StorageResult<()> {
+        let named = index_key(path);
+        let folded = links::name_key(&named);
+        let held =
+            IndexAccess::with_names(self, |names| names.candidate_paths(file_name_of(&named)))?;
+        for key in held {
+            if key != named && links::name_key(&key) == folded && !is_file_spelled(&key) {
+                self.forget_key(&key)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Whether the disk has a file under the very spelling `key` has.
+fn is_file_spelled(key: &str) -> bool {
+    let path = Path::new(key);
+    path.is_file() && index_key(path) == key
 }
 
 impl NotesIndex<'_> {

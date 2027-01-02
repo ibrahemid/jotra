@@ -20,9 +20,10 @@ const SF_DATALESS: u32 = 0x4000_0000;
 /// what it reads is a code checkout. A notes folder is writing: `vendor/` and
 /// `build/` in it hold notes, and a global gitignore written for code
 /// (`*.log`, `scratch/`) says nothing about which notes exist (ADR-028
-/// section 7). The index walk, the listing a connected program reads and the
-/// rename's search for same-named notes all walk with this, so they agree on
-/// which notes there are.
+/// section 7). The index walk and the rename's search for same-named notes walk
+/// with this, and the listing a connected program reads goes through the same
+/// folders by the same rule in the order of their paths
+/// ([`crate::note_host`]), so they agree on which notes there are.
 pub(crate) fn build_notes_walk(root: &Path) -> WalkBuilder {
     let mut builder = WalkBuilder::new(root);
     builder

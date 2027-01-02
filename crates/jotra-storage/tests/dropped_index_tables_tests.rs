@@ -11,7 +11,8 @@ use std::path::{Path, PathBuf};
 
 use jotra_storage::database::connection::open_database;
 use jotra_storage::database::index_repair::{
-    repair_notes_index, IndexRepairOutcome, DERIVED_OBJECTS, FTS_OBJECT, SCHEMA_META_OBJECT,
+    repair_notes_index, IndexRepairOutcome, DERIVED_OBJECTS, FOLDED_OBJECT, FTS_OBJECT,
+    SCHEMA_META_OBJECT, SHORT_OBJECT,
 };
 use jotra_storage::database::migrations::run_migrations;
 use jotra_storage::notes_index::{
@@ -367,7 +368,10 @@ fn a_fresh_migration_creates_every_object_the_repair_looks_for() {
     let conn = open_database(&db_path).expect("open_database");
     run_migrations(&conn).expect("migrations");
 
-    for name in DERIVED_OBJECTS.iter().chain(std::iter::once(&FTS_OBJECT)) {
+    for name in DERIVED_OBJECTS
+        .iter()
+        .chain([&FTS_OBJECT, &FOLDED_OBJECT, &SHORT_OBJECT])
+    {
         assert!(
             object_exists(&conn, name),
             "{} is in the list the repair checks but not in the schema it \

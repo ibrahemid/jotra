@@ -6,6 +6,8 @@
 
 /// Connection opening with Jotra's pragma defaults.
 pub mod connection;
+/// Setting aside a database SQLite can no longer read.
+pub mod damaged;
 /// Recreating the notes-index tables a database lost outside the runner.
 pub mod index_repair;
 /// Schema migration runner and embedded SQL.

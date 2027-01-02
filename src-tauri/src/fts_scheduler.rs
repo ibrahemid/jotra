@@ -97,23 +97,16 @@ impl FtsScheduler {
     }
 
     /// Takes every buffer still awaiting a reindex, for a caller about to
-    /// reindex them itself: a search, which has to answer with what was typed
-    /// a moment ago rather than with the index as the last window left it.
+    /// reindex them itself: a command that answers from the index, which has to
+    /// answer with what was typed a moment ago rather than with the index as
+    /// the last window left it, and the quit, which has no window left to wait
+    /// ([`crate::commands::pending_reindex`]).
     ///
     /// Workers stay where they are. One that wakes to find its buffer taken
     /// retires without a second reindex; an edit that lands after the take is
     /// pending again, and still that worker's.
     pub fn take_pending(&self) -> Vec<String> {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        inner.pending.drain().collect()
-    }
-
-    /// Drains every buffer still awaiting a reindex, retiring all workers.
-    /// Used on shutdown to flush deferred reindexes synchronously so a quick
-    /// quit cannot leave the index trailing the on-disk content.
-    pub fn drain_pending(&self) -> Vec<String> {
-        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        inner.has_worker.clear();
         inner.pending.drain().collect()
     }
 }
@@ -168,27 +161,15 @@ mod tests {
     }
 
     #[test]
-    fn drain_pending_returns_unflushed_buffers_and_retires_workers() {
+    fn a_take_returns_each_waiting_buffer_once() {
         let s = FtsScheduler::new();
         s.on_edit("a");
         s.on_edit("b");
         s.on_edit("a"); // still one pending entry for a
-        let mut drained = s.drain_pending();
-        drained.sort();
-        assert_eq!(drained, vec!["a".to_string(), "b".to_string()]);
-        // After a drain the workers are retired, so a new edit spawns again.
-        // The generation counter stays monotonic across drains (a is at 2, so
-        // the next edit is 3); only the worker/pending state resets.
-        assert_eq!(s.on_edit("a"), Some(3));
-    }
-
-    #[test]
-    fn settled_then_drained_is_empty() {
-        let s = FtsScheduler::new();
-        let gen = s.on_edit("a").expect("worker");
-        assert_eq!(s.poll("a", gen), PollOutcome::Reindex);
-        // The settled buffer was cleared from pending, so nothing to flush.
-        assert!(s.drain_pending().is_empty());
+        let mut taken = s.take_pending();
+        taken.sort();
+        assert_eq!(taken, vec!["a".to_string(), "b".to_string()]);
+        assert!(s.take_pending().is_empty());
     }
 
     #[test]

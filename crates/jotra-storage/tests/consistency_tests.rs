@@ -158,3 +158,36 @@ fn a_note_whose_file_vanished_is_reported_as_missing() {
         .missing_files
         .contains(&"vanished-buf".to_string()));
 }
+
+#[test]
+fn the_rows_are_compared_with_their_files_once_the_store_is_let_go() {
+    let (dir, store) = setup_with_store();
+    let there = dir.path().join("Plan.md");
+    std::fs::write(&there, "# Plan\n").expect("a file");
+    let rows = [
+        ("there", Some(there), BufferStatus::Active),
+        (
+            "gone",
+            Some(dir.path().join("Gone.md")),
+            BufferStatus::History,
+        ),
+        ("new", None, BufferStatus::Active),
+    ];
+    for (id, path, status) in rows {
+        let doc = BufferDocument {
+            source_path: path.map(|path| path.to_string_lossy().into_owned()),
+            status,
+            ..make_doc(id)
+        };
+        store.insert(&doc).expect("a row");
+    }
+
+    let on_record = ConsistencyChecker::new(&store).on_record().expect("rows");
+    drop(store);
+    let report = on_record.check().expect("check");
+
+    let mut missing = report.missing_files;
+    missing.sort();
+    assert_eq!(missing, ["gone", "new"]);
+    assert!(report.orphan_files.is_empty(), "{:?}", report.orphan_files);
+}

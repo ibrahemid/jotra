@@ -52,6 +52,16 @@ const MIGRATIONS: &[(i32, &str)] = &[
         52,
         include_str!("../../migrations/052_buffer_view_choices.sql"),
     ),
+    (53, include_str!("../../migrations/053_files_short.sql")),
+    (54, include_str!("../../migrations/054_pane_layout.sql")),
+    (
+        55,
+        include_str!("../../migrations/055_unsaved_text_typed_over.sql"),
+    ),
+    (
+        56,
+        include_str!("../../migrations/056_unsaved_text_offered.sql"),
+    ),
 ];
 
 /// Work a migration needs that its SQL cannot do, run inside the same
@@ -60,6 +70,7 @@ fn migrate_rows(version: i32, conn: &Connection) -> StorageResult<()> {
     match version {
         45 => add_link_name_keys(conn),
         51 => crate::notes_index::backfill_folded(conn).map(|_| ()),
+        53 => crate::notes_index::backfill_short(conn).map(|_| ()),
         _ => Ok(()),
     }
 }
@@ -221,7 +232,10 @@ pub fn run_migrations(conn: &Connection) -> StorageResult<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::MIGRATIONS;
+    use super::{migrate_rows, pending_schema_versions, run_migrations, MIGRATIONS};
+    use crate::notes_index::NotesIndex;
+    use jotra_core::search::plan_search;
+    use rusqlite::Connection;
 
     /// The runner applies the pending migrations in the order this list holds
     /// them, so a version listed above a lower one would run before it on a
@@ -233,5 +247,58 @@ mod tests {
             versions.windows(2).all(|pair| pair[0] < pair[1]),
             "{versions:?}"
         );
+    }
+
+    /// A database the app left at `last`, with one note in its index since 040.
+    fn database_left_at(last: i32) -> Connection {
+        let conn = Connection::open_in_memory().expect("open");
+        conn.execute_batch(
+            "CREATE TABLE schema_version (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL);",
+        )
+        .expect("schema_version");
+        for (version, sql) in MIGRATIONS
+            .iter()
+            .take_while(|(version, _)| *version <= last)
+        {
+            conn.execute_batch(sql).expect("migration");
+            migrate_rows(*version, &conn).expect("rows");
+            conn.execute(
+                "INSERT INTO schema_version (version, applied_at) VALUES (?1, datetime('now'))",
+                [version],
+            )
+            .expect("stamp");
+            if *version == 40 {
+                conn.execute_batch(
+                    "INSERT INTO files (path, size, mtime, hash, indexed_at)
+                     VALUES ('/notes/diary.md', 1, 1, NULL, datetime('now'));
+                     INSERT INTO files_fts (rowid, name, content)
+                     VALUES (last_insert_rowid(), 'diary', '我喜欢写作 in the harbour ✅');",
+                )
+                .expect("a note");
+            }
+        }
+        conn
+    }
+
+    #[test]
+    fn a_database_left_at_any_version_opens_and_searches() {
+        for (last, _) in MIGRATIONS {
+            let conn = database_left_at(*last);
+            run_migrations(&conn).expect("migrations");
+            assert_eq!(
+                pending_schema_versions(&conn).expect("pending"),
+                [0i32; 0],
+                "left at {last}"
+            );
+            let found = usize::from(*last >= 40);
+            for typed in ["写作", "写", "喜欢写", "harbour", "✅"] {
+                let query = plan_search(typed).expect("query");
+                assert_eq!(
+                    NotesIndex::new(&conn).search_count(&query).expect("search"),
+                    found,
+                    "{typed} in a database left at {last}"
+                );
+            }
+        }
     }
 }

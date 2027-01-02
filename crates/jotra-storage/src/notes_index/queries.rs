@@ -5,17 +5,20 @@
 //! names from its own connection per call; the store hands over the ones it
 //! keeps in memory and reads through a connection no write holds.
 
-use std::collections::HashSet;
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use jotra_core::notes::links::{self, Resolution};
 use jotra_core::notes::{self, snippet};
 use jotra_core::search::{
-    MarkedFragment, SearchHit, SearchPlan, SearchQuery, FRAGMENT_CUT, FRAGMENT_MATCH_CLOSE,
-    FRAGMENT_MATCH_OPEN,
+    best_line, fold_for_search, holds_text, line_at, MarkedFragment, SearchAsk, SearchHit,
+    SearchQuery, FRAGMENT_CUT, FRAGMENT_MATCH_CLOSE, FRAGMENT_MATCH_OPEN,
 };
 use jotra_core::workspace::file_search::{rank_keyed_file_hits, FileHit};
-use rusqlite::{params, params_from_iter, Connection, OptionalExtension};
+use rusqlite::{
+    params, Connection, OptionalExtension, Params, Row, Transaction, TransactionBehavior,
+};
 
 use super::resolve::NameIndex;
 use super::{
@@ -29,18 +32,60 @@ use crate::errors::StorageResult;
 /// Enough for the line a match sits on, which is all a result shows.
 const SNIPPET_TOKENS: i64 = 32;
 
-/// Up to `limit` ranked content hits after the first `offset`, each carrying
-/// the note's path, name, matching line and a highlighted snippet.
+/// One page of a search.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SearchPage {
+    /// The hits of the page, best first.
+    pub hits: Vec<SearchHit>,
+    /// How many notes the whole search finds.
+    pub total: usize,
+}
+
+/// A note a search found.
+#[derive(Debug, Clone, Copy)]
+struct Found<'q> {
+    rowid: i64,
+    /// The `MATCH` expression it was found by, when the word table alone found
+    /// it. That table can then mark the match itself.
+    words: Option<&'q str>,
+}
+
+/// Up to `limit` hits for `query` after the first `offset`, best first, each
+/// carrying the note's path, name, matching line and a highlighted snippet,
+/// with the number of notes the query finds.
 ///
-/// The snippet is cut by the index itself (`snippet()`), which marks the
-/// matches with the tokenizer that found them, so the text of a note never
-/// leaves the index to be shown (RC-34). The line the first match is on is
-/// worked out inside the index as well, from where the fragment sits in the
-/// note ([`match_line`]).
-///
-/// The marks are bytes UTF-8 never uses ([`jotra_core::search::FRAGMENT_CUT`]
-/// and the two beside it), so no note's text can be mistaken for one, and the
-/// fragment is read as bytes rather than as text.
+/// The tables are asked for rowids, which give the page and the total together,
+/// and only the notes on the page are read to be shown.
+pub(crate) fn search_page(
+    conn: &Connection,
+    query: &SearchQuery,
+    offset: usize,
+    limit: usize,
+) -> StorageResult<SearchPage> {
+    at_one_moment(conn, |conn| {
+        let found = notes_found(conn, query)?;
+        let page: Vec<Found<'_>> = found.iter().skip(offset).take(limit).copied().collect();
+
+        let mut hits = HashMap::with_capacity(page.len());
+        for notes in page.chunk_by(|a, b| a.words == b.words) {
+            hits.extend(hits_of(conn, notes, query)?);
+        }
+        Ok(SearchPage {
+            hits: page
+                .iter()
+                .filter_map(|note| hits.remove(&note.rowid))
+                .collect(),
+            total: found.len(),
+        })
+    })
+}
+
+/// Total number of notes `query` finds.
+pub(crate) fn search_count(conn: &Connection, query: &SearchQuery) -> StorageResult<usize> {
+    at_one_moment(conn, |conn| Ok(notes_found(conn, query)?.len()))
+}
+
+/// [`search_page`] for a `MATCH` expression over the word table alone.
 pub(crate) fn search_hits(
     conn: &Connection,
     query: &str,
@@ -48,327 +93,311 @@ pub(crate) fn search_hits(
     offset: usize,
     limit: usize,
 ) -> StorageResult<Vec<SearchHit>> {
-    let rows: Vec<(i64, String, String, Vec<u8>)> = {
-        let mut stmt = conn.prepare_cached(
-            "SELECT x.rowid, f.path, x.name,
-                    CAST(snippet(files_fts, 1, ?4, ?5, ?6, ?3) AS BLOB)
-               FROM files_fts x
-               JOIN files f ON f.rowid = x.rowid
-              WHERE files_fts MATCH ?1
-              ORDER BY rank, x.rowid
-              LIMIT ?2 OFFSET ?7",
-        )?;
-        let rows = stmt.query_map(
-            params![
-                query,
-                limit as i64,
-                SNIPPET_TOKENS,
-                [FRAGMENT_MATCH_OPEN].as_slice(),
-                [FRAGMENT_MATCH_CLOSE].as_slice(),
-                [FRAGMENT_CUT].as_slice(),
-                offset as i64,
-            ],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-        )?;
-        rows.collect::<Result<Vec<_>, _>>()?
+    let query = SearchQuery {
+        asks: vec![SearchAsk {
+            words: Some(query.to_string()),
+            ..SearchAsk::default()
+        }],
+        unfinished: Vec::new(),
+        terms: terms.to_vec(),
     };
+    Ok(search_page(conn, &query, offset, limit)?.hits)
+}
 
-    let mut hits = Vec::with_capacity(rows.len());
-    for (rowid, path, name, marked) in rows {
-        let fragment = MarkedFragment::read(&marked);
-        let line = match fragment.first_match() {
-            Some(offset) => match_line(conn, rowid, &fragment.text, offset)?,
-            None => None,
-        };
-        // A note has no buffer id until something opens it. The adapter
-        // fills one in for a note that is already a tab; the path is what
-        // opens the rest.
-        let mut hit = fragment.into_hit(&name, line, terms);
-        hit.path = Some(path);
-        hits.push(hit);
+/// Runs `f` in one read transaction, so that a write between two of its
+/// statements cannot make them disagree.
+fn at_one_moment<R>(
+    conn: &Connection,
+    f: impl FnOnce(&Connection) -> StorageResult<R>,
+) -> StorageResult<R> {
+    if !conn.is_autocommit() {
+        return f(conn);
     }
-    Ok(hits)
+    let moment = Transaction::new_unchecked(conn, TransactionBehavior::Deferred)?;
+    let result = f(&moment)?;
+    moment.commit()?;
+    Ok(result)
 }
 
-/// The 1-based line of a note that a fragment's first match is on, or `None`
-/// when the fragment cannot be found in the note's text.
+/// The notes `query` finds, in the order they are listed: the ones that answer
+/// its asks, and when there are none, the ones that answer it as unfinished.
+fn notes_found<'q>(conn: &Connection, query: &'q SearchQuery) -> StorageResult<Vec<Found<'q>>> {
+    let found = notes_answering(conn, &query.asks)?;
+    if found.is_empty() {
+        return notes_answering(conn, &query.unfinished);
+    }
+    Ok(found)
+}
+
+/// The notes that answer any of `asks`, each once, with the first it answers.
+fn notes_answering<'q>(conn: &Connection, asks: &'q [SearchAsk]) -> StorageResult<Vec<Found<'q>>> {
+    let mut seen: HashSet<i64> = HashSet::new();
+    let mut found = Vec::new();
+    for ask in asks {
+        let rowids = answers(conn, ask, &seen)?;
+        let only_words = ask.folded.is_none() && ask.short.is_none() && ask.holds.is_empty();
+        let words = ask.words.as_deref().filter(|_| only_words);
+        seen.extend(&rowids);
+        found.extend(rowids.into_iter().map(|rowid| Found { rowid, words }));
+    }
+    Ok(found)
+}
+
+/// The notes that answer `ask` and are not in `seen`: by rank when the folded or
+/// the word table is asked, and in the order they were indexed when only the
+/// short one is, which keeps nothing to rank by.
 ///
-/// `fragment` is a run of the note's text exactly as it stands, and `offset`
-/// the characters before the first match inside it, so the line is one more
-/// than the line breaks before that point. SQLite counts all three in
-/// characters, and the count happens where the text already is.
-fn match_line(
-    conn: &Connection,
-    rowid: i64,
-    fragment: &str,
-    offset: usize,
-) -> StorageResult<Option<u32>> {
-    let line: Option<Option<i64>> = conn
-        .prepare_cached(
-            "SELECT CASE WHEN at = 0 THEN NULL
-                         ELSE 1 + length(substr(content, 1, at - 1 + ?3))
-                                - length(replace(substr(content, 1, at - 1 + ?3), char(10), ''))
-                    END
-               FROM (SELECT content, instr(content, ?2) AS at FROM files_fts WHERE rowid = ?1)",
-        )?
-        .query_row(params![rowid, fragment, offset as i64], |row| row.get(0))
-        .optional()?;
-    Ok(line.flatten().map(|line| line as u32))
+/// The tables are asked which notes match first. Reading a note's text and
+/// ranking it cost many times that, so both are left for the notes the ask adds.
+fn answers(conn: &Connection, ask: &SearchAsk, seen: &HashSet<i64>) -> StorageResult<Vec<i64>> {
+    let tables: Vec<(&str, &String)> = [
+        ("files_short", &ask.short),
+        ("files_fts", &ask.words),
+        ("files_folded", &ask.folded),
+    ]
+    .into_iter()
+    .filter_map(|(table, expression)| Some((table, expression.as_ref()?)))
+    .collect();
+    let ranking = tables.last().filter(|(table, _)| *table != "files_short");
+
+    // Nothing is left out of what one table answers a search with.
+    if let (1, true, true, Some((table, expression))) =
+        (tables.len(), ask.holds.is_empty(), seen.is_empty(), ranking)
+    {
+        let sql = format!("SELECT rowid FROM {table} WHERE {table} MATCH ?1 ORDER BY rank");
+        return rowids(conn, &sql, params![expression]);
+    }
+
+    let mut found: Option<Vec<i64>> = None;
+    for (table, expression) in &tables {
+        let sql = format!("SELECT rowid FROM {table} WHERE {table} MATCH ?1 ORDER BY rowid");
+        let mut matches = rowids(conn, &sql, params![expression])?;
+        match found {
+            None => matches.retain(|rowid| !seen.contains(rowid)),
+            Some(found) => matches.retain(|rowid| found.binary_search(rowid).is_ok()),
+        }
+        if matches.is_empty() {
+            return Ok(matches);
+        }
+        found = Some(matches);
+    }
+    let mut found = found.unwrap_or_default();
+    if !ask.holds.is_empty() {
+        let held = notes_holding(conn, &found, &ask.holds)?;
+        found.retain(|rowid| held.contains(rowid));
+    }
+
+    let Some((table, expression)) = ranking.filter(|_| found.len() > 1) else {
+        return Ok(found);
+    };
+    // Without the `+`, the table ranks every match before the list leaves any out.
+    let sql = format!(
+        "SELECT rowid FROM {table}
+          WHERE {table} MATCH ?1 AND +rowid IN (SELECT value FROM json_each(?2))
+          ORDER BY +rank, rowid"
+    );
+    rowids(conn, &sql, params![expression, rowid_list(&found)])
 }
 
-/// Up to `limit` ranked hits for `query` after the first `offset`, from the
-/// index its plan names ([`SearchPlan`]).
-pub(crate) fn search(
+fn rowids(conn: &Connection, sql: &str, params: impl Params) -> StorageResult<Vec<i64>> {
+    let mut statement = conn.prepare_cached(sql)?;
+    let rowids = statement.query_map(params, |row| row.get(0))?;
+    Ok(rowids.collect::<Result<_, _>>()?)
+}
+
+/// The notes among `rowids` whose name or text holds every one of `typed`
+/// ([`holds_text`]). Each is read once, in place.
+fn notes_holding(
     conn: &Connection,
+    rowids: &[i64],
+    typed: &[String],
+) -> StorageResult<HashSet<i64>> {
+    let mut statement = conn.prepare_cached(
+        "SELECT rowid, name, content FROM files_fts
+          WHERE rowid IN (SELECT value FROM json_each(?1))",
+    )?;
+    let held = statement.query_map(params![rowid_list(rowids)], |row| {
+        let (name, text) = (row.get_ref(1)?.as_str()?, row.get_ref(2)?.as_str()?);
+        let holds = typed
+            .iter()
+            .all(|typed| holds_text(name, typed) || holds_text(text, typed));
+        Ok(holds.then_some(row.get::<_, i64>(0)?))
+    })?;
+    Ok(held
+        .filter_map(Result::transpose)
+        .collect::<Result<_, _>>()?)
+}
+
+/// The hits of `notes`, by rowid, which all answered the same ask.
+///
+/// The word table marks each word of a search wherever it stands. That shows a
+/// search of one word, and of several the line with most of them on it is looked
+/// for in the note's text. The table is asked there too when none of them stands
+/// in the text as it was typed, as `1.2.0` does not where a note says `1, 2, 0`.
+fn hits_of(
+    conn: &Connection,
+    notes: &[Found<'_>],
     query: &SearchQuery,
-    offset: usize,
-    limit: usize,
-) -> StorageResult<Vec<SearchHit>> {
-    match &query.plan {
-        SearchPlan::Words(expression) => search_hits(conn, expression, &query.terms, offset, limit),
-        SearchPlan::Folded { expression, short } => folded_hits(
-            conn,
-            &FoldedFilter::new(expression.as_deref(), short),
-            &query.terms,
-            offset,
-            limit,
-        ),
-    }
-}
-
-/// Total number of notes matching `query`, from the index its plan names.
-pub(crate) fn search_count(conn: &Connection, query: &SearchQuery) -> StorageResult<usize> {
-    match &query.plan {
-        SearchPlan::Words(expression) => count(conn, expression),
-        SearchPlan::Folded { expression, short } => {
-            let filter = FoldedFilter::new(expression.as_deref(), short);
-            let total: i64 = conn.query_row(
-                &format!(
-                    "SELECT count(*) FROM files_folded y WHERE {}",
-                    filter.clause(1)
-                ),
-                params_from_iter(filter.values.iter()),
-                |row| row.get(0),
-            )?;
-            Ok(total as usize)
-        }
-    }
-}
-
-/// The `WHERE` clause a folded search asks `files_folded`, and its values in
-/// the order the clause numbers them.
-struct FoldedFilter {
-    expression: bool,
-    short: usize,
-    values: Vec<String>,
-}
-
-impl FoldedFilter {
-    fn new(expression: Option<&str>, short: &[String]) -> Self {
-        let mut values: Vec<String> = expression.map(str::to_string).into_iter().collect();
-        values.extend(short.iter().map(|run| format!("%{run}%")));
-        Self {
-            expression: expression.is_some(),
-            short: short.len(),
-            values,
-        }
+) -> StorageResult<HashMap<i64, SearchHit>> {
+    let rowids: Vec<i64> = notes.iter().map(|note| note.rowid).collect();
+    let words = notes.first().and_then(|note| note.words);
+    if let Some(expression) = words.filter(|_| query.is_one_word()) {
+        return word_hits(conn, expression, &rowids, &query.terms);
     }
 
-    /// The column that reads a row's fragment. SQLite 3.55 answers `snippet()`
-    /// with an out-of-memory error in a query with no `MATCH`, which has no
-    /// phrase to mark, so a scan reads the start of the text.
-    fn fragment_column(&self) -> &'static str {
-        match self.expression {
-            true => "snippet(files_folded, 1, ?4, ?5, ?6, ?3)",
-            false => "substr(y.content, 1, 8 * ?3)",
+    let mut hits = HashMap::with_capacity(rowids.len());
+    let mut unplaced = Vec::new();
+    read_notes(conn, &rowids, |note| {
+        let hit = note.hit(&query.terms);
+        if hit.line.is_none() {
+            unplaced.push(note.rowid);
         }
-    }
-
-    /// The clause, its parameters numbered from `first`. A run too short for
-    /// its trigrams is matched with `LIKE`, against the name or the text.
-    fn clause(&self, first: usize) -> String {
-        let mut parts = Vec::with_capacity(self.short + 1);
-        let mut at = first;
-        if self.expression {
-            parts.push(format!("files_folded MATCH ?{at}"));
-            at += 1;
-        }
-        for _ in 0..self.short {
-            parts.push(format!("(y.name LIKE ?{at} OR y.content LIKE ?{at})"));
-            at += 1;
-        }
-        parts.join(" AND ")
-    }
-}
-
-/// [`search_hits`] over `files_folded`.
-///
-/// The folded index finds the note and the line its first match is on. A
-/// query whose every run is shorter than a trigram is answered by a scan that
-/// marks nothing; the line is then found from where the first run sits in the
-/// note's folded text ([`folded_window`]). The snippet is cut from the note's
-/// own text ([`original_fragment`]), so Arabic shows its harakat and its
-/// letters as written; the folded fragment is shown only where that text does
-/// not match once folded.
-fn folded_hits(
-    conn: &Connection,
-    filter: &FoldedFilter,
-    terms: &[String],
-    offset: usize,
-    limit: usize,
-) -> StorageResult<Vec<SearchHit>> {
-    let rows: Vec<(i64, String, Vec<u8>)> = {
-        let mut stmt = conn.prepare_cached(&format!(
-            "SELECT y.rowid, f.path,
-                    CAST({} AS BLOB)
-               FROM files_folded y
-               JOIN files f ON f.rowid = y.rowid
-              WHERE {}
-              ORDER BY rank, y.rowid
-              LIMIT ?1 OFFSET ?2",
-            filter.fragment_column(),
-            filter.clause(7)
-        ))?;
-        let fixed: [&dyn rusqlite::ToSql; 6] = [
-            &(limit as i64),
-            &(offset as i64),
-            &SNIPPET_TOKENS,
-            &[FRAGMENT_MATCH_OPEN].as_slice(),
-            &[FRAGMENT_MATCH_CLOSE].as_slice(),
-            &[FRAGMENT_CUT].as_slice(),
-        ];
-        let values = fixed.into_iter().chain(
-            filter
-                .values
-                .iter()
-                .map(|value| value as &dyn rusqlite::ToSql),
-        );
-        let rows = stmt.query_map(params_from_iter(values), |row| {
-            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
-        })?;
-        rows.collect::<Result<Vec<_>, _>>()?
-    };
-
-    let first_short = filter.values.get(usize::from(filter.expression));
-    let mut hits = Vec::with_capacity(rows.len());
-    for (rowid, path, marked) in rows {
-        let fragment = MarkedFragment::read(&marked);
-        let (fragment, line) = match fragment.first_match() {
-            Some(offset) => {
-                let line = folded_match_line(conn, rowid, &fragment.text, offset)?;
-                (fragment, line)
-            }
-            None => match first_short {
-                Some(pattern) => {
-                    let run = pattern.trim_matches('%');
-                    match folded_window(conn, rowid, run, terms)? {
-                        Some((fragment, line)) => (fragment, Some(line)),
-                        None => (fragment, None),
-                    }
-                }
-                None => (fragment, None),
-            },
-        };
-        let fragment = match is_match_without_a_line(&fragment, line) {
-            true => fragment,
-            false => original_fragment(conn, rowid, line, terms)?.unwrap_or(fragment),
-        };
-        let mut hit = fragment.into_hit(file_name_of(&path), line, terms);
-        hit.path = Some(path);
-        hits.push(hit);
+        hits.insert(note.rowid, hit);
+    })?;
+    if let Some(expression) = words.filter(|_| !unplaced.is_empty()) {
+        let marked = word_hits(conn, expression, &unplaced, &query.terms)?;
+        hits.extend(marked.into_iter().filter(|(_, hit)| hit.shows_a_word()));
     }
     Ok(hits)
 }
 
-/// Whether `fragment` marks a match the folded text could not place on a line.
-/// The note's opening would stand in for it without the mark, so the folded
-/// fragment is the one to show.
-fn is_match_without_a_line(fragment: &MarkedFragment, line: Option<u32>) -> bool {
-    line.is_none() && fragment.first_match().is_some()
-}
-
-/// The fragment a folded hit shows, cut from the note's text as the word index
-/// holds it: line `line` around its first match
-/// ([`MarkedFragment::from_folded_line`]), or for a hit on the name alone the
-/// note's opening ([`MarkedFragment::opening`]). `None` when that text has no
-/// such line or the terms do not match it once folded.
+/// The hits of the notes at `rowids`, which the word table found by
+/// `expression`, by rowid.
 ///
-/// The text is read in place, so only the stretch shown is copied out.
-fn original_fragment(
-    conn: &Connection,
-    rowid: i64,
-    line: Option<u32>,
-    terms: &[String],
-) -> StorageResult<Option<MarkedFragment>> {
-    let fragment = conn
-        .prepare_cached("SELECT content FROM files_fts WHERE rowid = ?1")?
-        .query_row(params![rowid], |row| {
-            let text = row.get_ref(0)?.as_str_or_null().map_err(|e| {
-                rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, e.into())
-            })?;
-            Ok(text.and_then(|text| match line {
-                Some(line) => MarkedFragment::from_folded_line(text, line, terms),
-                None => Some(MarkedFragment::opening(text)),
-            }))
-        })
-        .optional()?;
-    Ok(fragment.flatten())
-}
-
-/// [`match_line`] over the folded text the fragment was cut from.
-fn folded_match_line(
-    conn: &Connection,
-    rowid: i64,
-    fragment: &str,
-    offset: usize,
-) -> StorageResult<Option<u32>> {
-    let line: Option<Option<i64>> = conn
-        .prepare_cached(
-            "SELECT CASE WHEN at = 0 THEN NULL
-                         ELSE 1 + length(substr(content, 1, at - 1 + ?3))
-                                - length(replace(substr(content, 1, at - 1 + ?3), char(10), ''))
-                    END
-               FROM (SELECT content, instr(content, ?2) AS at FROM files_folded WHERE rowid = ?1)",
-        )?
-        .query_row(params![rowid, fragment, offset as i64], |row| row.get(0))
-        .optional()?;
-    Ok(line.flatten().map(|line| line as u32))
-}
-
-/// Characters of folded text read on each side of a run found by a scan.
-const FOLDED_WINDOW_CHARS: i64 = 160;
-
-/// The stretch of a note's folded text around the first place `run` sits,
-/// with `terms` marked, and the 1-based line it is on. `None` when the run is
-/// only in the note's name.
+/// The snippet is cut by the table itself (`snippet()`), which marks the
+/// matches with the tokenizer that found them. The marks are bytes UTF-8 never
+/// uses ([`jotra_core::search::FRAGMENT_CUT`] and the two beside it), so no
+/// note's text can be mistaken for one, and the fragment is read as bytes
+/// rather than as text.
 ///
-/// The stretch is cut inside the index, the way `snippet()` cuts one, so the
-/// note's text never leaves it whole.
-fn folded_window(
+/// `snippet()` only works in the query that matched, so the expression is
+/// asked again. The `+` keeps the rowids out of the match: looked up one at a
+/// time, each would read the prefix of every word in it again.
+fn word_hits(
     conn: &Connection,
-    rowid: i64,
-    run: &str,
+    expression: &str,
+    rowids: &[i64],
     terms: &[String],
-) -> StorageResult<Option<(MarkedFragment, u32)>> {
-    let found: Option<(i64, i64, String, i64)> = conn
-        .prepare_cached(
-            "SELECT 1 + length(substr(content, 1, at - 1))
-                      - length(replace(substr(content, 1, at - 1), char(10), '')),
-                    max(1, at - ?3),
-                    substr(content, max(1, at - ?3), 2 * ?3 + length(?2)),
-                    length(content)
-               FROM (SELECT content, instr(content, ?2) AS at FROM files_folded WHERE rowid = ?1)
-              WHERE at > 0",
-        )?
-        .query_row(params![rowid, run, FOLDED_WINDOW_CHARS], |row| {
-            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
-        })
-        .optional()?;
-    Ok(found.map(|(line, start, window, total)| {
-        let ends = start - 1 + window.chars().count() as i64;
-        let fragment = MarkedFragment::found_in(window, terms, start > 1, ends < total);
-        (fragment, line as u32)
-    }))
+) -> StorageResult<HashMap<i64, SearchHit>> {
+    let mut statement = conn.prepare_cached(
+        "SELECT x.rowid, f.path, x.name, x.content,
+                CAST(snippet(files_fts, 1, ?4, ?5, ?6, ?3) AS BLOB)
+           FROM files_fts x
+          CROSS JOIN files f ON f.rowid = x.rowid
+          WHERE files_fts MATCH ?1
+            AND +x.rowid IN (SELECT value FROM json_each(?2))",
+    )?;
+    let hits = statement.query_map(
+        params![
+            expression,
+            rowid_list(rowids),
+            SNIPPET_TOKENS,
+            [FRAGMENT_MATCH_OPEN].as_slice(),
+            [FRAGMENT_MATCH_CLOSE].as_slice(),
+            [FRAGMENT_CUT].as_slice(),
+        ],
+        |row| {
+            let name: String = row.get(2)?;
+            let fragment = MarkedFragment::read(row.get_ref(4)?.as_blob()?);
+            let line = fragment_line(row.get_ref(3)?.as_str()?, &fragment);
+            // A note has no buffer id until something opens it. The adapter
+            // fills one in for a note that is already a tab; the path is what
+            // opens the rest.
+            let mut hit = fragment.into_hit(&name, line, terms);
+            hit.path = Some(row.get(1)?);
+            Ok((row.get(0)?, hit))
+        },
+    )?;
+    Ok(hits.collect::<Result<_, _>>()?)
+}
+
+/// The 1-based line of a note that the first match in `fragment` is on, or
+/// `None` when nothing in it matched or the note's `text` does not hold it.
+fn fragment_line(text: &str, fragment: &MarkedFragment) -> Option<u32> {
+    let first = fragment.first_match()?;
+    let start = text.find(&fragment.text)?;
+    let (into, _) = fragment.text.char_indices().nth(first)?;
+    Some(line_at(text, start + into))
+}
+
+/// `rowids` as the JSON array a statement reads with `json_each`.
+fn rowid_list(rowids: &[i64]) -> String {
+    let rowids: Vec<String> = rowids.iter().map(i64::to_string).collect();
+    format!("[{}]", rowids.join(","))
+}
+
+/// A note as the index holds it.
+struct NoteText<'a> {
+    rowid: i64,
+    path: &'a str,
+    name: &'a str,
+    /// The text as it was written.
+    text: &'a str,
+    /// The text as search reads it ([`fold_for_search`]).
+    folded: Cow<'a, str>,
+}
+
+impl NoteText<'_> {
+    /// The hit for the note, as its text shows it best.
+    fn hit(&self, terms: &[String]) -> SearchHit {
+        let (fragment, line) = shown(self.text, &self.folded, terms);
+        let mut hit = fragment.into_hit(self.name, line, terms);
+        hit.path = Some(self.path.to_string());
+        hit
+    }
+}
+
+/// What a hit shows of a note's `text`, and the line that is on: the line of
+/// `folded`, the same text as search reads it, with the most of `terms` on it
+/// ([`best_line`]), cut from the text as it was written, so Arabic shows its
+/// harakat and its letters as they are. The folded line stands in for a line
+/// the text does not match on, and the note's opening for a match in the name
+/// alone.
+fn shown(text: &str, folded: &str, terms: &[String]) -> (MarkedFragment, Option<u32>) {
+    let line = best_line(folded, terms);
+    let fragment = line.and_then(|line| {
+        MarkedFragment::from_folded_line(text, line, terms)
+            .or_else(|| MarkedFragment::from_folded_line(folded, line, terms))
+    });
+    match fragment {
+        Some(fragment) => (fragment, line),
+        None => (MarkedFragment::opening(text), None),
+    }
+}
+
+/// Gives `f` the note at each of `rowids`, in the order of the rowids. A note is
+/// read in place, so only what `f` keeps of it is copied.
+fn read_notes(
+    conn: &Connection,
+    rowids: &[i64],
+    mut f: impl FnMut(NoteText<'_>),
+) -> StorageResult<()> {
+    let mut statement = conn.prepare_cached(
+        "SELECT x.rowid, f.path, x.name, x.content, y.content
+           FROM files_fts x
+          CROSS JOIN files f ON f.rowid = x.rowid
+           LEFT JOIN files_folded y ON y.rowid = x.rowid
+          WHERE x.rowid IN (SELECT value FROM json_each(?1))",
+    )?;
+    let mut rows = statement.query(params![rowid_list(rowids)])?;
+    while let Some(row) = rows.next()? {
+        f(read_note(row)?);
+    }
+    Ok(())
+}
+
+fn read_note<'a>(row: &'a Row<'_>) -> rusqlite::Result<NoteText<'a>> {
+    let text = row.get_ref(3)?.as_str()?;
+    Ok(NoteText {
+        rowid: row.get(0)?,
+        path: row.get_ref(1)?.as_str()?,
+        name: row.get_ref(2)?.as_str()?,
+        text,
+        folded: match row.get_ref(4)?.as_str_or_null()? {
+            Some(folded) => Cow::Borrowed(folded),
+            None => fold_for_search(text),
+        },
+    })
 }
 
 /// Total number of notes matching `query`, independent of any result limit.
@@ -397,19 +426,21 @@ pub(crate) fn count(conn: &Connection, query: &str) -> StorageResult<usize> {
 /// name alone.
 ///
 /// The candidates are the names the index already holds in memory, so a
-/// keystroke reads no table (RC-34).
+/// keystroke reads no table (RC-34). `prefix` is the root's key
+/// ([`root_prefix`]), worked out by a caller who holds no lock: the disk is
+/// asked for it, and one that does not answer would keep every writer of the
+/// names waiting.
 pub(crate) fn search_names(
     names: &NameIndex,
     query: &str,
-    notes_root: &Path,
+    prefix: &str,
     limit: usize,
 ) -> Vec<FileHit> {
-    let prefix = root_prefix(notes_root);
     let candidates: Vec<(&str, String, &str)> = names
         .paths()
         .map(|path| {
             let name = file_name_of(path);
-            let relative = match path.strip_prefix(&prefix) {
+            let relative = match path.strip_prefix(prefix) {
                 Some(rest) => rest.replace('\\', "/"),
                 None => name.to_string(),
             };
@@ -882,11 +913,10 @@ impl NotesIndex<'_> {
         count(self.conn, query)
     }
 
-    /// Up to `limit` ranked hits for a planned search
-    /// ([`jotra_core::search::plan_search`]), from the index the plan names:
-    /// the word index, or the folded index for Han, kana, Hangul and Arabic.
+    /// Up to `limit` hits for a planned search
+    /// ([`jotra_core::search::plan_search`]), best first. See [`search_page`].
     pub fn search(&self, query: &SearchQuery, limit: usize) -> StorageResult<Vec<SearchHit>> {
-        search(self.conn, query, 0, limit)
+        Ok(search_page(self.conn, query, 0, limit)?.hits)
     }
 
     /// Total number of notes a planned search matches.
@@ -905,7 +935,7 @@ impl NotesIndex<'_> {
         Ok(search_names(
             &NameIndex::load(self.conn)?,
             query,
-            notes_root,
+            &root_prefix(notes_root),
             limit,
         ))
     }
@@ -1048,8 +1078,11 @@ impl NotesIndex<'_> {
 mod tests {
     use super::*;
 
+    /// A match the note's own text cannot place keeps the text it was found in,
+    /// and only a note with no match shows its opening.
     #[test]
     fn only_a_marked_fragment_with_no_line_is_kept_over_the_opening() {
+        let terms = ["word".to_string()];
         let marked = MarkedFragment::read(
             &[
                 b"a ".as_slice(),
@@ -1059,10 +1092,24 @@ mod tests {
             ]
             .concat(),
         );
-        let unmarked = MarkedFragment::read(b"a word");
+        assert_eq!(fragment_line("first\ra word", &marked), Some(2));
+        assert_eq!(fragment_line("first", &marked), None);
+        let hit = marked.into_hit("note.md", None, &terms);
+        assert!(hit.snippet.iter().any(|run| run.matched), "{hit:?}");
 
-        assert!(is_match_without_a_line(&marked, None));
-        assert!(!is_match_without_a_line(&marked, Some(1)));
-        assert!(!is_match_without_a_line(&unmarked, None));
+        let (folded, line) = shown("first\nanother", "first\na word", &terms);
+        assert_eq!((folded.text.as_str(), line), ("a word", Some(2)));
+        assert!(folded.first_match().is_some());
+
+        let (opening, line) = shown("\nfirst\na line", "\nfirst\na line", &terms);
+        assert_eq!((opening.text.as_str(), line), ("first", None));
+        assert!(opening.first_match().is_none());
+    }
+
+    #[test]
+    fn a_hit_shows_the_line_as_it_was_written() {
+        let text = "أول\rهذه مُلاحَظةٌ";
+        let (fragment, line) = shown(text, &fold_for_search(text), &["ملاحظه".to_string()]);
+        assert_eq!((fragment.text.as_str(), line), ("هذه مُلاحَظةٌ", Some(2)));
     }
 }

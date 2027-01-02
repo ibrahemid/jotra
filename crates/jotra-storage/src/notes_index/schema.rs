@@ -1,15 +1,17 @@
 //! What the index records beside its rows: the folded name every link row
 //! carries (migration 045), the folded search text of the notes in Han, kana,
-//! Hangul or Arabic script (migration 051), the version of the set of paths it
-//! holds, and the census a complete walk leaves for the next one.
+//! Hangul or Arabic script (migration 051), the short pieces a search asks for
+//! (migration 053), the version of the set of paths it holds, and the census a
+//! complete walk leaves for the next one.
 
 use std::collections::{HashMap, HashSet};
 
 use jotra_core::notes::{facts, links};
-use jotra_core::search::{fold_for_search, needs_folded_index};
+use jotra_core::search::{fold_for_search, needs_folded_index, short_pieces};
 use rusqlite::{params, Connection};
 
 use super::IndexedBy;
+use crate::database::index_repair::{object_exists, FTS_OBJECT};
 use crate::errors::StorageResult;
 use crate::schema_meta;
 
@@ -48,50 +50,103 @@ pub(crate) fn backfill_link_name_keys(conn: &Connection) -> StorageResult<usize>
     Ok(rows.len())
 }
 
-/// Writes `rowid`'s row of `files_folded` from the note's `name` and `content`
-/// when either holds a script that index is for
-/// ([`jotra_core::search::needs_folded_index`]), and leaves none otherwise.
+/// Writes `rowid`'s rows of `files_folded` and `files_short` from the note's
+/// `name` and `content`, in place of the ones it had.
 ///
-/// Runs inside the caller's transaction, after its `files_fts` row: the two
-/// indexes describe one note at one moment.
-pub(crate) fn write_folded(
+/// Runs inside the caller's transaction, after its `files_fts` row: the three
+/// tables describe one note at one moment.
+pub(crate) fn write_search_text(
     conn: &Connection,
     rowid: i64,
     name: &str,
     content: &str,
 ) -> rusqlite::Result<()> {
-    conn.prepare_cached("DELETE FROM files_folded WHERE rowid = ?1")?
-        .execute(params![rowid])?;
-    if !needs_folded_index(name) && !needs_folded_index(content) {
-        return Ok(());
-    }
-    conn.prepare_cached("INSERT INTO files_folded (rowid, name, content) VALUES (?1, ?2, ?3)")?
-        .execute(params![
-            rowid,
-            fold_for_search(name).as_ref(),
-            fold_for_search(content).as_ref()
-        ])?;
+    forget_search_text(conn, rowid)?;
+    let (name, content) = (fold_for_search(name), fold_for_search(content));
+    insert_folded(conn, rowid, &name, &content)?;
+    insert_short(conn, rowid, &name, &content)?;
     Ok(())
 }
 
-/// Fills `files_folded` from the text `files_fts` already holds, for every
-/// note that needs a row there. Returns the rows written.
+/// Removes `rowid`'s rows of `files_folded` and `files_short`, for a note that
+/// has them.
+pub(crate) fn forget_search_text(conn: &Connection, rowid: i64) -> rusqlite::Result<()> {
+    conn.prepare_cached("DELETE FROM files_folded WHERE rowid = ?1")?
+        .execute(params![rowid])?;
+    conn.prepare_cached("DELETE FROM files_short WHERE rowid = ?1")?
+        .execute(params![rowid])?;
+    Ok(())
+}
+
+/// Writes the `files_folded` row of a note whose folded `name` or `content`
+/// holds a script that table is for
+/// ([`jotra_core::search::needs_folded_index`]). Returns whether it does.
+fn insert_folded(
+    conn: &Connection,
+    rowid: i64,
+    name: &str,
+    content: &str,
+) -> rusqlite::Result<bool> {
+    if !needs_folded_index(name) && !needs_folded_index(content) {
+        return Ok(false);
+    }
+    conn.prepare_cached("INSERT INTO files_folded (rowid, name, content) VALUES (?1, ?2, ?3)")?
+        .execute(params![rowid, name, content])?;
+    Ok(true)
+}
+
+/// Writes the `files_short` row of a note from its folded `name` and `content`,
+/// when there is anything in them that table is for
+/// ([`jotra_core::search::short_pieces`]). Returns whether there is.
+fn insert_short(
+    conn: &Connection,
+    rowid: i64,
+    name: &str,
+    content: &str,
+) -> rusqlite::Result<bool> {
+    let pieces = short_pieces(name, content);
+    if pieces.is_empty() {
+        return Ok(false);
+    }
+    conn.prepare_cached("INSERT INTO files_short (rowid, pieces) VALUES (?1, ?2)")?
+        .execute(params![rowid, pieces])?;
+    Ok(true)
+}
+
+/// Fills `files_folded`, which holds no row yet, from the text `files_fts`
+/// already holds. Returns the rows written.
 ///
 /// Migration 051 runs this inside its own transaction, and the repair runs it
 /// when the table was lost, so no note is read off disk to fill it: a note
 /// the index holds by name alone has empty text here as in `files_fts`.
 pub(crate) fn backfill_folded(conn: &Connection) -> StorageResult<usize> {
+    backfill(conn, insert_folded)
+}
+
+/// [`backfill_folded`] for `files_short` and migration 053.
+pub(crate) fn backfill_short(conn: &Connection) -> StorageResult<usize> {
+    backfill(conn, insert_short)
+}
+
+/// Gives `insert` the folded name and text of every note `files_fts` holds.
+/// Returns how many it wrote a row for.
+///
+/// A database that lost `files_fts` has nothing to fill from. The repair that
+/// ends the run brings the table back, and the walk after it fills all three.
+fn backfill(
+    conn: &Connection,
+    insert: fn(&Connection, i64, &str, &str) -> rusqlite::Result<bool>,
+) -> StorageResult<usize> {
+    if !object_exists(conn, FTS_OBJECT)? {
+        return Ok(0);
+    }
     let mut written = 0usize;
     let mut stmt = conn.prepare("SELECT rowid, name, content FROM files_fts")?;
     let mut rows = stmt.query([])?;
     while let Some(row) = rows.next()? {
-        let rowid: i64 = row.get(0)?;
-        let name: String = row.get(1)?;
-        let content: String = row.get(2)?;
-        if needs_folded_index(&name) || needs_folded_index(&content) {
-            write_folded(conn, rowid, &name, &content)?;
-            written += 1;
-        }
+        let name = fold_for_search(row.get_ref(1)?.as_str().map_err(rusqlite::Error::from)?);
+        let content = fold_for_search(row.get_ref(2)?.as_str().map_err(rusqlite::Error::from)?);
+        written += usize::from(insert(conn, row.get(0)?, &name, &content)?);
     }
     Ok(written)
 }
@@ -133,6 +188,20 @@ pub(crate) fn snapshot(conn: &Connection) -> StorageResult<Vec<(String, u64, i64
         })?
         .collect::<Result<Vec<_>, _>>()?;
     Ok(rows)
+}
+
+/// Whether the row of `path` was written from a file of this size and mtime.
+pub(crate) fn holds_state(
+    conn: &Connection,
+    path: &str,
+    size: u64,
+    mtime: i64,
+) -> StorageResult<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM files WHERE path = ?1 AND size = ?2 AND mtime = ?3)",
+        params![path, size as i64, mtime],
+        |row| row.get(0),
+    )?)
 }
 
 /// The paths whose row holds a name and no text ([`IndexedBy::Name`]).

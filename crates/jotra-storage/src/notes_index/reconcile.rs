@@ -2,6 +2,7 @@
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
+use std::io::ErrorKind;
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
@@ -299,13 +300,21 @@ pub(crate) fn walk<A: IndexAccess>(
 
     let mut outcome = ReconcileOutcome::default();
     let mut seen: HashSet<String> = HashSet::with_capacity(known.len());
+    // Folders the walk may not look into: their files are not known to have gone.
+    let mut closed: Vec<String> = Vec::new();
 
     for entry in build_notes_walk(notes_root).build() {
         if cancelled() {
             outcome.cancelled = true;
             break;
         }
-        let Ok(entry) = entry else { continue };
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) => {
+                closed.extend(closed_folder(&error).map(index_key));
+                continue;
+            }
+        };
         if !entry.file_type().is_some_and(|t| t.is_file()) {
             continue;
         }
@@ -334,8 +343,14 @@ pub(crate) fn walk<A: IndexAccess>(
             }
         }
 
-        let Ok(metadata) = std::fs::metadata(path) else {
-            continue;
+        let metadata = match std::fs::metadata(path) {
+            Ok(metadata) => metadata,
+            Err(error) => {
+                if !is_absence(&error) {
+                    seen.insert(index_key(path));
+                }
+                continue;
+            }
         };
         let size = metadata.len();
 
@@ -422,14 +437,20 @@ pub(crate) fn walk<A: IndexAccess>(
     // file, and the closing check below is for a pass that saw the whole
     // folder: a shutdown or a folder move is not kept waiting for it. Asked
     // once more because a walk can run out of entries after it was told to
-    // stop: a folder moved away from under it lists nothing further.
-    if outcome.cancelled || cancelled() {
+    // stop: a folder moved away from under it lists nothing further. So does
+    // a folder that is no longer there, as one on a disk taken out.
+    if outcome.cancelled || cancelled() || !notes_root.is_dir() {
         outcome.cancelled = true;
         return Ok(outcome);
     }
 
     for path in known.keys() {
-        if seen.contains(path) {
+        let is_closed = || {
+            closed
+                .iter()
+                .any(|folder| Path::new(path).starts_with(folder))
+        };
+        if seen.contains(path) || is_closed() {
             continue;
         }
         if remove(access, &walking, path)? {
@@ -444,6 +465,19 @@ pub(crate) fn walk<A: IndexAccess>(
     access.write(|conn, _| schema::record_complete_pass(conn))?;
 
     Ok(outcome)
+}
+
+/// The folder `error` says may not be listed. One that is gone is none.
+fn closed_folder(error: &ignore::Error) -> Option<&Path> {
+    let ignore::Error::WithPath { path, .. } = error else {
+        return None;
+    };
+    let cause = error.io_error()?;
+    (!is_absence(cause)).then_some(path.as_path())
+}
+
+fn is_absence(error: &std::io::Error) -> bool {
+    matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory)
 }
 
 /// Writes what the walk read of one file, unless the store wrote that path

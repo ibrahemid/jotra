@@ -12,6 +12,7 @@ use jotra_core::config::FileExtension;
 use jotra_core::notes::host::{Capability, HostError, NoteHost, MAX_NOTE_BYTES};
 use jotra_core::prompt::pack::{ContextPack, PackBuilder, SkipReason};
 
+use crate::buffer_store::OpenFileEncodings;
 use crate::note_host::NoteHostImpl;
 use crate::notes_index::{index_key, is_dataless, NotesIndexStore};
 
@@ -148,12 +149,15 @@ fn skip_reason(error: &HostError) -> SkipReason {
 ///
 /// Files are read only while the pack has room, so a folder of thousands
 /// costs the reads of the files it carries. A file in the cloud and not on
-/// this computer is listed, not downloaded.
+/// this computer is listed, not downloaded. One a tab has open is read in the
+/// encoding `encodings` says the tab reads it in (ADR-049), so the pack holds
+/// the text the tab shows.
 pub fn build_context_pack(
     index: &NotesIndexStore,
     notes_root: &Path,
     source: &PackSource,
     live: &[LiveText],
+    encodings: Option<&dyn OpenFileEncodings>,
 ) -> Result<ContextPack, ContextPackError> {
     let paths = pack_paths(index, notes_root, source)?;
     let root_key = index_key(notes_root);
@@ -163,7 +167,8 @@ pub fn build_context_pack(
         [Capability::ReadNote].into_iter().collect(),
         FileExtension::Txt,
     )
-    .map_err(|_| ContextPackError::FolderUnavailable)?;
+    .map_err(|_| ContextPackError::FolderUnavailable)?
+    .with_encodings(encodings);
     let live: HashMap<String, &str> = live
         .iter()
         .map(|tab| (index_key(Path::new(&tab.path)), tab.text.as_str()))

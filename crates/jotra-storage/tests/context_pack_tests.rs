@@ -4,6 +4,8 @@
 use std::path::{Path, PathBuf};
 
 use jotra_core::prompt::pack::{SkipReason, MAX_PACK_FILES};
+use jotra_core::text_encoding::TextEncoding;
+use jotra_storage::buffer_store::OpenFileEncodings;
 use jotra_storage::context_pack::{
     build_context_pack, pack_paths, ContextPackError, LiveText, PackSource,
 };
@@ -65,7 +67,8 @@ fn a_file_brings_the_files_its_links_resolve_to_in_link_order() {
         ("Other.md", "Not linked.\n"),
     ]);
 
-    let pack = build_context_pack(&index, &root, &linked(&root, "Plan.md"), &[]).expect("pack");
+    let pack =
+        build_context_pack(&index, &root, &linked(&root, "Plan.md"), &[], None).expect("pack");
 
     assert_eq!(names(&pack), ["Plan.md", "Budget.md", "Team.md"]);
     assert!(pack
@@ -90,7 +93,8 @@ fn an_open_tab_gives_its_text_in_place_of_the_file() {
         text: "Twelve thousand, typed a moment ago.\n".into(),
     }];
 
-    let pack = build_context_pack(&index, &root, &linked(&root, "Plan.md"), &live).expect("pack");
+    let pack =
+        build_context_pack(&index, &root, &linked(&root, "Plan.md"), &live, None).expect("pack");
 
     assert!(pack.text.contains("Twelve thousand, typed a moment ago."));
     assert!(!pack.text.contains("Ten thousand."));
@@ -107,7 +111,7 @@ fn a_tag_brings_the_files_carrying_it() {
     let source = PackSource::Tag {
         tag: "#launch".into(),
     };
-    let pack = build_context_pack(&index, &root, &source, &[]).expect("pack");
+    let pack = build_context_pack(&index, &root, &source, &[], None).expect("pack");
 
     assert_eq!(names(&pack), ["One.md", "Two.md"]);
 }
@@ -124,7 +128,7 @@ fn a_folder_brings_its_files_and_the_folders_under_it_and_no_sibling() {
     let source = PackSource::Folder {
         path: path_of(&root, "work"),
     };
-    let pack = build_context_pack(&index, &root, &source, &[]).expect("pack");
+    let pack = build_context_pack(&index, &root, &source, &[], None).expect("pack");
 
     assert_eq!(names(&pack), ["work/a.md", "work/deep/b.md"]);
 }
@@ -136,7 +140,7 @@ fn the_folder_itself_is_a_folder_source() {
     let source = PackSource::Folder {
         path: root.to_string_lossy().into_owned(),
     };
-    let pack = build_context_pack(&index, &root, &source, &[]).expect("pack");
+    let pack = build_context_pack(&index, &root, &source, &[], None).expect("pack");
 
     assert_eq!(names(&pack), ["a.md", "sub/b.md"]);
 }
@@ -151,7 +155,7 @@ fn a_source_outside_the_folder_is_refused() {
         path: outside.to_string_lossy().into_owned(),
     };
     assert!(matches!(
-        build_context_pack(&index, &root, &file, &[]),
+        build_context_pack(&index, &root, &file, &[], None),
         Err(ContextPackError::OutsideFolder { .. })
     ));
     let folder = PackSource::Folder {
@@ -174,7 +178,8 @@ fn a_file_it_cannot_read_is_listed_with_the_reason() {
     let big = vec![b'a'; (jotra_core::notes::host::MAX_NOTE_BYTES + 1) as usize];
     write_file(&root, "Big.md", &big);
 
-    let pack = build_context_pack(&index, &root, &linked(&root, "Plan.md"), &[]).expect("pack");
+    let pack =
+        build_context_pack(&index, &root, &linked(&root, "Plan.md"), &[], None).expect("pack");
 
     assert_eq!(names(&pack), ["Plan.md"]);
     let skipped: Vec<(&str, SkipReason)> = pack
@@ -205,7 +210,7 @@ fn a_folder_past_the_file_limit_is_packed_to_it_and_the_rest_counted() {
     let source = PackSource::Folder {
         path: path_of(&root, "many"),
     };
-    let pack = build_context_pack(&index, &root, &source, &[]).expect("pack");
+    let pack = build_context_pack(&index, &root, &source, &[], None).expect("pack");
 
     assert_eq!(pack.files.len(), MAX_PACK_FILES);
     assert_eq!(pack.omitted, 5);
@@ -216,4 +221,37 @@ fn the_source_file_keys_match_the_index() {
     let (_dir, root, index) = indexed(&[("Plan.md", "x\n")]);
     let paths = pack_paths(&index, &root, &linked(&root, "Plan.md")).expect("paths");
     assert_eq!(paths, [notes_index::index_key(&root.join("Plan.md"))]);
+}
+
+/// The tabs of a session whose one tab on `file` reads it in `encoding`.
+struct OneTab {
+    file: PathBuf,
+    encoding: TextEncoding,
+}
+
+impl OpenFileEncodings for OneTab {
+    fn encoding_of(&self, file: &Path, _bytes: &[u8]) -> Option<TextEncoding> {
+        (file == self.file).then_some(self.encoding)
+    }
+
+    fn wrote(&self, _file: &Path, _bytes: &[u8], _encoding: TextEncoding) {}
+}
+
+#[test]
+fn a_file_a_tab_reads_in_another_encoding_is_packed_as_the_tab_shows_it() {
+    let (_dir, root, index) = indexed(&[("Plan.md", "See [[Menu]].\n"), ("Menu.md", "")]);
+    // UTF-8's two bytes for the accent, which a tab on windows-1252 shows as
+    // two letters.
+    write_file(&root, "Menu.md", "caf\u{e9}\n".as_bytes());
+    let source = linked(&root, "Plan.md");
+    let tab = OneTab {
+        file: PathBuf::from(notes_index::index_key(&root.join("Menu.md"))),
+        encoding: TextEncoding::windows_1252(),
+    };
+
+    let shown = build_context_pack(&index, &root, &source, &[], Some(&tab)).expect("pack");
+    let guessed = build_context_pack(&index, &root, &source, &[], None).expect("pack");
+
+    assert!(shown.text.contains("caf\u{c3}\u{a9}"), "{}", shown.text);
+    assert!(guessed.text.contains("caf\u{e9}"), "{}", guessed.text);
 }
