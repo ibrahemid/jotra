@@ -58,6 +58,7 @@ export function versionLabel(atMs: number, now: Date = new Date()): string {
   yesterday.setDate(now.getDate() - 1);
   if (stamp.toDateString() === yesterday.toDateString()) return `Yesterday ${time}`;
   return stamp.toLocaleString(undefined, {
+    year: stamp.getFullYear() === now.getFullYear() ? undefined : "numeric",
     month: "short",
     day: "numeric",
     hour: "2-digit",
