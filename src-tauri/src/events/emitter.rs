@@ -1,6 +1,6 @@
 use jotra_core::update::UpdatePhase;
 use serde::Serialize;
-use tauri::{AppHandle, Emitter, EventTarget};
+use tauri::{AppHandle, Emitter, EventTarget, Runtime};
 
 /// Pointer phases the snap-layout overlay reports for the maximize button. The
 /// overlay sits above the webview, so the button never sees the real mouse
@@ -74,15 +74,21 @@ pub enum JotraFrontendEvent {
     #[serde(rename = "review:asked")]
     ReviewAsked(crate::write_review::ShownReview),
 
+    /// The program gave up on the write `token` names: its question closes and
+    /// nothing is written (ADR-053).
+    #[serde(rename = "review:withdrawn")]
+    ReviewWithdrawn { token: String },
+
     #[serde(rename = "window:shown")]
     WindowShown { rust_elapsed_us: u64 },
 
     #[serde(rename = "config:changed")]
     ConfigChanged { keys: Vec<String> },
 
-    /// An open note's file changed outside Jotra. `bufferId` names the tab,
-    /// `diskHash` is what the file holds now, and `newPath` is where it went
-    /// for a change that is a move.
+    /// An open note's file changed outside Jotra. `bufferId` names the tab and
+    /// `diskHash` is what the file holds now. `newPath` is where the file went,
+    /// for a move: `path` itself when it holds again what the tab read. For a
+    /// removal it is the path of the tab whose file it was moved onto.
     #[serde(rename = "buffer:external")]
     #[serde(rename_all = "camelCase")]
     BufferExternal {
@@ -103,6 +109,14 @@ pub enum JotraFrontendEvent {
     #[serde(rename = "workspace:swept")]
     WorkspaceSwept { root: String },
 
+    /// The opened folder was replaced, opened again or closed, whoever asked
+    /// for it; `root` is null when none is open. Sent once more when the
+    /// frontend reports ready after a change it was not there to hear.
+    #[serde(rename = "workspace:root-changed")]
+    WorkspaceRootChanged { root: Option<String> },
+
+    /// Another program changed the file at `path`, or brought or took the
+    /// folder at it with the files inside.
     #[serde(rename = "notes:changed")]
     NotesChanged { path: String, removed: bool },
 
@@ -110,9 +124,10 @@ pub enum JotraFrontendEvent {
     NotesSwept { root: String },
 
     /// Jotra wrote rows of the notes index itself; `paths` names the files
-    /// whose rows changed, or the notes folder for a walk or a move.
+    /// whose rows changed, or the notes folder for a walk or a move, and
+    /// `is_save` says that only their text did.
     #[serde(rename = "notes:indexed")]
-    NotesIndexed { paths: Vec<String> },
+    NotesIndexed { paths: Vec<String>, is_save: bool },
 
     #[serde(rename = "inbox:file-arrived")]
     InboxFileArrived { path: String },
@@ -218,6 +233,7 @@ fn event_name(event: &JotraFrontendEvent) -> &'static str {
         JotraFrontendEvent::LinkNew { .. } => "jotra://link-new",
         JotraFrontendEvent::ContextAsked { .. } => "jotra://context-asked",
         JotraFrontendEvent::ReviewAsked(..) => "jotra://review-asked",
+        JotraFrontendEvent::ReviewWithdrawn { .. } => "jotra://review-withdrawn",
         JotraFrontendEvent::WindowShown { .. } => "jotra://window-shown",
         JotraFrontendEvent::ConfigChanged { .. } => "jotra://config-changed",
         JotraFrontendEvent::BufferExternal { .. } => "jotra://buffer-external",
@@ -225,6 +241,7 @@ fn event_name(event: &JotraFrontendEvent) -> &'static str {
         JotraFrontendEvent::InboxFileArrived { .. } => "jotra://inbox-file-arrived",
         JotraFrontendEvent::WorkspaceChanged { .. } => "jotra://workspace-changed",
         JotraFrontendEvent::WorkspaceSwept { .. } => "jotra://workspace-swept",
+        JotraFrontendEvent::WorkspaceRootChanged { .. } => "jotra://workspace-root-changed",
         JotraFrontendEvent::NotesChanged { .. } => "jotra://notes-changed",
         JotraFrontendEvent::NotesSwept { .. } => "jotra://notes-swept",
         JotraFrontendEvent::NotesIndexed { .. } => "jotra://notes-indexed",
@@ -242,14 +259,17 @@ fn event_name(event: &JotraFrontendEvent) -> &'static str {
     }
 }
 
-pub fn emit_event(app: &AppHandle, event: JotraFrontendEvent) -> Result<(), String> {
+pub fn emit_event<R: Runtime>(app: &AppHandle<R>, event: JotraFrontendEvent) -> Result<(), String> {
     app.emit(event_name(&event), &event)
         .map_err(|e| e.to_string())
 }
 
 /// Emits to the main webview only, for events that describe that window's own
 /// chrome and would be meaningless anywhere else.
-pub fn emit_event_to_main(app: &AppHandle, event: JotraFrontendEvent) -> Result<(), String> {
+pub fn emit_event_to_main<R: Runtime>(
+    app: &AppHandle<R>,
+    event: JotraFrontendEvent,
+) -> Result<(), String> {
     app.emit_to(
         EventTarget::webview_window("main"),
         event_name(&event),

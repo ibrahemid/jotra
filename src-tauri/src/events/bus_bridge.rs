@@ -16,11 +16,13 @@
 //! [`JotraEvent::McpPendingChanged`] is answered by a subscriber of its own in
 //! `lib.rs`, which reads the waiting list with the app's state in hand.
 
+use std::path::Path;
 use std::sync::Arc;
 
 use jotra_core::events::bus::{EventBus, JotraEvent};
 use jotra_core::watcher::change_event::ExternalChange;
-use jotra_storage::notes_index::NotesIndexStore;
+use jotra_storage::errors::StorageResult;
+use jotra_storage::notes_index::{index_key, NotesIndexStore};
 use jotra_storage::paths::file_name_only;
 
 use crate::events::JotraFrontendEvent;
@@ -45,9 +47,11 @@ where
 /// The other way round, that read could land first and keep the rows from
 /// before the change, with nothing after it to say they moved.
 ///
-/// The subscriber patches the one path and nothing else. It must never reload
-/// the document registry: that recreates a loaded `jotra-preview://` iframe and
-/// hard-freezes the macOS webview (PR #127).
+/// The subscriber patches the one path and nothing else. The files that came or
+/// went with a folder are left to the walk its change leads to
+/// ([`crate::bus_subscribers`]). It must never reload the document registry:
+/// that recreates a loaded `jotra-preview://` iframe and hard-freezes the macOS
+/// webview (PR #127).
 pub fn attach_bridge_behind_notes_index<F>(
     bus: &EventBus,
     notes_index: Arc<NotesIndexStore>,
@@ -59,16 +63,8 @@ pub fn attach_bridge_behind_notes_index<F>(
         let JotraEvent::NotesChanged { path, removed } = event else {
             return;
         };
-        let path = std::path::Path::new(path);
-        // A rename arrives as one delete and one create, so both arms have to
-        // be replayable: forgetting a path the index does not hold, and
-        // indexing one it already has, are both no-ops rather than errors.
-        let result = if *removed {
-            notes_index.forget_path(path)
-        } else {
-            notes_index.index_path(path).map(|_| ())
-        };
-        if let Err(e) = result {
+        let path = Path::new(path);
+        if let Err(e) = follow_change(&notes_index, path, *removed) {
             tracing::warn!(
                 path = %file_name_only(&path.to_string_lossy()),
                 error = %e,
@@ -77,6 +73,27 @@ pub fn attach_bridge_behind_notes_index<F>(
         }
     });
     attach_bridge(bus, on_emit);
+}
+
+/// Brings the row of the file at `path` in line with the disk, under the name
+/// the disk has for it. A folder gets no row, and the row of a file it took the
+/// place of goes.
+///
+/// What was renamed or deleted is delivered by the name that was typed for it,
+/// so a row under any other spelling goes unless its file is there: nothing else
+/// will ever name it again.
+///
+/// A rename arrives as one delete and one create, so both arms have to be
+/// replayable: forgetting a path the index does not hold, and indexing one it
+/// already has, are both no-ops rather than errors.
+fn follow_change(notes_index: &NotesIndexStore, path: &Path, removed: bool) -> StorageResult<()> {
+    notes_index.forget_other_spellings(path)?;
+    if removed || path.is_dir() {
+        return notes_index.forget_path(path);
+    }
+    notes_index
+        .index_path(Path::new(&index_key(path)))
+        .map(|_| ())
 }
 
 fn translate(event: &JotraEvent) -> Option<JotraFrontendEvent> {
@@ -116,14 +133,18 @@ fn translate(event: &JotraEvent) -> Option<JotraFrontendEvent> {
             path: path.clone(),
             removed: *removed,
         }),
+        JotraEvent::WorkspaceRootChanged { root } => {
+            Some(JotraFrontendEvent::WorkspaceRootChanged { root: root.clone() })
+        }
         JotraEvent::WorkspaceSwept { root, .. } => {
             Some(JotraFrontendEvent::WorkspaceSwept { root: root.clone() })
         }
         JotraEvent::NotesSwept { root } => {
             Some(JotraFrontendEvent::NotesSwept { root: root.clone() })
         }
-        JotraEvent::NotesIndexed { paths } => Some(JotraFrontendEvent::NotesIndexed {
+        JotraEvent::NotesIndexed { paths, is_save } => Some(JotraFrontendEvent::NotesIndexed {
             paths: paths.clone(),
+            is_save: *is_save,
         }),
         JotraEvent::InboxFileArrived { path } => {
             Some(JotraFrontendEvent::InboxFileArrived { path: path.clone() })
@@ -352,6 +373,47 @@ mod tests {
     }
 
     #[test]
+    fn bridge_translates_a_workspace_root_change_to_frontend_event() {
+        let bus = EventBus::new();
+        let received = capture(&bus);
+
+        bus.emit(JotraEvent::WorkspaceRootChanged {
+            root: Some("/ws".to_string()),
+        });
+        bus.emit(JotraEvent::WorkspaceRootChanged { root: None });
+
+        let events = received.lock().unwrap();
+        assert_eq!(
+            events.as_slice(),
+            [
+                JotraFrontendEvent::WorkspaceRootChanged {
+                    root: Some("/ws".to_string()),
+                },
+                JotraFrontendEvent::WorkspaceRootChanged { root: None },
+            ]
+        );
+    }
+
+    #[test]
+    fn a_workspace_root_change_serialises_with_a_null_root_for_a_closed_folder() {
+        let sent = |root: Option<&str>| {
+            serde_json::to_value(JotraFrontendEvent::WorkspaceRootChanged {
+                root: root.map(str::to_string),
+            })
+            .expect("serialise")
+        };
+
+        assert_eq!(
+            sent(Some("/ws")),
+            serde_json::json!({ "kind": "workspace:root-changed", "payload": { "root": "/ws" } })
+        );
+        assert_eq!(
+            sent(None),
+            serde_json::json!({ "kind": "workspace:root-changed", "payload": { "root": null } })
+        );
+    }
+
+    #[test]
     fn bridge_translates_inbox_file_arrived_to_frontend_event() {
         let bus = EventBus::new();
         let received = capture(&bus);
@@ -376,6 +438,7 @@ mod tests {
 
         bus.emit(JotraEvent::NotesIndexed {
             paths: vec!["/notes/Old.md".to_string(), "/notes/New.md".to_string()],
+            is_save: false,
         });
 
         let events = received.lock().unwrap();
@@ -383,6 +446,7 @@ mod tests {
             events.as_slice(),
             [JotraFrontendEvent::NotesIndexed {
                 paths: vec!["/notes/Old.md".to_string(), "/notes/New.md".to_string()],
+                is_save: false,
             }]
         );
     }
@@ -391,11 +455,13 @@ mod tests {
     fn notes_indexed_serialises_under_the_kind_and_payload_the_frontend_reads() {
         let json = serde_json::to_value(JotraFrontendEvent::NotesIndexed {
             paths: vec!["/notes/Plan.md".to_string()],
+            is_save: true,
         })
         .expect("serialise");
 
         assert_eq!(json["kind"], "notes:indexed");
         assert_eq!(json["payload"]["paths"][0], "/notes/Plan.md");
+        assert_eq!(json["payload"]["is_save"], true);
     }
 
     #[test]

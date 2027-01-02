@@ -7,10 +7,13 @@ pub enum ExternalChange {
     /// The file's contents were modified.
     Modified,
     /// The file is gone and nothing carrying its identity was found, so the
-    /// tab keeps its text and stops writing to the path (spec W4).
+    /// tab keeps its text and stops writing to the path (spec W4). With a new
+    /// path, the file was moved onto the one another tab holds by that path.
     Removed,
     /// The same file is at another path now. The tab follows it there; the
-    /// text is untouched, because a move changes no bytes.
+    /// text is untouched, because a move changes no bytes. A move to the path
+    /// the file already had says that it holds again what the tab read, after
+    /// a change the tab was told of.
     Moved,
 }
 

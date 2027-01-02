@@ -7,11 +7,13 @@
 //! network every few seconds (TS-18). This one compares each entry's size and
 //! modification time at full precision and never opens a file.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
+use jotra_core::notes::containment::lookup;
 use notify::{Config, Event, EventHandler, EventKind, RecursiveMode, Watcher, WatcherKind};
 
 use crate::poison::recover_poison;
@@ -31,6 +33,7 @@ pub type Snapshot = HashMap<PathBuf, EntryStamp>;
 /// What `dir` holds now, from metadata alone. A folder that cannot be listed
 /// holds nothing, so every entry it had reads as gone.
 pub fn snapshot(dir: &Path) -> Snapshot {
+    lookup::about_to_ask(dir);
     let Ok(entries) = std::fs::read_dir(dir) else {
         return Snapshot::new();
     };
@@ -47,6 +50,34 @@ pub fn snapshot(dir: &Path) -> Snapshot {
             ))
         })
         .collect()
+}
+
+thread_local! {
+    /// The folder [`with_listing_of`] listed on this thread, and what it held.
+    static LISTED: RefCell<Option<(PathBuf, Snapshot)>> = const { RefCell::new(None) };
+}
+
+/// Runs `watch`, which asks a backend for `dir`, with the folder listed
+/// already: the backend takes that listing ([`first_listing`]).
+///
+/// A debouncer lends its watcher to one caller at a time and passes it nothing
+/// but the path, so the listing is made before that and goes along on the
+/// thread. A share that is slow to list then keeps its own caller waiting and
+/// none of the others.
+pub(super) fn with_listing_of<T>(dir: &Path, watch: impl FnOnce() -> T) -> T {
+    LISTED.set(Some((dir.to_path_buf(), snapshot(dir))));
+    let answer = watch();
+    LISTED.set(None);
+    answer
+}
+
+/// What `dir` held when this thread listed it for the watch under way, or what
+/// it holds now.
+pub(super) fn first_listing(dir: &Path) -> Snapshot {
+    match LISTED.take() {
+        Some((listed, held)) if listed == dir => held,
+        _ => snapshot(dir),
+    }
 }
 
 /// The entries that appeared, went, or changed size or modification time
@@ -119,7 +150,7 @@ impl Watcher for MetadataPollWatcher {
         if !path.is_dir() {
             return Err(notify::Error::path_not_found().add_path(path.to_path_buf()));
         }
-        let first = snapshot(path);
+        let first = first_listing(path);
         recover_poison(self.folders.lock(), "watcher::poll::watch")
             .insert(path.to_path_buf(), first);
         Ok(())
@@ -215,5 +246,45 @@ mod tests {
         assert_eq!(event.paths, vec![file]);
         watcher.unwatch(dir.path()).unwrap();
         assert!(watcher.unwatch(dir.path()).is_err());
+    }
+
+    #[test]
+    fn a_folder_listed_before_its_watch_reports_what_changed_in_between() {
+        let dir = tempfile::tempdir().unwrap();
+        let (tx, rx) = mpsc::channel::<notify::Result<Event>>();
+        let mut watcher = MetadataPollWatcher::new(
+            tx,
+            Config::default().with_poll_interval(Duration::from_millis(20)),
+        )
+        .unwrap();
+        let file = dir.path().join("a.md");
+
+        with_listing_of(dir.path(), || {
+            std::fs::write(&file, "x").unwrap();
+            watcher.watch(dir.path(), RecursiveMode::NonRecursive)
+        })
+        .unwrap();
+
+        let event = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("a pass reports the write")
+            .expect("no error");
+        assert_eq!(event.paths, vec![file]);
+    }
+
+    #[test]
+    fn a_listing_serves_its_own_folder_and_the_one_watch() {
+        let (here, there) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (one, two) = (here.path().join("one.md"), there.path().join("two.md"));
+        std::fs::write(&two, "x").unwrap();
+        let holds = |listing: Snapshot| listing.into_keys().collect::<Vec<_>>();
+
+        with_listing_of(here.path(), || {
+            std::fs::write(&one, "x").unwrap();
+            assert_eq!(holds(first_listing(there.path())), vec![two]);
+        });
+        with_listing_of(there.path(), || {});
+
+        assert_eq!(holds(first_listing(here.path())), vec![one]);
     }
 }

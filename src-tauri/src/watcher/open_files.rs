@@ -33,6 +33,8 @@
 
 use crate::poison::recover_poison;
 use jotra_core::events::bus::{EventBus, JotraEvent};
+use jotra_core::hash::Sha256Digest;
+use jotra_core::notes::containment::lookup;
 use jotra_core::notes::guard::DiskState;
 use jotra_core::notes::identity::{classify_delete, DeleteVerdict, FileIdentity};
 use jotra_core::notes::Writer;
@@ -41,6 +43,7 @@ use jotra_core::watcher::change_event::{modification_is_news, ExternalChange};
 use jotra_core::watcher::ignore::{SuppressDecision, DEFAULT_IGNORE_TTL};
 use jotra_core::watcher::pending::{hold_window, HeldRemoval, HoldAnswer, PendingRemovals};
 use jotra_core::watcher::sighting::{LastSeen, DEFAULT_SIGHTING_TTL};
+use jotra_core::workspace::is_thrown_away;
 use jotra_storage::paths::file_name_only;
 use notify::{Config as NotifyConfig, RecursiveMode, Watcher};
 use notify_debouncer_mini::{
@@ -49,13 +52,17 @@ use notify_debouncer_mini::{
 };
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
+use std::ops::{Deref, DerefMut};
+use std::panic::Location;
 use std::path::{Path, PathBuf};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 use tracing::{error, info, warn};
 
 use super::handler::{ignore_key_path, IgnoreSet};
-use super::moves::{FileTracking, MoveOutcome};
+use super::moves::{FileTracking, MoveOutcome, NoteFiles};
+use super::poll::with_listing_of;
+use super::spelling::{is_below, is_same_path};
 
 /// The debounce window both backends coalesce into, matching every other
 /// watcher in the app.
@@ -95,10 +102,13 @@ pub enum WatchOutcome {
     Watching(WatcherKind),
     /// Nothing was added: the notes watcher already covers this folder.
     AlreadyCovered,
+    /// Another caller is having the folder watched, this file with it.
+    Underway,
     /// The note has no file to follow yet.
     NoFile,
-    /// Neither backend would watch the folder. The tab still works; it just
-    /// will not hear about a change until something asks the file directly.
+    /// Nothing watches the folder: neither backend would, or the last tab in it
+    /// closed first. A tab still open there works; it just will not hear about
+    /// a change until something asks the file directly.
     Unwatchable,
 }
 
@@ -109,11 +119,14 @@ pub enum WatchOutcome {
 /// filesystem under it, which a test machine cannot be made to have. A test
 /// injects a backend that refuses and asserts which one was selected, rather
 /// than asserting that polling works.
-pub trait DirWatcher: Send {
+///
+/// Callers ask at the same time, each about a folder of its own, and one of
+/// those can be on a disk that is slow to answer.
+pub trait DirWatcher: Send + Sync {
     /// Starts reporting changes to files directly inside `dir`.
-    fn watch_dir(&mut self, dir: &Path) -> Result<(), String>;
+    fn watch_dir(&self, dir: &Path) -> Result<(), String>;
     /// Stops reporting them.
-    fn unwatch_dir(&mut self, dir: &Path) -> Result<(), String>;
+    fn unwatch_dir(&self, dir: &Path) -> Result<(), String>;
 }
 
 /// A debouncer seen as a folder watcher.
@@ -121,26 +134,46 @@ pub trait DirWatcher: Send {
 /// Non-recursive: the folder holding an open file is the unit, and a recursive
 /// watch on, say, a home directory or a repository with a `node_modules` in it
 /// would report a flood nothing here can use.
+///
+/// One folder at a time reaches the debouncer's watcher, so a watcher that
+/// lists a folder to watch it is given the listing: one that takes its time
+/// then keeps no other folder waiting.
 struct DebouncedDirs<W: Watcher> {
-    debouncer: notify_debouncer_mini::Debouncer<W>,
+    debouncer: Mutex<notify_debouncer_mini::Debouncer<W>>,
+}
+
+impl<W: Watcher> DebouncedDirs<W> {
+    fn new(debouncer: notify_debouncer_mini::Debouncer<W>) -> Self {
+        Self {
+            debouncer: Mutex::new(debouncer),
+        }
+    }
+
+    fn ask(
+        &self,
+        question: impl FnOnce(&mut dyn Watcher) -> notify::Result<()>,
+    ) -> Result<(), String> {
+        let mut debouncer = recover_poison(self.debouncer.lock(), "watcher::open_files::backend");
+        question(debouncer.watcher()).map_err(|e| e.to_string())
+    }
 }
 
 impl<W: Watcher> DirWatcher for DebouncedDirs<W>
 where
     notify_debouncer_mini::Debouncer<W>: Send,
 {
-    fn watch_dir(&mut self, dir: &Path) -> Result<(), String> {
-        self.debouncer
-            .watcher()
-            .watch(dir, RecursiveMode::NonRecursive)
-            .map_err(|e| e.to_string())
+    fn watch_dir(&self, dir: &Path) -> Result<(), String> {
+        let watch = || self.ask(|watcher| watcher.watch(dir, RecursiveMode::NonRecursive));
+        match W::kind() {
+            notify::WatcherKind::Fsevent | notify::WatcherKind::PollWatcher => {
+                with_listing_of(dir, watch)
+            }
+            _ => watch(),
+        }
     }
 
-    fn unwatch_dir(&mut self, dir: &Path) -> Result<(), String> {
-        self.debouncer
-            .watcher()
-            .unwatch(dir)
-            .map_err(|e| e.to_string())
+    fn unwatch_dir(&self, dir: &Path) -> Result<(), String> {
+        self.ask(|watcher| watcher.unwatch(dir))
     }
 }
 
@@ -156,10 +189,21 @@ where
 enum Coverage {
     /// This registry armed a backend for the folder and has to release it.
     Own(WatcherKind),
+    /// One caller is asking the backends to take the folder or to let it go,
+    /// and nobody else asks them about it until that caller is done
+    /// ([`OpenFileRegistry::settle`]).
+    Settling,
     /// Inside the notes tree, which `start_notes_watcher` already reports
     /// recursively. Recorded for the lookup and never armed: a second watch
     /// would report every change in it twice.
     NotesWatcher,
+    /// Watched by nothing yet: a tab has just opened in it, or it was in the
+    /// notes tree until Jotra used another folder.
+    Unwatched {
+        /// Whether somebody is about to have it watched: the tab that opened in
+        /// it, or whoever [`OpenFileRegistry::take_left_dirs`] gave it to.
+        is_taken: bool,
+    },
 }
 
 /// One folder and the open notes whose files live in it.
@@ -181,11 +225,146 @@ struct WatchedDir {
 pub struct OpenFileRegistry {
     native: Box<dyn DirWatcher>,
     poll: Box<dyn DirWatcher>,
+    record: Mutex<Record>,
+}
+
+/// What [`OpenFileRegistry`] holds about the open files.
+struct Record {
     notes_root: PathBuf,
     dirs: HashMap<PathBuf, WatchedDir>,
     /// Note id to the folder holding its file, so releasing a note does not
     /// need the path the open used.
     homes: HashMap<String, PathBuf>,
+}
+
+/// The record, held by this thread.
+///
+/// Every opening and closing tab waits for it, so nothing on the thread asks
+/// the disk before this is dropped, and a backend, which reads the folder it is
+/// given, is asked nothing either ([`lookup::SharedHold`], ADR-047 rule 3).
+struct HeldRecord<'a> {
+    record: MutexGuard<'a, Record>,
+    _held: lookup::SharedHold,
+}
+
+impl Deref for HeldRecord<'_> {
+    type Target = Record;
+
+    fn deref(&self) -> &Record {
+        &self.record
+    }
+}
+
+impl DerefMut for HeldRecord<'_> {
+    fn deref_mut(&mut self) -> &mut Record {
+        &mut self.record
+    }
+}
+
+/// What the caller settling a folder has had from the backends.
+#[derive(Debug, Clone, Copy)]
+enum Had {
+    /// None of them has the folder.
+    Nothing,
+    /// This one has it.
+    Watch(WatcherKind),
+    /// None of them will have it.
+    Refusal,
+}
+
+/// What is left to do to settle a folder.
+#[derive(Debug, Clone, Copy)]
+enum Next {
+    /// Nothing, and this came of it.
+    Done(WatchOutcome),
+    /// Have it watched.
+    Arm,
+    /// Have this backend let it go.
+    Release(WatcherKind),
+}
+
+impl Record {
+    /// Records note `note_id` as open on `file`, which is in `dir`.
+    fn put_in(&mut self, note_id: &str, dir: &Path, file: &Path) {
+        self.dirs
+            .entry(dir.to_path_buf())
+            .or_insert_with(|| WatchedDir {
+                coverage: Coverage::Unwatched { is_taken: true },
+                notes: HashMap::new(),
+            })
+            .notes
+            .insert(note_id.to_string(), file.to_path_buf());
+        self.homes.insert(note_id.to_string(), dir.to_path_buf());
+    }
+
+    /// Takes note `note_id` out of the folder it is in, and names that folder
+    /// when nothing is left open in it.
+    fn take_out(&mut self, note_id: &str) -> Option<PathBuf> {
+        let dir = self.homes.remove(note_id)?;
+        let watched = self.dirs.get_mut(&dir)?;
+        watched.notes.remove(note_id);
+        watched.notes.is_empty().then_some(dir)
+    }
+
+    /// Drops `dir`, and with it where the notes in it are.
+    fn forget(&mut self, dir: &Path) {
+        let Some(watched) = self.dirs.remove(dir) else {
+            return;
+        };
+        for note_id in watched.notes.keys() {
+            self.homes.remove(note_id);
+        }
+    }
+
+    /// Gives the caller `dir` to settle, with what the backends have of it, or
+    /// says what came of it where another caller is at it or nobody is open in
+    /// it any more.
+    fn claim(&mut self, dir: &Path) -> Result<Had, WatchOutcome> {
+        let Some(watched) = self.dirs.get_mut(dir) else {
+            return Err(WatchOutcome::Unwatchable);
+        };
+        let had = match watched.coverage {
+            Coverage::Settling => return Err(WatchOutcome::Underway),
+            Coverage::Own(kind) => Had::Watch(kind),
+            Coverage::NotesWatcher | Coverage::Unwatched { .. } => Had::Nothing,
+        };
+        watched.coverage = Coverage::Settling;
+        Ok(had)
+    }
+
+    /// What the caller settling `dir` does next, having `had` this much from
+    /// the backends, and the end of its settling when that is nothing.
+    fn next(&mut self, dir: &Path, had: Had) -> Next {
+        let is_in_notes = dir.starts_with(&self.notes_root);
+        let Some(watched) = self.dirs.get_mut(dir) else {
+            return Next::Done(WatchOutcome::Unwatchable);
+        };
+        let is_open = !watched.notes.is_empty();
+        match had {
+            Had::Watch(kind) if is_open && !is_in_notes => {
+                watched.coverage = Coverage::Own(kind);
+                Next::Done(WatchOutcome::Watching(kind))
+            }
+            Had::Watch(kind) => Next::Release(kind),
+            Had::Nothing | Had::Refusal if is_open && is_in_notes => {
+                watched.coverage = Coverage::NotesWatcher;
+                Next::Done(WatchOutcome::AlreadyCovered)
+            }
+            Had::Nothing if is_open => Next::Arm,
+            // A folder nothing watches is not recorded as one that is. The
+            // notes in it are still open, they just get no events.
+            Had::Nothing | Had::Refusal => {
+                self.forget(dir);
+                Next::Done(WatchOutcome::Unwatchable)
+            }
+        }
+    }
+
+    /// The file note `note_id` is open on.
+    fn file_of(&self, note_id: &str) -> Option<&Path> {
+        let file = self.dirs.get(self.homes.get(note_id)?)?.notes.get(note_id);
+        file.map(PathBuf::as_path)
+    }
 }
 
 impl OpenFileRegistry {
@@ -195,73 +374,96 @@ impl OpenFileRegistry {
         Self {
             native,
             poll,
-            notes_root: ignore_key_path(notes_root),
-            dirs: HashMap::new(),
-            homes: HashMap::new(),
+            record: Mutex::new(Record {
+                notes_root: ignore_key_path(notes_root),
+                dirs: HashMap::new(),
+                homes: HashMap::new(),
+            }),
+        }
+    }
+
+    #[track_caller]
+    fn record(&self) -> HeldRecord<'_> {
+        HeldRecord {
+            record: recover_poison(self.record.lock(), "watcher::open_files::record"),
+            _held: lookup::SharedHold::taken_at(Location::caller()),
         }
     }
 
     /// Points the registry at a new notes folder, moving every folder that
     /// changed sides.
     ///
-    /// Both directions have to be handled. A folder that has just become part
-    /// of the notes tree must give up its own watch, or every change in it is
-    /// reported twice. A folder that has just left it has been relying on the
-    /// notes watcher, which no longer reaches it, so it needs a watch of its
-    /// own — without this, moving the notes folder left every tab in the old
-    /// one hearing nothing until it was closed and reopened.
-    pub fn set_notes_root(&mut self, notes_root: &Path) {
+    /// A folder that has just become part of the notes tree gives up its own
+    /// watch, or every change in it is reported twice. One that has just left
+    /// it was relying on the notes watcher, which no longer reaches it, and is
+    /// only marked here: watching it reads it, and a folder Jotra leaves can be
+    /// on a disk that no longer answers ([`Self::arm_left`]).
+    pub fn set_notes_root(&self, notes_root: &Path) {
         let root = ignore_key_path(notes_root);
-        if root == self.notes_root {
-            return;
-        }
-        self.notes_root = root;
-
-        let moved_in: Vec<PathBuf> = self
-            .dirs
-            .iter()
-            .filter(|(dir, watched)| {
-                matches!(watched.coverage, Coverage::Own(_)) && dir.starts_with(&self.notes_root)
-            })
-            .map(|(dir, _)| dir.clone())
-            .collect();
-        for dir in moved_in {
-            if let Some(watched) = self.dirs.get_mut(&dir) {
-                let Coverage::Own(kind) = watched.coverage else {
-                    continue;
-                };
-                watched.coverage = Coverage::NotesWatcher;
-                self.release_backend(kind, &dir);
+        let mut taken_over = Vec::new();
+        {
+            let mut record = self.record();
+            if root == record.notes_root {
+                return;
             }
-        }
-
-        let moved_out: Vec<PathBuf> = self
-            .dirs
-            .iter()
-            .filter(|(dir, watched)| {
-                watched.coverage == Coverage::NotesWatcher && !dir.starts_with(&self.notes_root)
-            })
-            .map(|(dir, _)| dir.clone())
-            .collect();
-        for dir in moved_out {
-            match self.arm(&dir) {
-                Some(kind) => {
-                    if let Some(watched) = self.dirs.get_mut(&dir) {
-                        watched.coverage = Coverage::Own(kind);
+            for (dir, watched) in &mut record.dirs {
+                let is_in_notes = dir.starts_with(&root);
+                match watched.coverage {
+                    Coverage::Own(_) if is_in_notes => taken_over.push(dir.clone()),
+                    Coverage::Unwatched { .. } if is_in_notes => {
+                        watched.coverage = Coverage::NotesWatcher;
                     }
-                }
-                None => {
-                    // Nothing will watch it. The notes are still open and
-                    // still resolvable by path, they just get no events, which
-                    // is what `Unwatchable` means everywhere else here.
-                    self.forget_dir(&dir);
+                    Coverage::NotesWatcher if !is_in_notes => {
+                        watched.coverage = Coverage::Unwatched { is_taken: false };
+                    }
+                    // Whoever is settling a folder reads the root again.
+                    Coverage::Own(_)
+                    | Coverage::Settling
+                    | Coverage::NotesWatcher
+                    | Coverage::Unwatched { .. } => {}
                 }
             }
+            record.notes_root = root;
+        }
+        for dir in taken_over {
+            self.settle(&dir);
         }
     }
 
+    /// The folders that left the notes tree and are not watched yet.
+    ///
+    /// Each is given out once. Whoever takes one asks the disk about it, and on
+    /// a disk that no longer answers that keeps the one thread, not the next
+    /// one to ask for the folders left since.
+    pub fn take_left_dirs(&self) -> Vec<PathBuf> {
+        let mut left = Vec::new();
+        for (dir, watched) in &mut self.record().dirs {
+            if watched.coverage == (Coverage::Unwatched { is_taken: false }) {
+                watched.coverage = Coverage::Unwatched { is_taken: true };
+                left.push(dir.clone());
+            }
+        }
+        left
+    }
+
+    /// Watches `dir`, when it is a folder that left the notes tree, and answers
+    /// whether it is watched from here on.
+    ///
+    /// A folder nothing will watch is forgotten. The notes in it are still
+    /// open, they just get no events, which is what
+    /// [`WatchOutcome::Unwatchable`] means everywhere else here.
+    pub fn arm_left(&self, dir: &Path) -> bool {
+        let is_left = self
+            .record()
+            .dirs
+            .get(dir)
+            .is_some_and(|watched| matches!(watched.coverage, Coverage::Unwatched { .. }));
+        is_left && matches!(self.settle(dir), WatchOutcome::Watching(_))
+    }
+
     /// Records the folder `file` lives in as `note_id`'s home, watching it if
-    /// nothing else already does.
+    /// nothing else already does. `file` is a path [`ignore_key_path`] has
+    /// resolved.
     ///
     /// Asking again for a note already counted is a no-op, so the open path
     /// can call this without knowing whether the tab is new. Asking with a
@@ -269,63 +471,81 @@ impl OpenFileRegistry {
     /// path moved used to stay counted in the folder it left, holding that
     /// watch open for the life of the process and still answering to its old
     /// path.
-    pub fn watch_parent_of(&mut self, note_id: &str, file: &Path) -> WatchOutcome {
-        let file = ignore_key_path(file);
-        let Some(dir) = file.parent().map(Path::to_path_buf) else {
+    pub fn watch_parent_of(&self, note_id: &str, file: &Path) -> WatchOutcome {
+        let Some(dir) = file.parent() else {
             return WatchOutcome::NoFile;
         };
-        if self.homes.get(note_id).is_some_and(|home| home != &dir) {
-            self.unwatch_parent_of(note_id);
-        }
-
-        if let Some(existing) = self.dirs.get_mut(&dir) {
-            existing.notes.insert(note_id.to_string(), file);
-            let coverage = existing.coverage;
-            self.homes.insert(note_id.to_string(), dir);
-            return match coverage {
-                Coverage::Own(kind) => WatchOutcome::Watching(kind),
-                Coverage::NotesWatcher => WatchOutcome::AlreadyCovered,
-            };
-        }
-
-        let (coverage, outcome) = if dir.starts_with(&self.notes_root) {
-            (Coverage::NotesWatcher, WatchOutcome::AlreadyCovered)
-        } else {
-            match self.arm(&dir) {
-                Some(kind) => (Coverage::Own(kind), WatchOutcome::Watching(kind)),
-                None => return WatchOutcome::Unwatchable,
-            }
+        let left = {
+            let mut record = self.record();
+            let moves = record.homes.get(note_id).is_some_and(|home| home != dir);
+            let left = moves.then(|| record.take_out(note_id)).flatten();
+            record.put_in(note_id, dir, file);
+            left
         };
-
-        let mut notes = HashMap::new();
-        notes.insert(note_id.to_string(), file);
-        self.dirs
-            .insert(dir.clone(), WatchedDir { coverage, notes });
-        self.homes.insert(note_id.to_string(), dir);
-        outcome
+        if let Some(left) = left {
+            self.settle(&left);
+        }
+        self.settle(dir)
     }
 
     /// Releases whatever `note_id` was holding. The folder's watch goes when
     /// the last note in it does.
-    pub fn unwatch_parent_of(&mut self, note_id: &str) {
-        let Some(dir) = self.homes.remove(note_id) else {
-            return;
-        };
-        let Some(watched) = self.dirs.get_mut(&dir) else {
-            return;
-        };
-        watched.notes.remove(note_id);
-        if !watched.notes.is_empty() {
-            return;
+    pub fn unwatch_parent_of(&self, note_id: &str) {
+        let left = self.record().take_out(note_id);
+        if let Some(left) = left {
+            self.settle(&left);
         }
-        self.forget_dir(&dir);
+    }
+
+    /// Brings the backends in line with what the record asks of `dir`: watched
+    /// by one of them while a tab is open in it outside the notes tree, and let
+    /// go otherwise.
+    ///
+    /// A backend takes as long to answer as the folder's disk does, so it is
+    /// asked with the record let go, and the record can ask for the opposite by
+    /// the time it answers: the last tab in the folder closed, another one
+    /// opened, the notes folder moved. So the record is read again after every
+    /// answer. One caller at a time does this for a folder; the others leave it
+    /// the change they made to the record, which is what keeps a folder from
+    /// being watched twice, or let go just after somebody else had it watched.
+    fn settle(&self, dir: &Path) -> WatchOutcome {
+        let mut next = {
+            let mut record = self.record();
+            match record.claim(dir) {
+                Ok(had) => record.next(dir, had),
+                Err(outcome) => return outcome,
+            }
+        };
+        loop {
+            let had = match next {
+                Next::Done(outcome) => return outcome,
+                Next::Arm => self.arm(dir).map_or(Had::Refusal, Had::Watch),
+                Next::Release(kind) => {
+                    self.release(kind, dir);
+                    Had::Nothing
+                }
+            };
+            next = self.record().next(dir, had);
+        }
     }
 
     /// Takes `dir` on whichever backend will have it, native first.
     ///
     /// `None` when neither will: the tab still works, it just hears nothing
     /// until something asks the file directly.
-    fn arm(&mut self, dir: &Path) -> Option<WatcherKind> {
+    fn arm(&self, dir: &Path) -> Option<WatcherKind> {
+        // Asked before a backend is, since each has one folder at a time: a
+        // disk that does not answer keeps this caller and no backend. A folder
+        // that cannot be looked up cannot be watched either, and a backend
+        // would wait for the same disk again.
+        if let Err(error) = lookup::metadata(dir) {
+            info!(
+                dir = %file_name_only(&dir.to_string_lossy()),
+                %error,
+                "folder cannot be looked up, so it is not watched"
+            );
+            return None;
+        }
         match self.native.watch_dir(dir) {
             Ok(()) => Some(WatcherKind::Native),
             Err(native_error) => match self.poll.watch_dir(dir) {
@@ -350,25 +570,15 @@ impl OpenFileRegistry {
         }
     }
 
-    /// Drops `dir` from the registry, releasing its watch if it had one.
-    fn forget_dir(&mut self, dir: &Path) {
-        let Some(watched) = self.dirs.remove(dir) else {
-            return;
-        };
-        if let Coverage::Own(kind) = watched.coverage {
-            self.release_backend(kind, dir);
-        }
-    }
-
     /// Hands the release to the backend that took the folder.
-    fn release_backend(&mut self, kind: WatcherKind, dir: &Path) {
-        let backend: &mut Box<dyn DirWatcher> = match kind {
-            WatcherKind::Native => &mut self.native,
-            WatcherKind::Poll => &mut self.poll,
+    fn release(&self, kind: WatcherKind, dir: &Path) {
+        let backend = match kind {
+            WatcherKind::Native => &self.native,
+            WatcherKind::Poll => &self.poll,
         };
         if let Err(e) = backend.unwatch_dir(dir) {
             // The folder being gone is the ordinary way this fails, and the
-            // registry has already forgotten it either way.
+            // registry has done with it either way.
             info!(
                 dir = %file_name_only(&dir.to_string_lossy()),
                 error = %e,
@@ -382,52 +592,146 @@ impl OpenFileRegistry {
     /// Per folder rather than per watcher: the fallback is chosen one folder
     /// at a time, so there is no single answer for the process. `None` for a
     /// folder inside the notes tree, which is recorded here but watched by
-    /// [`super::handler::start_notes_watcher`].
+    /// [`super::handler::start_notes_watcher`], and for one that left it and is
+    /// not watched yet.
     pub fn kind(&self, dir: &Path) -> Option<WatcherKind> {
-        match self.dirs.get(&ignore_key_path(dir))?.coverage {
+        let dir = ignore_key_path(dir);
+        match self.record().dirs.get(&dir)?.coverage {
             Coverage::Own(kind) => Some(kind),
-            Coverage::NotesWatcher => None,
+            Coverage::Settling | Coverage::NotesWatcher | Coverage::Unwatched { .. } => None,
         }
     }
 
-    /// The note `path` is open as, if any.
+    /// The note open on `path`, a path [`ignore_key_path`] has resolved.
     ///
     /// This is also the whole filter on the event stream: a folder reports
     /// every file in it, and only the files that are open notes get past here.
     /// The temp file beside every atomic write, an editor's swap file, a sync
     /// client's in-flight copy — none of them is an open note, so none of them
     /// reaches the ignore set or the event bus.
-    pub fn note_at(&self, path: &Path) -> Option<String> {
-        let path = ignore_key_path(path);
+    ///
+    /// A rename that changes only the case of a name leaves the note recorded
+    /// under the old spelling, so where the platform keeps the two as one file
+    /// a recorded path that leads to `path` is that file. One that does not is
+    /// another file, on a volume that keeps both names.
+    fn open_at(&self, path: &Path) -> Option<String> {
         let dir = path.parent()?;
-        let watched = self.dirs.get(dir)?;
-        watched
-            .notes
-            .iter()
-            .find(|(_, file)| *file == &path)
-            .map(|(id, _)| id.clone())
+        let spelled_alike: Vec<OpenNote> = {
+            let record = self.record();
+            let exact = record
+                .dirs
+                .get(dir)
+                .and_then(|watched| watched.notes.iter().find(|(_, file)| *file == path));
+            if let Some((id, _)) = exact {
+                return Some(id.clone());
+            }
+            record
+                .dirs
+                .iter()
+                .filter(|(held, _)| is_same_path(held, dir))
+                .flat_map(|(_, watched)| &watched.notes)
+                .filter(|(_, file)| is_same_path(file, path))
+                .map(|(id, file)| OpenNote::new(id, file))
+                .collect()
+        };
+        // Whether two spellings are one file is the disk's to say.
+        spelled_alike
+            .into_iter()
+            .find(|note| is_respelled(&note.file, path))
+            .map(|note| note.id)
     }
 
-    /// The files open in the folders `covered` accepts.
-    fn files(&self, covered: impl Fn(Coverage) -> bool) -> Vec<PathBuf> {
-        self.dirs
+    /// Runs `act` while note `note_id` is open on one of `paths`, compared as
+    /// [`Self::open_at`] compares them, and answers what it did. The note goes
+    /// to no other file meanwhile, and `act` asks nothing of the disk.
+    ///
+    /// `false`, with nothing run, for a tab that closed and for one that was
+    /// taken to another file.
+    pub fn while_open_at(
+        &self,
+        note_id: &str,
+        paths: &[&Path],
+        act: impl FnOnce() -> bool,
+    ) -> bool {
+        // The file the disk was asked about: one of `paths`, spelled otherwise.
+        let mut respelled: Option<PathBuf> = None;
+        loop {
+            let file = {
+                let record = self.record();
+                let Some(file) = record.file_of(note_id) else {
+                    return false;
+                };
+                if paths.contains(&file) || respelled.as_deref() == Some(file) {
+                    return act();
+                }
+                file.to_path_buf()
+            };
+            if !paths.iter().any(|path| is_respelled(&file, path)) {
+                return false;
+            }
+            respelled = Some(file);
+        }
+    }
+
+    /// The open notes `is_wanted` accepts, by who reports their folder and the
+    /// file they are open on.
+    fn notes(&self, is_wanted: impl Fn(Coverage, &Path) -> bool) -> Vec<OpenNote> {
+        self.record()
+            .dirs
             .values()
-            .filter(|watched| covered(watched.coverage))
-            .flat_map(|watched| watched.notes.values().cloned())
+            .flat_map(|watched| watched.notes.iter().map(|note| (watched.coverage, note)))
+            .filter(|(coverage, (_, file))| is_wanted(*coverage, file))
+            .map(|(_, (id, file))| OpenNote::new(id, file))
             .collect()
     }
 
     /// Every folder this registry has armed a backend for.
     ///
     /// Folders inside the notes tree are recorded but not armed, so they are
-    /// not here; [`Self::note_at`] answers for them all the same.
+    /// not here; [`OpenNotes::note_at`] answers for them all the same.
     pub fn watched_dirs(&self) -> Vec<PathBuf> {
-        self.dirs
+        self.record()
+            .dirs
             .iter()
             .filter(|(_, watched)| matches!(watched.coverage, Coverage::Own(_)))
             .map(|(dir, _)| dir.clone())
             .collect()
     }
+}
+
+/// An open note and the path its tab holds its file by.
+///
+/// The path is the one that was resolved when the tab took the file, so after
+/// a rename that changed only the case of a name it is the old spelling.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpenNote {
+    pub id: String,
+    pub file: PathBuf,
+}
+
+impl OpenNote {
+    fn new(id: &str, file: &Path) -> Self {
+        Self {
+            id: id.to_string(),
+            file: file.to_path_buf(),
+        }
+    }
+}
+
+/// Whether a delivered `path` says something about the file recorded at `file`
+/// without being that path: the file is somewhere below it, its name changed
+/// only in case and `path` is how it is spelled now, or it is gone and `path` is
+/// its name as another program typed it.
+fn is_reached_by(file: &Path, path: &Path) -> bool {
+    is_below(path, file)
+        || is_respelled(file, path)
+        || (file != path && is_same_path(file, path) && is_gone(file))
+}
+
+/// Whether the file recorded at `file` is at `path` now, under a name that
+/// changed only in case.
+fn is_respelled(file: &Path, path: &Path) -> bool {
+    file != path && is_same_path(file, path) && ignore_key_path(file) == path
 }
 
 /// Which note a path is open as.
@@ -441,15 +745,51 @@ pub trait OpenNotes: Send + Sync {
     fn note_at(&self, path: &Path) -> Option<String>;
     /// Every open file, resolved by [`ignore_key_path`].
     fn open_files(&self) -> Vec<PathBuf>;
+
+    /// The notes a delivered `path`, resolved by [`ignore_key_path`], says
+    /// something about without being the path their tabs hold: the ones whose
+    /// files are below it, one whose file is at it under a name that changed
+    /// only in case, and one whose file is gone and had that name in another
+    /// spelling.
+    fn notes_reached_by(&self, path: &Path) -> Vec<OpenNote> {
+        self.open_files()
+            .into_iter()
+            .filter(|file| is_reached_by(file, path))
+            .filter_map(|file| self.note_at(&file).map(|id| OpenNote { id, file }))
+            .collect()
+    }
+
+    /// The encoding note `note_id`'s tab reads its file in now that the file
+    /// holds `bytes` (ADR-049). `None` for a tab that shows a view of its file,
+    /// and from a lookup that knows paths alone.
+    fn encoding_of(&self, _note_id: &str, _bytes: &[u8]) -> Option<TextEncoding> {
+        None
+    }
+
+    /// Hears that a write left note `note_id`'s file holding `bytes`, in
+    /// `encoding`.
+    fn wrote(&self, _note_id: &str, _bytes: &[u8], _encoding: TextEncoding) {}
 }
 
-impl OpenNotes for Arc<Mutex<OpenFileRegistry>> {
+impl OpenNotes for OpenFileRegistry {
     fn note_at(&self, path: &Path) -> Option<String> {
-        recover_poison(self.lock(), "watcher::open_files::OpenNotes::note_at").note_at(path)
+        self.open_at(&ignore_key_path(path))
     }
 
     fn open_files(&self) -> Vec<PathBuf> {
-        recover_poison(self.lock(), "watcher::open_files::OpenNotes::open_files").files(|_| true)
+        self.notes(|_, _| true)
+            .into_iter()
+            .map(|note| note.file)
+            .collect()
+    }
+
+    /// In the order of their paths.
+    fn notes_reached_by(&self, path: &Path) -> Vec<OpenNote> {
+        let mut reached = self.notes(|_, file| is_below(path, file) || is_same_path(file, path));
+        // Whether two spellings are one file is the disk's to say.
+        reached.retain(|note| is_reached_by(&note.file, path));
+        reached.sort_by(|left, right| left.file.cmp(&right.file));
+        reached
     }
 }
 
@@ -472,25 +812,50 @@ impl OpenNotes for NoOpenNotes {
 /// Held by `AppState` so the watcher lives as long as the application.
 /// Dropping it drops the registry, which drops both debouncers, which closes
 /// the channel and ends the handler thread.
+#[derive(Clone)]
 pub struct OpenFileWatcher {
-    registry: Arc<Mutex<OpenFileRegistry>>,
+    registry: Arc<OpenFileRegistry>,
+    /// The handler thread's channel, which the debouncers report into as well.
+    /// `None` with no thread behind the registry.
+    deliveries: Option<mpsc::Sender<DebounceEventResult>>,
 }
 
 impl OpenFileWatcher {
     /// A watcher over `registry` with no thread behind it, so a test holding an
     /// [`OpenFileDeliveries`] over the same registry decides what is delivered.
-    pub fn over(registry: Arc<Mutex<OpenFileRegistry>>) -> Self {
-        Self { registry }
+    pub fn over(registry: Arc<OpenFileRegistry>) -> Self {
+        Self {
+            registry,
+            deliveries: None,
+        }
+    }
+
+    /// Watches every folder that left the notes tree and still has a tab open
+    /// in it ([`OpenFileRegistry::set_notes_root`]), then has the open files
+    /// looked at once: what changed there before the watch was reported by
+    /// nothing.
+    ///
+    /// A folder on a disk that no longer answers keeps the calling thread and
+    /// nothing else waiting.
+    pub fn watch_left(&self) {
+        let mut is_any_armed = false;
+        for dir in self.registry.take_left_dirs() {
+            is_any_armed |= self.registry.arm_left(&dir);
+        }
+        if let Some(deliveries) = self.deliveries.as_ref().filter(|_| is_any_armed) {
+            // No thread is left to look when this fails, which is the app going.
+            let _ = deliveries.send(Ok(DebouncedEventBatch::Rescan));
+        }
     }
 
     /// The registry, for the open and close paths to add to and take from.
-    pub fn registry(&self) -> &Arc<Mutex<OpenFileRegistry>> {
+    pub fn registry(&self) -> &Arc<OpenFileRegistry> {
         &self.registry
     }
 
     /// The same registry seen as a lookup, for the notes watcher to route by.
     pub fn open_notes(&self) -> Arc<dyn OpenNotes> {
-        Arc::new(self.registry.clone())
+        self.registry.clone()
     }
 }
 
@@ -521,14 +886,14 @@ pub fn start_open_file_watcher(
             DebounceConfig::default()
                 .with_timeout(DEBOUNCE_WINDOW)
                 .with_notify_config(NotifyConfig::default().with_poll_interval(POLL_INTERVAL)),
-            tx,
+            tx.clone(),
         )?;
 
-    let registry = Arc::new(Mutex::new(OpenFileRegistry::new(
-        Box::new(DebouncedDirs { debouncer: native }),
-        Box::new(DebouncedDirs { debouncer: poll }),
+    let registry = Arc::new(OpenFileRegistry::new(
+        Box::new(DebouncedDirs::new(native)),
+        Box::new(DebouncedDirs::new(poll)),
         notes_root,
-    )));
+    ));
 
     let mut deliveries = OpenFileDeliveries::new(registry.clone(), ignore_set, tracking);
     std::thread::spawn(move || {
@@ -567,14 +932,17 @@ pub fn start_open_file_watcher(
     });
 
     info!("open file watcher started");
-    Ok(OpenFileWatcher { registry })
+    Ok(OpenFileWatcher {
+        registry,
+        deliveries: Some(tx),
+    })
 }
 
 /// What the open-file watcher's thread holds between deliveries, and what it
 /// makes of each one: the thread feeds it what the debouncer delivers and the
 /// moment a held removal comes due, and a test feeds it the same by hand.
 pub struct OpenFileDeliveries {
-    registry: Arc<Mutex<OpenFileRegistry>>,
+    registry: Arc<OpenFileRegistry>,
     ignore_set: IgnoreSet,
     tracking: FileTracking,
     /// Across deliveries: a change delivered twice arrives in a later batch
@@ -588,7 +956,7 @@ pub struct OpenFileDeliveries {
 
 impl OpenFileDeliveries {
     pub fn new(
-        registry: Arc<Mutex<OpenFileRegistry>>,
+        registry: Arc<OpenFileRegistry>,
         ignore_set: IgnoreSet,
         tracking: FileTracking,
     ) -> Self {
@@ -612,22 +980,25 @@ impl OpenFileDeliveries {
 
     /// The removals no delivery answered by `now`.
     pub fn on_deadline(&mut self, now: Instant) -> Vec<JotraEvent> {
-        answer_held_removals(&mut self.pending.borrow_mut(), &[], &self.tracking, now)
+        answer_held_removals(&self.pending, &[], &self.tracking, &self.ignore_set, now)
             .into_iter()
             .map(|(_, event)| event)
             .collect()
     }
 
     /// What a platform that lost changes leaves to tell: every open file in a
-    /// folder this registry watches is looked at as if it had been named. The
-    /// notes watcher does the same for the folders it covers.
+    /// folder this registry watches is looked at as if it had been named, except
+    /// where its tab has read nothing yet. The notes watcher does the same for
+    /// the folders it covers.
     pub fn rescan(&mut self, now: Instant) -> Vec<JotraEvent> {
-        let events: Vec<DebouncedEvent> =
-            recover_poison(self.registry.lock(), "watcher::open_files::rescan")
-                .files(|coverage| matches!(coverage, Coverage::Own(_)))
-                .into_iter()
-                .map(|file| DebouncedEvent::new(file, DebouncedEventKind::Any))
-                .collect();
+        let open = self
+            .registry
+            .notes(|coverage, _| matches!(coverage, Coverage::Own(_)));
+        let events: Vec<DebouncedEvent> = open
+            .into_iter()
+            .filter(|note| is_worth_a_look(self.tracking.files.as_ref(), note))
+            .map(|note| DebouncedEvent::new(note.file, DebouncedEventKind::Any))
+            .collect();
         self.deliver(&events, now)
     }
 
@@ -645,6 +1016,31 @@ impl OpenFileDeliveries {
     }
 }
 
+/// Opens a delivery: the paths it names, the removals it answers, and the notes
+/// those answers have already spoken for.
+///
+/// Both watcher threads start a batch this way, and the ordering is the point
+/// (decision 14): what a removal this delivery answers becomes is all the batch
+/// says to that note, so its id goes into `told` before any of the delivery's
+/// own events are read. Written once because it was written twice, and the copy
+/// the tests did not reach was the one that could drift.
+pub fn open_delivery(
+    events: &[DebouncedEvent],
+    pending: &RefCell<PendingRemovals>,
+    tracking: &FileTracking,
+    ignore_set: &IgnoreSet,
+    now: Instant,
+) -> (Vec<PathBuf>, HashSet<String>, Vec<JotraEvent>) {
+    let batch: Vec<PathBuf> = events.iter().map(|event| event.path.clone()).collect();
+    let mut told: HashSet<String> = HashSet::new();
+    let mut answers: Vec<JotraEvent> = Vec::new();
+    for (note_id, event) in answer_held_removals(pending, &batch, tracking, ignore_set, now) {
+        told.insert(note_id);
+        answers.push(event);
+    }
+    (batch, told, answers)
+}
+
 /// Everything one delivery has to say to the tabs it names, in the order they
 /// are told.
 ///
@@ -657,35 +1053,11 @@ impl OpenFileDeliveries {
 ///
 /// `told` is also the per-window cap in its own right. The debouncer coalesces
 /// a window into one delivery, so a folder another program is churning through
-/// cannot cost more than one message per open tab however many times each file
-/// in it was written.
-/// Opens a delivery: the paths it names, the removals it answers, and the notes
-/// those answers have already spoken for.
-///
-/// Both watcher threads start a batch this way, and the ordering is the point
-/// (decision 14): a removal this delivery answers is that note's one message
-/// for the batch, so its id goes into `told` before any of the delivery's own
-/// events are read. Written once because it was written twice, and the copy
-/// the tests did not reach was the one that could drift.
-pub fn open_delivery(
-    events: &[DebouncedEvent],
-    pending: &RefCell<PendingRemovals>,
-    tracking: &FileTracking,
-    now: Instant,
-) -> (Vec<PathBuf>, HashSet<String>, Vec<JotraEvent>) {
-    let batch: Vec<PathBuf> = events.iter().map(|event| event.path.clone()).collect();
-    let mut told: HashSet<String> = HashSet::new();
-    let mut answers: Vec<JotraEvent> = Vec::new();
-    for (note_id, event) in answer_held_removals(&mut pending.borrow_mut(), &batch, tracking, now) {
-        told.insert(note_id);
-        answers.push(event);
-    }
-    (batch, told, answers)
-}
-
+/// cannot cost more than one look per open tab however many times each file in
+/// it was written.
 fn report_delivery(
     events: &[DebouncedEvent],
-    registry: &Mutex<OpenFileRegistry>,
+    registry: &OpenFileRegistry,
     ignore_set: &IgnoreSet,
     seen: &mut LastSeen,
     pending: &RefCell<PendingRemovals>,
@@ -694,35 +1066,167 @@ fn report_delivery(
 ) -> Vec<JotraEvent> {
     // A rename arrives as the old path leaving and the new one appearing in
     // the same window, so the batch is where a file that moved is found again.
-    let (batch, mut told, mut messages) = open_delivery(events, pending, tracking, now);
+    let (batch, mut told, mut messages) = open_delivery(events, pending, tracking, ignore_set, now);
+    let vanished = VanishedContext {
+        batch: &batch,
+        tracking,
+        hold: pending,
+    };
     for event in events {
-        let note_id = {
-            let registry = recover_poison(registry.lock(), "watcher::open_files::note_at");
-            registry.note_at(&event.path)
-        };
-        let Some(note_id) = note_id else {
+        let resolved = ignore_key_path(&event.path);
+        messages.extend(report_indirect_change(
+            &resolved, registry, ignore_set, &mut told, now, &vanished,
+        ));
+        let Some(note_id) = registry.open_at(&resolved) else {
             continue;
         };
         if !told.insert(note_id.clone()) {
             continue;
         }
-        if let Some(domain_event) = report_open_file_event(
+        let domain_event = report_open_file_event(
             &event.path,
             &note_id,
             ignore_set,
             seen,
             DEFAULT_IGNORE_TTL,
             now,
-            &VanishedContext {
-                batch: &batch,
-                tracking,
-                hold: pending,
-            },
-        ) {
-            messages.push(domain_event);
+            &vanished,
+        );
+        messages.extend(with_the_edit(domain_event, ignore_set, now, &vanished));
+    }
+    messages
+}
+
+/// What a tab is told of its file, and behind a move what the file holds where
+/// it is now.
+///
+/// A file can be renamed and edited in one delivery, which is one look at the
+/// tab, and Windows goes on naming the files of a renamed folder by the path the
+/// folder had: nothing else may say that the file changed.
+pub(super) fn with_the_edit(
+    told: Option<JotraEvent>,
+    ignore_set: &IgnoreSet,
+    now: Instant,
+    vanished: &VanishedContext<'_>,
+) -> impl Iterator<Item = JotraEvent> {
+    let edit = match &told {
+        Some(JotraEvent::BufferExternal {
+            buffer_id,
+            path,
+            change: ExternalChange::Moved,
+            new_path: Some(new_path),
+            ..
+        }) if new_path != path && is_news_unnamed(vanished.tracking.files.as_ref(), buffer_id) => {
+            classify_open_file_event(
+                Path::new(new_path),
+                buffer_id,
+                ignore_set,
+                DEFAULT_IGNORE_TTL,
+                now,
+                vanished,
+            )
+        }
+        _ => None,
+    };
+    told.into_iter().chain(edit)
+}
+
+/// Whether a file that is there, and that no delivery named, can be news to the
+/// tab it is open in.
+///
+/// A tab nobody has shown since the launch has read nothing of its file, and
+/// reads it when it is shown. Until then a report would be a claim about bytes
+/// nobody compared, and would take away what was allowed to the document the
+/// file holds. What such a tab does wait to hear is that its file is back.
+fn is_news_unnamed(files: &dyn NoteFiles, note_id: &str) -> bool {
+    files.has_read(note_id) || files.is_marked_removed(note_id)
+}
+
+/// Whether an open file has to be looked at when the platform lost changes and
+/// names none: one that is gone, and one that is there where that can be news.
+pub(super) fn is_worth_a_look(files: &dyn NoteFiles, note: &OpenNote) -> bool {
+    is_news_unnamed(files, &note.id) || is_gone(&note.file)
+}
+
+/// What a delivered path says to the tabs it does not name by their own path.
+///
+/// A folder that was renamed, moved, deleted or put back is reported by the
+/// folder's path and by nothing inside it, so every open file below a
+/// delivered path is looked at as if it had been named. Windows names a folder
+/// whenever an entry in it changes, so a file that is where it was is passed
+/// over for a tab that has read nothing of it yet. A rename that changes only
+/// the case of a name is reported under a spelling the tab does not hold yet:
+/// the tab moves to it first, and what the file holds is judged there, as it is
+/// after any other move. A file that went is reported by its name as the
+/// program that took it away typed it, which need not be how the tab holds it.
+///
+/// `path` is the delivered one as [`ignore_key_path`] resolves it. Shared by
+/// both watchers, and `told` is the delivery's record either way: a tab this
+/// speaks to hears nothing further from it. A file that is where it was and as
+/// it was leaves no mark there, so the delivery's own event for it is still
+/// read, and one that cannot be looked at, behind a folder closed to Jotra,
+/// says nothing.
+pub fn report_indirect_change(
+    path: &Path,
+    open_notes: &dyn OpenNotes,
+    ignore_set: &IgnoreSet,
+    told: &mut HashSet<String>,
+    now: Instant,
+    vanished: &VanishedContext<'_>,
+) -> Vec<JotraEvent> {
+    let files = vanished.tracking.files.as_ref();
+    let mut messages = Vec::new();
+    for OpenNote { id, file } in open_notes.notes_reached_by(path) {
+        if told.contains(&id) {
+            continue;
+        }
+        let spelled = ignore_key_path(&file);
+        let is_renamed = spelled != file && is_same_path(&spelled, &file);
+        if is_renamed && !is_gone(&spelled) {
+            let moved = announce_move(vanished.tracking, &id, &file, &spelled);
+            messages.extend(with_the_edit(moved, ignore_set, now, vanished));
+            told.insert(id);
+        } else if is_gone(&file) && !files.is_marked_removed(&id) {
+            let named = match is_below(path, &file) {
+                true => Named::ByItsFolder,
+                false => Named::ByItself,
+            };
+            let left = open_note_left(&id, &file, named, vanished);
+            messages.extend(with_the_edit(left, ignore_set, now, vanished));
+            told.insert(id);
+        } else if file.is_file() && is_news_unnamed(files, &id) {
+            if let Some(event) =
+                classify_open_file_event(&file, &id, ignore_set, DEFAULT_IGNORE_TTL, now, vanished)
+            {
+                messages.push(event);
+                told.insert(id);
+            }
         }
     }
     messages
+}
+
+/// The metadata of the file at `path`, or `None` when no file is there or it
+/// cannot be looked at. A folder of the name is no file.
+fn file_at(path: &Path) -> Option<std::fs::Metadata> {
+    std::fs::metadata(path).ok().filter(|m| m.is_file())
+}
+
+/// Whether no file is at `path`. One that cannot be looked at is not known to
+/// have gone.
+fn is_gone(path: &Path) -> bool {
+    match std::fs::metadata(path) {
+        Ok(metadata) => !metadata.is_file(),
+        Err(error) => is_absence(&error),
+    }
+}
+
+/// Whether `error` says that nothing is at the path asked about.
+pub(super) fn is_absence(error: &std::io::Error) -> bool {
+    matches!(
+        error.kind(),
+        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+    )
 }
 
 /// What one *delivered* event for an open note's file is worth telling its
@@ -767,6 +1271,9 @@ pub fn report_open_file_event(
 /// fingerprint used. A file whose bytes are not on this machine is reported
 /// without one and without being read: reading it would make the sync provider
 /// fetch it (ADR-028 §5).
+///
+/// A file at the path ends a removal this watcher was still holding for the
+/// note, whatever it turns out to hold.
 pub fn classify_open_file_event(
     path: &Path,
     note_id: &str,
@@ -778,19 +1285,56 @@ pub fn classify_open_file_event(
     // A path holding a directory holds no note, the same as a path holding
     // nothing. Dropping the event instead left the tab on a dead id, saving
     // into `Is a directory` rather than saying the file is gone.
-    let Some(metadata) = std::fs::metadata(path).ok().filter(|m| m.is_file()) else {
+    let Some(metadata) = file_at(path) else {
         return open_note_vanished(note_id, path, vanished);
     };
+    let was_held = vanished.hold.borrow_mut().forget(note_id).is_some();
+    let event = judge_file(
+        path,
+        &metadata,
+        note_id,
+        ignore_set,
+        ttl,
+        now,
+        vanished.tracking,
+    );
+    if was_held {
+        end_the_wait(note_id, path, vanished.tracking);
+    }
+    event
+}
 
+/// Ends the wait on a removal held for `note_id`, whose path has a file at it.
+///
+/// Nothing was deleted as far as the tab goes: the file that is there is the
+/// one it is on, and what it holds is told like any other change. Asked once
+/// that file has been judged, because a save the answer lets go writes over it,
+/// and with what the file is on record, which that save asks first.
+fn end_the_wait(note_id: &str, path: &Path, tracking: &FileTracking) {
+    tracking.files.note_file_returned(note_id, path);
+    tracking.holds.answer(note_id, HoldAnswer::Returned);
+}
+
+/// [`classify_open_file_event`] for the file that is at `path`, which
+/// `metadata` describes.
+fn judge_file(
+    path: &Path,
+    metadata: &std::fs::Metadata,
+    note_id: &str,
+    ignore_set: &IgnoreSet,
+    ttl: Duration,
+    now: Instant,
+    tracking: &FileTracking,
+) -> Option<JotraEvent> {
     // Size and modification time before any read: a file that still matches
     // what Jotra last read or wrote is that file, and a tab on a busy log would
     // otherwise read it whole on every event (TS-11). A file marked deleted
     // is one that came back, which is news whatever it holds.
-    let files = &vanished.tracking.files;
+    let files = tracking.files.as_ref();
     if !files.is_marked_removed(note_id)
-        && matches_last_look(files.last_disk_state(note_id).as_ref(), &metadata)
+        && matches_last_look(files.last_disk_state(note_id).as_ref(), metadata)
     {
-        return None;
+        return open_note_as_read(note_id, path, tracking);
     }
 
     let key = jotra_core::watcher::ignore::source_key(&ignore_key_path(path));
@@ -815,8 +1359,8 @@ pub fn classify_open_file_event(
         bytes
     };
 
-    let came_back = vanished.tracking.files.note_file_returned(note_id, path);
-    open_note_modification(note_id, path, current_bytes.as_deref(), came_back, vanished)
+    let came_back = files.note_file_returned(note_id, path);
+    open_note_modification(note_id, path, current_bytes.as_deref(), came_back, tracking)
 }
 
 /// The modification event for a tab, when there is one to send.
@@ -836,26 +1380,76 @@ fn open_note_modification(
     path: &Path,
     bytes: Option<&[u8]>,
     came_back: bool,
-    vanished: &VanishedContext<'_>,
+    tracking: &FileTracking,
 ) -> Option<JotraEvent> {
-    let last_read = vanished
-        .tracking
-        .files
-        .last_disk_state(note_id)
-        .map(|state| state.hash);
+    let files = tracking.files.as_ref();
+    let last_read = files.last_disk_state(note_id).map(|state| state.hash);
     let on_disk = bytes.map(jotra_core::hash::sha256_bytes);
     if !modification_is_news(last_read, on_disk, came_back) {
-        return None;
+        return open_note_as_read(note_id, path, tracking);
     }
-    vanished.tracking.files.note_file_changed(note_id);
-    let writer = bytes.and_then(|bytes| vanished.tracking.files.writer_of(path, bytes));
+    files.note_file_changed(note_id);
+    if let Some(read) = last_read {
+        tracking.told.record(note_id, read, on_disk);
+    }
+    let writer = bytes.and_then(|bytes| files.writer_of(path, bytes));
     Some(open_note_modified(
         note_id,
         path,
         bytes,
-        vanished.tracking.files.encoding_of(note_id),
+        encoding_to_read(files, note_id, bytes, on_disk),
         writer,
     ))
+}
+
+/// The report that ends a change `note_id`'s tab was told of, for a file that
+/// holds again what the tab last read or wrote, or `None` when the tab was told
+/// of none.
+///
+/// It is the report of a move from the path to itself: the file is where it
+/// was and the tab's text is still the text it holds. A tab asking about the
+/// change has nothing left to ask, and one that took it is measured against
+/// what it took. Nothing granted to the file lapses, since these are the bytes
+/// it was granted to.
+///
+/// The bytes are read only for a tab that is waiting to hear, and a file that
+/// turns out to hold something else is left to its next report.
+fn open_note_as_read(note_id: &str, path: &Path, tracking: &FileTracking) -> Option<JotraEvent> {
+    let read = tracking.files.last_disk_state(note_id)?.hash;
+    if !tracking.told.is_outstanding(note_id, read) {
+        return None;
+    }
+    let bytes = readable_bytes(path);
+    let holds_another_text = bytes
+        .as_deref()
+        .is_some_and(|bytes| jotra_core::hash::sha256_bytes(bytes) != read);
+    if holds_another_text || !tracking.told.take_back(note_id, read) {
+        return None;
+    }
+    Some(moved_event(
+        note_id,
+        path,
+        path,
+        bytes.as_deref(),
+        tracking.files.encoding_of(note_id),
+    ))
+}
+
+/// The encoding `note_id`'s tab reads `bytes` in, which is what the digest it
+/// is handed is taken over: the note's own for what Jotra last read or wrote,
+/// and the one that fits for anything another program left there
+/// ([`NoteFiles::encoding_since`]). `digest` is of those bytes.
+fn encoding_to_read(
+    files: &dyn NoteFiles,
+    note_id: &str,
+    bytes: Option<&[u8]>,
+    digest: Option<Sha256Digest>,
+) -> TextEncoding {
+    let last_read = files.last_disk_state(note_id).map(|state| state.hash);
+    match bytes {
+        Some(bytes) if digest != last_read => files.encoding_since(note_id, bytes),
+        _ => files.encoding_of(note_id),
+    }
 }
 
 /// The size past which the open-file watcher reports a change without
@@ -903,9 +1497,9 @@ fn readable_bytes(path: &Path) -> Option<Vec<u8>> {
 /// on which side of the notes folder its file happens to sit
 /// ([`super::handler::route_notes_change_to_open_tab`]).
 ///
-/// The digest is taken over the file's text in `encoding`, the note's own
-/// (ADR-049), since that is what the tab compares it with. `writer` is what
-/// left those bytes there, when the version store says so
+/// The digest is taken over the file's text in `encoding`, the one the tab
+/// reads those bytes in (ADR-049), since that is what it compares it with.
+/// `writer` is what left those bytes there, when the version store says so
 /// ([`super::moves::NoteFiles::writer_of`]).
 pub fn open_note_modified(
     note_id: &str,
@@ -936,16 +1530,41 @@ pub fn open_note_removed(note_id: &str, path: &Path) -> JotraEvent {
     }
 }
 
+/// The event telling `note_id`'s tab its file was moved onto the one another
+/// tab has open.
+///
+/// A removal, because that is what it is to this tab: the path it holds is
+/// empty and the file is the other tab's. `new_path` is the path that tab
+/// holds, so this one can be closed onto it.
+fn open_note_moved_onto(note_id: &str, from: &Path, open: &Path) -> JotraEvent {
+    JotraEvent::BufferExternal {
+        buffer_id: note_id.to_string(),
+        path: from.to_string_lossy().into_owned(),
+        change: ExternalChange::Removed,
+        new_path: Some(open.to_string_lossy().into_owned()),
+        disk_hash: None,
+        writer: None,
+    }
+}
+
 /// The event telling `note_id`'s tab its file is at `to` now.
 ///
 /// `path` is where the file was, so the tab can recognise the message as
 /// being about the file it is holding. The digest is the file's, read at its
 /// new home: a move changes no bytes, so this is what the tab already has, and
 /// carrying it is what lets the editor confirm that rather than assume it.
-pub fn open_note_moved(
+fn open_note_moved(files: &dyn NoteFiles, note_id: &str, from: &Path, to: &Path) -> JotraEvent {
+    let bytes = readable_bytes(to);
+    let digest = bytes.as_deref().map(jotra_core::hash::sha256_bytes);
+    let encoding = encoding_to_read(files, note_id, bytes.as_deref(), digest);
+    moved_event(note_id, from, to, bytes.as_deref(), encoding)
+}
+
+fn moved_event(
     note_id: &str,
     from: &Path,
     to: &Path,
+    bytes: Option<&[u8]>,
     encoding: TextEncoding,
 ) -> JotraEvent {
     JotraEvent::BufferExternal {
@@ -953,9 +1572,7 @@ pub fn open_note_moved(
         path: from.to_string_lossy().into_owned(),
         change: ExternalChange::Moved,
         new_path: Some(to.to_string_lossy().into_owned()),
-        disk_hash: readable_bytes(to)
-            .as_deref()
-            .map(|bytes| encoding.comparison_digest_hex(bytes)),
+        disk_hash: bytes.map(|bytes| encoding.comparison_digest_hex(bytes)),
         writer: None,
     }
 }
@@ -982,7 +1599,8 @@ pub struct VanishedContext<'a> {
 /// listing is the second, for a rename whose halves land in different windows,
 /// and it costs one metadata read per file in the folder. A folder past this
 /// many files is left to the batch alone rather than paying a full listing for
-/// each deletion in it.
+/// each deletion in it. It bounds as well the folders a file is looked for in
+/// once its own folder is gone.
 const MAX_FOLDER_CANDIDATES: usize = 4096;
 
 /// The paths that could be holding the file that left, and where each came
@@ -994,10 +1612,12 @@ const MAX_FOLDER_CANDIDATES: usize = 4096;
 pub struct Candidates {
     /// Paths this watcher's own window named. A rename arrives as the old
     /// path leaving and the new one appearing together, so this is where a
-    /// file that moved is ordinarily found.
+    /// file that moved is ordinarily found. For a file whose folder is gone,
+    /// its place in each folder the window named as well.
     pub batch: Vec<PathBuf>,
     /// The rest of the folder the file left, for a rename whose halves land in
-    /// different windows.
+    /// different windows. For a file whose folder is gone, its place in each
+    /// folder beside the one that went.
     pub folder: Vec<PathBuf>,
 }
 
@@ -1009,10 +1629,82 @@ impl Candidates {
     }
 }
 
+/// The folders above a file that are not there any more.
+///
+/// A folder that is renamed takes what is in it along, so the file is at the
+/// same place inside the folder's new name. Which of the missing folders it
+/// was that took the new name is not known, so the file's place is kept from
+/// each of them.
+struct MissingFolders<'a> {
+    /// The file's path from each missing folder, the nearest folder's first.
+    places: Vec<&'a Path>,
+    /// The nearest folder that is there, which held the highest missing one.
+    standing: Option<&'a Path>,
+}
+
+impl<'a> MissingFolders<'a> {
+    /// The missing folders above `path`, or `None` when the file's own folder
+    /// is there. A folder that cannot be looked at is not known to be missing.
+    fn above(path: &'a Path) -> Option<Self> {
+        let mut places = Vec::new();
+        for folder in path.ancestors().skip(1) {
+            if !is_missing_folder(folder) {
+                return (!places.is_empty()).then_some(Self {
+                    places,
+                    standing: Some(folder),
+                });
+            }
+            places.extend(path.strip_prefix(folder).ok());
+        }
+        (!places.is_empty()).then_some(Self {
+            places,
+            standing: None,
+        })
+    }
+
+    /// The file's place in each folder `batch` names.
+    fn in_the_batch(&self, batch: &[PathBuf]) -> Vec<PathBuf> {
+        batch
+            .iter()
+            .filter(|path| path.is_dir())
+            .flat_map(|folder| self.places.iter().map(move |place| folder.join(place)))
+            .take(MAX_FOLDER_CANDIDATES)
+            .collect()
+    }
+
+    /// The file's place in each folder beside the highest missing one. A link
+    /// to a folder is not that folder, and may lead back above it.
+    fn beside(&self) -> Vec<PathBuf> {
+        let Some((place, entries)) = self.places.last().zip(
+            self.standing
+                .and_then(|folder| std::fs::read_dir(folder).ok()),
+        ) else {
+            return Vec::new();
+        };
+        entries
+            .flatten()
+            .take(MAX_FOLDER_CANDIDATES)
+            .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+            .map(|entry| entry.path().join(place))
+            .collect()
+    }
+}
+
+/// Whether nothing at `folder` can hold a file.
+fn is_missing_folder(folder: &Path) -> bool {
+    match std::fs::metadata(folder) {
+        Ok(metadata) => !metadata.is_dir(),
+        Err(error) => is_absence(&error),
+    }
+}
+
 /// The paths that could be holding the file that left `path`.
 ///
 /// The batch first, then the folder the file left, and the file's own path is
-/// never a candidate for itself.
+/// never a candidate for itself. Where that folder is gone as well, it is what
+/// was renamed or moved: the platform names the folder and not the file, so
+/// the file is looked for at its place in every folder the batch names, and
+/// then in every folder beside the one that went.
 ///
 /// Within each of those the candidates are sorted lexically, so the same set
 /// of names answers the same way on any volume rather than in `read_dir`
@@ -1024,18 +1716,20 @@ impl Candidates {
 /// decides. Past `MAX_FOLDER_CANDIDATES` which names are in the set is the
 /// listing's answer.
 ///
-/// Every path this produces is one a watcher covers: the batch is one
-/// watcher's own window, and the folder is the one the file left, which is
-/// watched because a tab's file was in it. That invariant is what makes a
-/// match here safe to follow — the tab lands somewhere its changes still reach
-/// it. A candidate source that broke it would have to be checked against the
-/// watched folders before it could be believed (ADR-033 §12).
+/// A match is safe to follow wherever it is: a note that follows its file is
+/// watched in the folder it lands in
+/// ([`OpenFileRegistry::watch_parent_of`]), so its changes still reach the tab
+/// (ADR-033 §12). A trash is no such place ([`is_thrown_away`]): whoever put the
+/// file there deleted it, and a save there goes when the trash is emptied.
 pub fn candidates_for(path: &Path, batch: &[PathBuf], notes_root: Option<&Path>) -> Candidates {
     let mut seen: HashSet<PathBuf> = HashSet::new();
     let mut collect = |paths: &mut dyn Iterator<Item = PathBuf>| {
         let mut out: Vec<PathBuf> = Vec::new();
         for candidate in paths {
-            if candidate == path || !seen.insert(candidate.clone()) {
+            if candidate == path
+                || is_thrown_away(path, &candidate)
+                || !seen.insert(candidate.clone())
+            {
                 continue;
             }
             out.push(candidate);
@@ -1049,19 +1743,118 @@ pub fn candidates_for(path: &Path, batch: &[PathBuf], notes_root: Option<&Path>)
         });
         out
     };
-    let named = collect(&mut batch.iter().cloned());
-    let folder = collect(
-        &mut path
-            .parent()
-            .and_then(|dir| std::fs::read_dir(dir).ok())
-            .into_iter()
-            .flat_map(|entries| entries.flatten().take(MAX_FOLDER_CANDIDATES))
-            .map(|entry| entry.path()),
-    );
+    let Some(missing) = MissingFolders::above(path) else {
+        return Candidates {
+            batch: collect(&mut batch.iter().cloned()),
+            folder: collect(
+                &mut path
+                    .parent()
+                    .and_then(|dir| std::fs::read_dir(dir).ok())
+                    .into_iter()
+                    .flat_map(|entries| entries.flatten().take(MAX_FOLDER_CANDIDATES))
+                    .map(|entry| entry.path()),
+            ),
+        };
+    };
     Candidates {
-        batch: named,
-        folder,
+        batch: collect(&mut batch.iter().cloned().chain(missing.in_the_batch(batch))),
+        folder: collect(&mut missing.beside().into_iter()),
     }
+}
+
+/// What the filesystem calls each file that could be the one that left `path`,
+/// by the id on record, `before`.
+///
+/// An identity that cannot recognise its file anywhere else makes the verdict
+/// a foregone conclusion, so nothing is probed for it. On the volumes that
+/// produce one there is no id to read and a probe describes the file instead:
+/// one deletion in a folder of four thousand notes on a share would otherwise
+/// ask about every one of them over the network for an answer already known.
+fn probe_candidates(
+    path: &Path,
+    batch: &[PathBuf],
+    before: &FileIdentity,
+    tracking: &FileTracking,
+) -> Vec<(PathBuf, FileIdentity)> {
+    if !before.is_durable() {
+        return Vec::new();
+    }
+    candidates_for(path, batch, tracking.files.notes_root().as_deref())
+        .all()
+        .filter_map(|candidate| {
+            let identity = tracking.probe.identity_of(candidate)?;
+            Some((candidate.clone(), identity))
+        })
+        .collect()
+}
+
+/// Follows `note_id`'s file to where the rename of a folder above it took it,
+/// for a caller about to use the file at `path`.
+///
+/// Windows reports nothing when a folder being watched is itself renamed, and
+/// no platform reports a rename further up, so a tab whose folder is gone finds
+/// its file when it asks for it: at its place in a folder beside the one that
+/// went, by its id and nothing else (ADR-033 §12). A file gone from a folder
+/// that is still there is left to the watcher, which holds the removal for the
+/// other half of a rename, and a file found nowhere is left to what the caller
+/// makes of a path with nothing at it: the folder may be on a disk that went.
+///
+/// The row has moved when this answers, and the answer is what the tab has to
+/// be told. Asked with the store let go, which moving the row needs.
+pub fn follow_renamed_folder(
+    tracking: &FileTracking,
+    note_id: &str,
+    path: &Path,
+) -> Option<JotraEvent> {
+    if !path.parent().is_some_and(is_missing_folder) || tracking.files.is_marked_removed(note_id) {
+        return None;
+    }
+    let before = tracking.files.identity_of(note_id)?;
+    match classify_delete(&before, &probe_candidates(path, &[], &before, tracking)) {
+        DeleteVerdict::Moved(to) => announce_move(tracking, note_id, path, &to),
+        DeleteVerdict::Removed | DeleteVerdict::ExternalModification => None,
+    }
+}
+
+/// How a delivery named a file that is not at its path any more.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Named {
+    /// By the path the tab holds, or another spelling of it.
+    ByItself,
+    /// By a folder above it, which is all a platform reports of a folder that
+    /// went, whatever was in it.
+    ByItsFolder,
+}
+
+/// Whether what took the file's folder away took its volume with it: an
+/// ejected disk or a share that disconnected, with the file still on it.
+///
+/// Nothing above the folder is left, or what is left is on another device than
+/// the one the file was recorded on. Windows names a volume by a drive of its
+/// own, so there the first is the whole answer.
+fn went_with_its_volume(path: &Path, before: Option<&FileIdentity>) -> bool {
+    match path
+        .ancestors()
+        .skip(1)
+        .find(|folder| !is_missing_folder(folder))
+    {
+        Some(standing) => is_on_another_device(standing, before),
+        None => true,
+    }
+}
+
+#[cfg(unix)]
+fn is_on_another_device(folder: &Path, file: Option<&FileIdentity>) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let Some(FileIdentity::Inode { dev, .. }) = file else {
+        return false;
+    };
+    std::fs::metadata(folder).is_ok_and(|metadata| metadata.dev() != *dev)
+}
+
+#[cfg(not(unix))]
+fn is_on_another_device(_folder: &Path, _file: Option<&FileIdentity>) -> bool {
+    false
 }
 
 /// What `note_id`'s tab is told when its file is no longer at `path`.
@@ -1077,8 +1870,25 @@ pub fn open_note_vanished(
     path: &Path,
     vanished: &VanishedContext<'_>,
 ) -> Option<JotraEvent> {
+    open_note_left(note_id, path, Named::ByItself, vanished)
+}
+
+/// [`open_note_vanished`], for a file the delivery named as `named` says.
+///
+/// A folder that is gone and whose file is found nowhere was deleted, unless it
+/// went with the volume it was on. That says nothing about the file, so the tab
+/// is told nothing and its next save answers for the missing folder.
+fn open_note_left(
+    note_id: &str,
+    path: &Path,
+    named: Named,
+    vanished: &VanishedContext<'_>,
+) -> Option<JotraEvent> {
     let files = vanished.tracking.files.as_ref();
     let Some(before) = files.identity_of(note_id) else {
+        if named == Named::ByItsFolder && went_with_its_volume(path, None) {
+            return None;
+        }
         // Nothing to compare against, so nothing can be claimed about where
         // the file went. That the path is empty is still true and still the
         // tab's business.
@@ -1086,31 +1896,11 @@ pub fn open_note_vanished(
             .note_file_removed(note_id, path)
             .then(|| open_note_removed(note_id, path));
     };
-    // An identity that cannot recognise its file anywhere else makes the
-    // verdict a foregone conclusion, so nothing is probed for it. On the
-    // volumes that produce one there is no id to read and a probe describes
-    // the file instead, which means reading it: one deletion in a folder of
-    // four thousand notes on a share would otherwise pull every one of them
-    // over the network for an answer already known.
-    let candidates = candidates_for(
-        path,
-        vanished.batch,
-        vanished.tracking.files.notes_root().as_deref(),
-    );
-    let probed: Vec<(PathBuf, FileIdentity)> = if before.is_durable() {
-        candidates
-            .all()
-            .filter_map(|candidate| {
-                let identity = vanished.tracking.probe.identity_of(candidate)?;
-                Some((candidate.clone(), identity))
-            })
-            .collect()
-    } else {
-        Vec::new()
-    };
+    let probed = probe_candidates(path, vanished.batch, &before, vanished.tracking);
 
     match classify_delete(&before, &probed) {
         DeleteVerdict::Moved(to) => announce_move(vanished.tracking, note_id, path, &to),
+        _ if named == Named::ByItsFolder && went_with_its_volume(path, Some(&before)) => None,
         // Nothing carries the id, and nothing else names the file: a copy, a
         // sibling from the same template and the file itself are all one shape
         // from here (ADR-033 §12). That is not yet an answer, though: the
@@ -1139,6 +1929,7 @@ pub fn open_note_vanished(
         DeleteVerdict::ExternalModification => {
             files.note_file_changed(note_id);
             let bytes = readable_bytes(path);
+            let digest = bytes.as_deref().map(jotra_core::hash::sha256_bytes);
             let writer = bytes
                 .as_deref()
                 .and_then(|bytes| files.writer_of(path, bytes));
@@ -1146,7 +1937,7 @@ pub fn open_note_vanished(
                 note_id,
                 path,
                 bytes.as_deref(),
-                files.encoding_of(note_id),
+                encoding_to_read(files, note_id, bytes.as_deref(), digest),
                 writer,
             ))
         }
@@ -1164,6 +1955,10 @@ pub fn open_note_vanished(
 /// string can spell — every one of which leaves the note where it was while
 /// its file is somewhere else. Only a tab already on the destination has
 /// nothing to hear, which is one move seen by both watchers.
+///
+/// A file moved onto one another tab has open is a removal too, and names that
+/// tab's path: the text of this one is the person's to keep, and the file is
+/// the other tab's from here.
 fn announce_move(
     tracking: &FileTracking,
     note_id: &str,
@@ -1179,12 +1974,7 @@ fn announce_move(
             tracking
                 .holds
                 .answer(note_id, HoldAnswer::Moved(to.to_path_buf()));
-            Some(open_note_moved(
-                note_id,
-                from,
-                to,
-                files.encoding_of(note_id),
-            ))
+            Some(open_note_moved(files, note_id, from, to))
         }
         MoveOutcome::AlreadyThere => {
             tracking
@@ -1192,12 +1982,27 @@ fn announce_move(
                 .answer(note_id, HoldAnswer::Moved(to.to_path_buf()));
             None
         }
+        MoveOutcome::OntoOpenNote(open) => record_removal(tracking, note_id, from)
+            .then(|| open_note_moved_onto(note_id, from, &open)),
         MoveOutcome::Failed => {
-            let news = files.note_file_removed(note_id, from);
-            tracking.holds.answer(note_id, HoldAnswer::Removed);
-            news.then(|| open_note_removed(note_id, from))
+            record_removal(tracking, note_id, from).then(|| open_note_removed(note_id, from))
         }
     }
+}
+
+/// Records that the tab's file at `path` is gone, and tells a save that waited
+/// to hear so. `true` when the tab has to hear it too.
+///
+/// The save is told after the mark, so that one let go by this answer is one
+/// the record already refuses on its own, and only where there is a mark: a tab
+/// on another path by now has none, and its save may be waiting for what became
+/// of the file it is on.
+fn record_removal(tracking: &FileTracking, note_id: &str, path: &Path) -> bool {
+    let is_news = tracking.files.note_file_removed(note_id, path);
+    if is_news || tracking.files.is_marked_removed(note_id) {
+        tracking.holds.answer(note_id, HoldAnswer::Removed);
+    }
+    is_news
 }
 
 /// What the removals this watcher is holding have to say, now that `batch` has
@@ -1205,14 +2010,24 @@ fn announce_move(
 ///
 /// Each one is looked for once more, by the id on record: in the delivery it
 /// vanished in and the one that just arrived, and in the folder it left as it
-/// stands now. A hit resolves it to a move; a removal past its deadline is
+/// stands now. A hit resolves it to a move. A removal past its deadline is
 /// announced as the deletion it looked like all along, and the record is
-/// marked at that point rather than when the path first went empty.
+/// marked at that point rather than when the path first went empty. Where a
+/// file is at the path by then nothing was deleted, and what that file holds is
+/// told like any other change. Where nothing says what became of the file
+/// ([`is_deleted`]) the tab is told nothing, and a save that waited finds out
+/// for itself.
+///
+/// A removal counts only while the tab is on the path that went empty. The
+/// other watcher can have followed the file, or a command have given the tab
+/// another one, and this watcher hears of neither. The hold is dropped then,
+/// and nothing is published for it: a save can be waiting on a later removal
+/// by now, which is not this one's to answer.
 ///
 /// Resolving runs before expiry, so a removal this delivery answers is a move
 /// however long it waited for the answer. The note ids come back with the
-/// events because an answer here is the batch's one message for that note: the
-/// events that follow it must not send a second (`told`).
+/// events because what is said here is all the batch says to that note: the
+/// events that follow it must not add to it (`told`).
 ///
 /// A batch of nothing is how the thread asks on a timeout, when no delivery
 /// came at all — the folder listing can still answer, and the deadline is
@@ -1224,23 +2039,33 @@ fn announce_move(
 /// first would hand it the path the file has left
 /// ([`jotra_core::watcher::pending::RemovalHolds`]).
 pub fn answer_held_removals(
-    pending: &mut PendingRemovals,
+    pending: &RefCell<PendingRemovals>,
     batch: &[PathBuf],
     tracking: &FileTracking,
+    ignore_set: &IgnoreSet,
     now: Instant,
 ) -> Vec<(String, JotraEvent)> {
+    let files = tracking.files.as_ref();
+    let vanished = VanishedContext {
+        batch,
+        tracking,
+        hold: pending,
+    };
     let mut answers: Vec<(String, JotraEvent)> = Vec::new();
-    for note_id in pending.note_ids() {
-        let Some(held) = pending.held(&note_id) else {
+    let held_notes = pending.borrow().note_ids();
+    for note_id in held_notes {
+        let Some(held) = pending.borrow().held(&note_id).cloned() else {
             continue;
         };
+        if !files.is_open_at(&note_id, &held.path) {
+            pending.borrow_mut().forget(&note_id);
+            continue;
+        }
         // The same file back at the path it left never went anywhere, and the
         // delivery that put it back carries its own event for the tab. It is
-        // the id that says "the same file": something else at the path is a
-        // stranger, and a save that landed here during the hold is a new file
-        // too, so neither ends the wait. Asking the path whether anything is
-        // there would end it for both, and for Jotra's own stamped write the
-        // ignore set has already dropped the event that would tell the tab.
+        // the id that says "the same file": another one at the path is no
+        // answer yet, since this delivery can name the tab's own file where it
+        // is now, and that is the one to follow.
         let same_file_back = held.identity.as_ref().is_some_and(|before| {
             tracking
                 .probe
@@ -1248,50 +2073,63 @@ pub fn answer_held_removals(
                 .is_some_and(|now| now.is_same_file(before))
         });
         if same_file_back {
-            pending.forget(&note_id);
+            pending.borrow_mut().forget(&note_id);
             tracking.holds.answer(&note_id, HoldAnswer::Returned);
             continue;
         }
-        let path = held.path.clone();
-        let durable = held.identity.as_ref().is_some_and(FileIdentity::is_durable);
-        let candidates = candidates_for(
-            &path,
-            &held.candidates(batch),
-            tracking.files.notes_root().as_deref(),
-        );
-        let probed: Vec<(PathBuf, FileIdentity)> = if durable {
-            candidates
-                .all()
-                .filter_map(|candidate| {
-                    let identity = tracking.probe.identity_of(candidate)?;
-                    Some((candidate.clone(), identity))
-                })
-                .collect()
-        } else {
-            Vec::new()
-        };
-        if let Some(to) = pending.resolve(&note_id, &probed) {
-            // The hold is forgotten by `resolve`, so a move that could not be
-            // applied falls through to the removal here and not to a second
-            // wait for a delivery that has already answered.
-            if let Some(event) = announce_move(tracking, &note_id, &path, &to) {
-                answers.push((note_id.clone(), event));
-            }
+        let probed = held.identity.as_ref().map_or_else(Vec::new, |before| {
+            probe_candidates(&held.path, &held.candidates(batch), before, tracking)
+        });
+        // The hold is forgotten by `resolve`, so a move that could not be
+        // applied is told as the removal here and not after a second wait for a
+        // delivery that has already answered.
+        let found = pending.borrow_mut().resolve(&note_id, &probed);
+        if let Some(to) = found {
+            let moved = announce_move(tracking, &note_id, &held.path, &to);
+            answers.extend(
+                with_the_edit(moved, ignore_set, now, &vanished)
+                    .map(|event| (note_id.clone(), event)),
+            );
         }
     }
-    for held in pending.expired(now) {
-        let news = tracking.files.note_file_removed(&held.note_id, &held.path);
-        // After the mark, so a save released by this answer is a save the
-        // record already refuses on its own.
-        tracking.holds.answer(&held.note_id, HoldAnswer::Removed);
-        if news {
-            answers.push((
-                held.note_id.clone(),
-                open_note_removed(&held.note_id, &held.path),
-            ));
+    let expired = pending.borrow_mut().expired(now);
+    for held in expired {
+        let HeldRemoval {
+            note_id,
+            path,
+            identity,
+            ..
+        } = held;
+        if let Some(metadata) = file_at(&path) {
+            if is_news_unnamed(files, &note_id) {
+                let event = judge_file(
+                    &path,
+                    &metadata,
+                    &note_id,
+                    ignore_set,
+                    DEFAULT_IGNORE_TTL,
+                    now,
+                    tracking,
+                );
+                answers.extend(event.map(|event| (note_id.clone(), event)));
+            }
+            end_the_wait(&note_id, &path, tracking);
+        } else if !is_deleted(&path, identity.as_ref()) {
+            tracking.holds.answer(&note_id, HoldAnswer::Returned);
+        } else if record_removal(tracking, &note_id, &path) {
+            let removed = open_note_removed(&note_id, &path);
+            answers.push((note_id, removed));
         }
     }
     answers
+}
+
+/// Whether the file that left `path` can be called deleted: nothing is there,
+/// and the path did not go with the volume the file, `before`, was on. A path
+/// that cannot be looked at says neither.
+fn is_deleted(path: &Path, before: Option<&FileIdentity>) -> bool {
+    is_gone(path)
+        && !(path.parent().is_some_and(is_missing_folder) && went_with_its_volume(path, before))
 }
 
 /// The event a change the notes watcher already classified becomes for the tab
@@ -1300,7 +2138,9 @@ pub fn answer_held_removals(
 /// The notes watcher has done the filtering by this point — ignored names,
 /// other clients' folders, and Jotra's own stamped writes are all gone — so
 /// this reads the file for its digest and builds the event, without asking the
-/// ignore set a second question it has already answered.
+/// ignore set a second question it has already answered. A file at the path
+/// ends a removal this watcher was still holding for the note, as it does in
+/// [`classify_open_file_event`].
 pub fn open_note_change(
     note_id: &str,
     path: &Path,
@@ -1310,14 +2150,19 @@ pub fn open_note_change(
     if removed {
         return open_note_vanished(note_id, path, vanished);
     }
-    let came_back = vanished.tracking.files.note_file_returned(note_id, path);
+    let tracking = vanished.tracking;
+    let was_held = vanished.hold.borrow_mut().forget(note_id).is_some();
+    let came_back = tracking.files.note_file_returned(note_id, path);
     let bytes = readable_bytes(path);
-    open_note_modification(note_id, path, bytes.as_deref(), came_back, vanished)
+    let event = open_note_modification(note_id, path, bytes.as_deref(), came_back, tracking);
+    if was_held {
+        end_the_wait(note_id, path, tracking);
+    }
+    event
 }
 
 #[cfg(test)]
 mod tests {
-    use super::super::moves::NoteFiles;
     use super::*;
 
     /// A watcher holding removals for the window the running one holds them
@@ -1334,7 +2179,7 @@ mod tests {
         tracking: &FileTracking,
     ) -> Vec<JotraEvent> {
         let deadline = Instant::now() + hold_window(DEBOUNCE_WINDOW);
-        answer_held_removals(&mut pending.borrow_mut(), &[], tracking, deadline)
+        answer_held_removals(pending, &[], tracking, &make_set(), deadline)
             .into_iter()
             .map(|(_, event)| event)
             .collect()
@@ -1362,7 +2207,7 @@ mod tests {
     }
 
     impl DirWatcher for FakeBackend {
-        fn watch_dir(&mut self, dir: &Path) -> Result<(), String> {
+        fn watch_dir(&self, dir: &Path) -> Result<(), String> {
             if self.refuse {
                 return Err("no watcher for this filesystem".to_string());
             }
@@ -1370,7 +2215,7 @@ mod tests {
             Ok(())
         }
 
-        fn unwatch_dir(&mut self, dir: &Path) -> Result<(), String> {
+        fn unwatch_dir(&self, dir: &Path) -> Result<(), String> {
             if self.refuse {
                 return Err("no watcher for this filesystem".to_string());
             }
@@ -1429,14 +2274,14 @@ mod tests {
         fs::write(&file, b"x").unwrap();
 
         let Harness {
-            mut registry,
+            registry,
             native_watched: native_log,
             poll_watched: poll_log,
             ..
         } = registry_with(false, false, notes.path());
 
         assert_eq!(
-            registry.watch_parent_of("note-1", &file),
+            registry.watch_parent_of("note-1", &ignore_key_path(&file)),
             WatchOutcome::Watching(WatcherKind::Native)
         );
         assert_eq!(native_log.lock().unwrap().len(), 1);
@@ -1458,14 +2303,14 @@ mod tests {
         fs::write(&note, b"x").unwrap();
 
         let Harness {
-            mut registry,
+            registry,
             native_watched: native_log,
             poll_watched: poll_log,
             ..
         } = registry_with(false, false, notes.path());
 
         assert_eq!(
-            registry.watch_parent_of("note-1", &note),
+            registry.watch_parent_of("note-1", &ignore_key_path(&note)),
             WatchOutcome::AlreadyCovered
         );
         assert!(registry.watched_dirs().is_empty());
@@ -1481,10 +2326,10 @@ mod tests {
         let note = nested.join("plan.md");
         fs::write(&note, b"x").unwrap();
 
-        let Harness { mut registry, .. } = registry_with(false, false, notes.path());
+        let Harness { registry, .. } = registry_with(false, false, notes.path());
 
         assert_eq!(
-            registry.watch_parent_of("note-1", &note),
+            registry.watch_parent_of("note-1", &ignore_key_path(&note)),
             WatchOutcome::AlreadyCovered
         );
     }
@@ -1499,14 +2344,14 @@ mod tests {
         fs::write(&file, b"x").unwrap();
 
         let Harness {
-            mut registry,
+            registry,
             native_watched: native_log,
             poll_watched: poll_log,
             ..
         } = registry_with(true, false, notes.path());
 
         assert_eq!(
-            registry.watch_parent_of("note-1", &file),
+            registry.watch_parent_of("note-1", &ignore_key_path(&file)),
             WatchOutcome::Watching(WatcherKind::Poll)
         );
         assert_eq!(registry.kind(share.path()), Some(WatcherKind::Poll));
@@ -1535,13 +2380,13 @@ mod tests {
             inner: FakeBackend,
         }
         impl DirWatcher for Selective {
-            fn watch_dir(&mut self, dir: &Path) -> Result<(), String> {
+            fn watch_dir(&self, dir: &Path) -> Result<(), String> {
                 if dir.starts_with(&self.refuse_under) {
                     return Err("no watcher for this filesystem".to_string());
                 }
                 self.inner.watch_dir(dir)
             }
-            fn unwatch_dir(&mut self, dir: &Path) -> Result<(), String> {
+            fn unwatch_dir(&self, dir: &Path) -> Result<(), String> {
                 self.inner.unwatch_dir(dir)
             }
         }
@@ -1556,15 +2401,35 @@ mod tests {
         };
         let poll = FakeBackend::default();
         let poll_log = poll.watched.clone();
-        let mut registry = OpenFileRegistry::new(Box::new(selective), Box::new(poll), notes.path());
+        let registry = OpenFileRegistry::new(Box::new(selective), Box::new(poll), notes.path());
 
-        registry.watch_parent_of("local", &ok_file);
-        registry.watch_parent_of("shared", &share_file);
+        registry.watch_parent_of("local", &ignore_key_path(&ok_file));
+        registry.watch_parent_of("shared", &ignore_key_path(&share_file));
 
         assert_eq!(registry.kind(ok_dir.path()), Some(WatcherKind::Native));
         assert_eq!(registry.kind(share.path()), Some(WatcherKind::Poll));
         assert_eq!(native_log.lock().unwrap().len(), 1);
         assert_eq!(poll_log.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_folder_that_cannot_be_looked_up_is_asked_of_no_backend() {
+        let notes = tempdir().unwrap();
+        let gone = ignore_key_path(notes.path()).with_extension("gone");
+
+        let Harness {
+            registry,
+            native_watched,
+            poll_watched,
+            ..
+        } = registry_with(false, false, notes.path());
+
+        assert_eq!(
+            registry.watch_parent_of("note-1", &gone.join("note.md")),
+            WatchOutcome::Unwatchable
+        );
+        assert!(native_watched.lock().unwrap().is_empty());
+        assert!(poll_watched.lock().unwrap().is_empty());
     }
 
     #[test]
@@ -1574,10 +2439,10 @@ mod tests {
         let file = gone.path().join("nowhere.md");
         fs::write(&file, b"x").unwrap();
 
-        let Harness { mut registry, .. } = registry_with(true, true, notes.path());
+        let Harness { registry, .. } = registry_with(true, true, notes.path());
 
         assert_eq!(
-            registry.watch_parent_of("note-1", &file),
+            registry.watch_parent_of("note-1", &ignore_key_path(&file)),
             WatchOutcome::Unwatchable
         );
         assert!(
@@ -1596,13 +2461,13 @@ mod tests {
         fs::write(&two, b"x").unwrap();
 
         let Harness {
-            mut registry,
+            registry,
             native_watched: native_log,
             ..
         } = registry_with(false, false, notes.path());
 
-        registry.watch_parent_of("note-1", &one);
-        registry.watch_parent_of("note-2", &two);
+        registry.watch_parent_of("note-1", &ignore_key_path(&one));
+        registry.watch_parent_of("note-2", &ignore_key_path(&two));
 
         assert_eq!(native_log.lock().unwrap().len(), 1);
         assert_eq!(registry.watched_dirs().len(), 1);
@@ -1618,13 +2483,13 @@ mod tests {
         fs::write(&two, b"x").unwrap();
 
         let Harness {
-            mut registry,
+            registry,
             native_released: released,
             ..
         } = registry_with(false, false, notes.path());
 
-        registry.watch_parent_of("note-1", &one);
-        registry.watch_parent_of("note-2", &two);
+        registry.watch_parent_of("note-1", &ignore_key_path(&one));
+        registry.watch_parent_of("note-2", &ignore_key_path(&two));
 
         registry.unwatch_parent_of("note-1");
         assert_eq!(registry.watched_dirs().len(), 1, "one tab is still open");
@@ -1643,13 +2508,13 @@ mod tests {
         fs::write(&file, b"x").unwrap();
 
         let Harness {
-            mut registry,
+            registry,
             native_released: released,
             ..
         } = registry_with(false, false, notes.path());
 
-        registry.watch_parent_of("note-1", &file);
-        registry.watch_parent_of("note-1", &file);
+        registry.watch_parent_of("note-1", &ignore_key_path(&file));
+        registry.watch_parent_of("note-1", &ignore_key_path(&file));
         registry.unwatch_parent_of("note-1");
 
         assert!(
@@ -1671,14 +2536,14 @@ mod tests {
         fs::write(&file, b"x").unwrap();
 
         let Harness {
-            mut registry,
+            registry,
             native_released,
             poll_released,
             ..
         } = registry_with(true, false, notes.path());
 
         assert_eq!(
-            registry.watch_parent_of("note-1", &file),
+            registry.watch_parent_of("note-1", &ignore_key_path(&file)),
             WatchOutcome::Watching(WatcherKind::Poll)
         );
         registry.unwatch_parent_of("note-1");
@@ -1693,6 +2558,288 @@ mod tests {
             "the native backend never had it"
         );
         assert!(registry.watched_dirs().is_empty());
+    }
+
+    /// A call a backend was made, and the folder it was about.
+    type Call = (&'static str, PathBuf);
+
+    /// A backend that answers about `late` only when it is told what to say, as
+    /// one on a disk that is slow to answer does, and about every other folder
+    /// at once.
+    struct LateBackend {
+        late: PathBuf,
+        asked: mpsc::Sender<&'static str>,
+        answers: Mutex<mpsc::Receiver<Result<(), String>>>,
+        calls: Arc<Mutex<Vec<Call>>>,
+    }
+
+    impl LateBackend {
+        fn answer(&self, asked: &'static str, dir: &Path) -> Result<(), String> {
+            if dir == self.late {
+                self.asked.send(asked).unwrap();
+                self.answers.lock().unwrap().recv().unwrap()?;
+            }
+            self.calls.lock().unwrap().push((asked, dir.to_path_buf()));
+            Ok(())
+        }
+    }
+
+    impl DirWatcher for LateBackend {
+        fn watch_dir(&self, dir: &Path) -> Result<(), String> {
+            self.answer("watch", dir)
+        }
+
+        fn unwatch_dir(&self, dir: &Path) -> Result<(), String> {
+            self.answer("unwatch", dir)
+        }
+    }
+
+    /// A registry over a [`LateBackend`], and the other end of what it is asked
+    /// and answers.
+    struct LateFolder {
+        registry: Arc<OpenFileRegistry>,
+        late: PathBuf,
+        asked: mpsc::Receiver<&'static str>,
+        answers: mpsc::Sender<Result<(), String>>,
+        calls: Arc<Mutex<Vec<Call>>>,
+        _notes: tempfile::TempDir,
+        _late: tempfile::TempDir,
+    }
+
+    impl LateFolder {
+        fn new() -> Self {
+            let (notes, folder) = (tempdir().unwrap(), tempdir().unwrap());
+            let late = ignore_key_path(folder.path());
+            let (asked, is_asked) = mpsc::channel();
+            let (answers, answer) = mpsc::channel();
+            let calls = Arc::new(Mutex::new(Vec::new()));
+            let backend = LateBackend {
+                late: late.clone(),
+                asked,
+                answers: Mutex::new(answer),
+                calls: calls.clone(),
+            };
+            Self {
+                registry: Arc::new(OpenFileRegistry::new(
+                    Box::new(backend),
+                    Box::new(FakeBackend::refusing()),
+                    notes.path(),
+                )),
+                late,
+                asked: is_asked,
+                answers,
+                calls,
+                _notes: notes,
+                _late: folder,
+            }
+        }
+
+        /// Runs `act` on a thread of its own, up to where the backend is asked
+        /// to do `asked` about the folder.
+        fn until_asked<T: Send + 'static>(
+            &self,
+            asked: &str,
+            act: impl FnOnce(&OpenFileRegistry) -> T + Send + 'static,
+        ) -> std::thread::JoinHandle<T> {
+            let registry = Arc::clone(&self.registry);
+            let acting = std::thread::spawn(move || act(&registry));
+            self.expect(asked);
+            acting
+        }
+
+        fn expect(&self, asked: &str) {
+            assert_eq!(self.asked.recv_timeout(Duration::from_secs(10)), Ok(asked));
+        }
+
+        fn answer(&self, answer: Result<(), String>) {
+            self.answers.send(answer).unwrap();
+        }
+
+        /// What the backend was asked to do and did, in order.
+        fn calls(&self) -> Vec<&'static str> {
+            let calls = self.calls.lock().unwrap();
+            calls.iter().map(|(call, _)| *call).collect()
+        }
+
+        /// A file in the folder, which nothing here reads.
+        fn file(&self, name: &str) -> PathBuf {
+            self.late.join(name)
+        }
+    }
+
+    #[test]
+    fn two_tabs_opening_in_one_folder_have_it_watched_once() {
+        let folder = LateFolder::new();
+        let (one, two) = (folder.file("one.md"), folder.file("two.md"));
+        let first = {
+            let one = one.clone();
+            folder.until_asked("watch", move |registry| {
+                registry.watch_parent_of("note-1", &one)
+            })
+        };
+
+        assert_eq!(
+            folder.registry.watch_parent_of("note-2", &two),
+            WatchOutcome::Underway,
+            "the folder is asked for once"
+        );
+        assert_eq!(folder.registry.note_at(&two).as_deref(), Some("note-2"));
+        folder.answer(Ok(()));
+
+        assert_eq!(
+            first.join().unwrap(),
+            WatchOutcome::Watching(WatcherKind::Native)
+        );
+        assert_eq!(folder.calls(), ["watch"]);
+        folder.registry.unwatch_parent_of("note-1");
+        assert_eq!(
+            folder.registry.watched_dirs(),
+            vec![folder.late.clone()],
+            "the tab that came second keeps it"
+        );
+        let closing =
+            folder.until_asked("unwatch", |registry| registry.unwatch_parent_of("note-2"));
+        folder.answer(Ok(()));
+        closing.join().unwrap();
+        assert_eq!(folder.calls(), ["watch", "unwatch"]);
+    }
+
+    #[test]
+    fn a_tab_that_closes_before_its_folder_answers_leaves_no_watch_behind() {
+        let folder = LateFolder::new();
+        let file = folder.file("one.md");
+        let opening = folder.until_asked("watch", move |registry| {
+            registry.watch_parent_of("note-1", &file)
+        });
+
+        folder.registry.unwatch_parent_of("note-1");
+        folder.answer(Ok(()));
+        folder.expect("unwatch");
+        folder.answer(Ok(()));
+
+        assert_eq!(opening.join().unwrap(), WatchOutcome::Unwatchable);
+        assert_eq!(folder.calls(), ["watch", "unwatch"]);
+        assert!(folder.registry.watched_dirs().is_empty());
+        assert!(folder.registry.open_files().is_empty());
+    }
+
+    #[test]
+    fn a_folder_a_tab_opens_in_while_it_is_let_go_is_watched_again() {
+        let folder = LateFolder::new();
+        let (one, two) = (folder.file("one.md"), folder.file("two.md"));
+        folder.answer(Ok(()));
+        assert_eq!(
+            folder.registry.watch_parent_of("note-1", &one),
+            WatchOutcome::Watching(WatcherKind::Native)
+        );
+        folder.expect("watch");
+        let closing =
+            folder.until_asked("unwatch", |registry| registry.unwatch_parent_of("note-1"));
+
+        assert_eq!(
+            folder.registry.watch_parent_of("note-2", &two),
+            WatchOutcome::Underway
+        );
+        folder.answer(Ok(()));
+        folder.expect("watch");
+        folder.answer(Ok(()));
+        closing.join().unwrap();
+
+        assert_eq!(folder.calls(), ["watch", "unwatch", "watch"]);
+        assert_eq!(
+            folder.registry.kind(&folder.late),
+            Some(WatcherKind::Native),
+            "the folder the second tab is in is watched when all is done"
+        );
+        assert_eq!(folder.registry.note_at(&two).as_deref(), Some("note-2"));
+    }
+
+    #[test]
+    fn a_folder_the_notes_moved_onto_before_it_answered_gives_its_watch_up() {
+        let folder = LateFolder::new();
+        let file = folder.file("one.md");
+        let opening = {
+            let file = file.clone();
+            folder.until_asked("watch", move |registry| {
+                registry.watch_parent_of("note-1", &file)
+            })
+        };
+
+        folder.registry.set_notes_root(&folder.late);
+        folder.answer(Ok(()));
+        folder.expect("unwatch");
+        folder.answer(Ok(()));
+
+        assert_eq!(opening.join().unwrap(), WatchOutcome::AlreadyCovered);
+        assert!(folder.registry.watched_dirs().is_empty());
+        assert_eq!(
+            folder.registry.note_at(&file).as_deref(),
+            Some("note-1"),
+            "the notes watcher finds the tab"
+        );
+    }
+
+    #[test]
+    fn a_folder_that_is_refused_forgets_every_tab_that_came_meanwhile() {
+        let folder = LateFolder::new();
+        let (one, two) = (folder.file("one.md"), folder.file("two.md"));
+        let opening = folder.until_asked("watch", move |registry| {
+            registry.watch_parent_of("note-1", &one)
+        });
+        folder.registry.watch_parent_of("note-2", &two);
+
+        folder.answer(Err("no watcher for this filesystem".to_string()));
+        assert_eq!(opening.join().unwrap(), WatchOutcome::Unwatchable);
+        assert!(folder.registry.open_files().is_empty());
+
+        folder.answer(Ok(()));
+        assert_eq!(
+            folder.registry.watch_parent_of("note-2", &two),
+            WatchOutcome::Watching(WatcherKind::Native),
+            "the next tab asks again"
+        );
+    }
+
+    /// The backends have one folder at a time, so what they read of a folder is
+    /// read before they are asked for it.
+    #[cfg(debug_assertions)]
+    #[test]
+    fn a_folder_that_does_not_answer_keeps_no_backend_from_the_others() {
+        fn is_free_for_others<W>()
+        where
+            W: Watcher + 'static,
+            notify_debouncer_mini::Debouncer<W>: Send,
+        {
+            let (share, near) = (tempdir().unwrap(), tempdir().unwrap());
+            let [share, near] = [&share, &near].map(|dir| ignore_key_path(dir.path()));
+            let debouncer: notify_debouncer_mini::Debouncer<W> =
+                new_debouncer_opt(DebounceConfig::default(), |_: DebounceEventResult| {}).unwrap();
+            let backend = Arc::new(DebouncedDirs::new(debouncer));
+            let stopped = lookup::stop_answering(&share);
+            let waiting = {
+                let (backend, share) = (Arc::clone(&backend), share.clone());
+                std::thread::spawn(move || backend.watch_dir(&share))
+            };
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while stopped.waiting() == 0 {
+                assert!(Instant::now() < deadline, "nothing asked the share");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+
+            let (done, answered) = mpsc::channel();
+            std::thread::spawn(move || {
+                let _ = done.send(backend.watch_dir(&near));
+            });
+            let near_answered = answered.recv_timeout(Duration::from_secs(5));
+            drop(stopped);
+
+            assert_eq!(near_answered, Ok(Ok(())));
+            assert_eq!(waiting.join().unwrap(), Ok(()));
+        }
+
+        is_free_for_others::<super::super::poll::MetadataPollWatcher>();
+        #[cfg(target_os = "macos")]
+        is_free_for_others::<NativeWatcher>();
     }
 
     #[test]
@@ -1710,13 +2857,13 @@ mod tests {
         fs::write(&after, b"x").unwrap();
 
         let Harness {
-            mut registry,
+            registry,
             native_released: released,
             ..
         } = registry_with(false, false, notes.path());
 
-        registry.watch_parent_of("note-1", &before);
-        registry.watch_parent_of("note-1", &after);
+        registry.watch_parent_of("note-1", &ignore_key_path(&before));
+        registry.watch_parent_of("note-1", &ignore_key_path(&after));
 
         assert_eq!(
             registry.watched_dirs(),
@@ -1740,10 +2887,62 @@ mod tests {
     }
 
     #[test]
+    fn a_note_is_open_at_the_path_of_its_file_and_at_no_other() {
+        let notes = tempdir().unwrap();
+        let repo = tempdir().unwrap();
+        let root = ignore_key_path(repo.path());
+        let (before, after) = (root.join("note.md"), root.join("archive").join("note.md"));
+        fs::write(&before, b"x").unwrap();
+        fs::create_dir(root.join("archive")).unwrap();
+        let Harness { registry, .. } = registry_with(false, false, notes.path());
+        let is_open_at =
+            |note_id: &str, path: &Path| registry.while_open_at(note_id, &[path], || true);
+        assert!(!is_open_at("note-1", &before), "not open yet");
+
+        registry.watch_parent_of("note-1", &before);
+        assert!(is_open_at("note-1", &before));
+        assert!(!is_open_at("note-1", &after));
+        assert!(!is_open_at("note-2", &before));
+
+        let respelled = root.join("Note.md");
+        fs::rename(&before, &respelled).unwrap();
+        assert_eq!(
+            is_open_at("note-1", &respelled),
+            before.exists(),
+            "the same file where the old spelling still leads to it"
+        );
+
+        fs::remove_file(&respelled).unwrap();
+        assert!(
+            is_open_at("note-1", &before),
+            "a tab is on its path whether or not the file is there"
+        );
+
+        registry.watch_parent_of("note-1", &after);
+        assert!(!is_open_at("note-1", &before), "it moved on");
+        assert!(is_open_at("note-1", &after));
+
+        assert!(
+            registry.while_open_at("note-1", &[&before, &after], || true),
+            "one of the paths is enough"
+        );
+        assert!(
+            !registry.while_open_at("note-1", &[&after], || false),
+            "what was done answers for itself"
+        );
+
+        registry.unwatch_parent_of("note-1");
+        assert!(
+            !registry.while_open_at("note-1", &[&after], || unreachable!()),
+            "it closed"
+        );
+    }
+
+    #[test]
     fn releasing_a_note_that_was_never_watched_does_nothing() {
         let notes = tempdir().unwrap();
         let Harness {
-            mut registry,
+            registry,
             native_released: released,
             ..
         } = registry_with(false, false, notes.path());
@@ -1765,8 +2964,8 @@ mod tests {
         fs::write(&file, b"x").unwrap();
         fs::write(&sibling, b"x").unwrap();
 
-        let Harness { mut registry, .. } = registry_with(false, false, notes.path());
-        registry.watch_parent_of("note-1", &file);
+        let Harness { registry, .. } = registry_with(false, false, notes.path());
+        registry.watch_parent_of("note-1", &ignore_key_path(&file));
 
         assert_eq!(registry.note_at(&file).as_deref(), Some("note-1"));
         assert_eq!(registry.note_at(&sibling), None);
@@ -1783,8 +2982,8 @@ mod tests {
         fs::write(&file, b"x").unwrap();
         fs::write(&namesake, b"x").unwrap();
 
-        let Harness { mut registry, .. } = registry_with(false, false, notes.path());
-        registry.watch_parent_of("note-1", &file);
+        let Harness { registry, .. } = registry_with(false, false, notes.path());
+        registry.watch_parent_of("note-1", &ignore_key_path(&file));
 
         assert_eq!(registry.note_at(&namesake), None);
     }
@@ -1801,9 +3000,8 @@ mod tests {
         fs::write(&open, b"x\n").unwrap();
         fs::write(&closed, b"x\n").unwrap();
 
-        let Harness { mut registry, .. } = registry_with(false, false, notes.path());
-        registry.watch_parent_of("note-1", &open);
-        let registry = Arc::new(Mutex::new(registry));
+        let Harness { registry, .. } = registry_with(false, false, notes.path());
+        registry.watch_parent_of("note-1", &ignore_key_path(&open));
 
         let batch = [
             closed.clone(),
@@ -1811,14 +3009,14 @@ mod tests {
         ];
         let named: Vec<String> = batch
             .iter()
-            .filter_map(|path| OpenNotes::note_at(&registry, path))
+            .filter_map(|path| registry.note_at(path))
             .collect();
         assert!(
             named.is_empty(),
             "a batch naming only another file reaches no tab, named {named:?}"
         );
         assert_eq!(
-            OpenNotes::note_at(&registry, &open).as_deref(),
+            registry.note_at(&open).as_deref(),
             Some("note-1"),
             "the note itself is still reachable at its own path"
         );
@@ -1863,6 +3061,7 @@ mod tests {
                 .unwrap()
                 .push((from.to_path_buf(), to.to_path_buf()));
             self.move_outcome
+                .clone()
                 .unwrap_or(if *self.already_told.lock().unwrap() {
                     MoveOutcome::AlreadyThere
                 } else {
@@ -1936,6 +3135,7 @@ mod tests {
                 probe: Arc::new(crate::watcher::identity::PlatformIdentity),
                 files: files.clone(),
                 holds: Default::default(),
+                told: Default::default(),
             },
             files,
         )
@@ -1960,9 +3160,8 @@ mod tests {
         let identity = crate::watcher::identity::read_identity(&before);
         fs::rename(&before, &after).unwrap();
 
-        let Harness { mut registry, .. } = registry_with(false, false, notes.path());
-        registry.watch_parent_of("note-1", &before);
-        let registry = Mutex::new(registry);
+        let Harness { registry, .. } = registry_with(false, false, notes.path());
+        registry.watch_parent_of("note-1", &ignore_key_path(&before));
 
         let (tracking, _files) = tracking_with(RecordingFiles {
             identity,
@@ -2017,6 +3216,371 @@ mod tests {
             }
             other => panic!("expected one move and nothing else, got {other:?}"),
         }
+    }
+
+    /// A watcher with `note-1` open on `file`, recorded as the file it is now.
+    fn open_on(
+        notes_root: &Path,
+        file: &Path,
+        files: RecordingFiles,
+    ) -> (OpenFileRegistry, FileTracking, Arc<RecordingFiles>) {
+        let Harness { registry, .. } = registry_with(false, false, notes_root);
+        registry.watch_parent_of("note-1", &ignore_key_path(file));
+        let (tracking, files) = tracking_with(RecordingFiles {
+            identity: files
+                .identity
+                .or_else(|| crate::watcher::identity::read_identity(file)),
+            ..files
+        });
+        (registry, tracking, files)
+    }
+
+    /// What one delivery naming `paths` says, and the removals it holds.
+    fn delivered(
+        registry: &OpenFileRegistry,
+        tracking: &FileTracking,
+        pending: &RefCell<PendingRemovals>,
+        paths: &[&Path],
+    ) -> Vec<JotraEvent> {
+        let events: Vec<DebouncedEvent> = paths
+            .iter()
+            .map(|path| DebouncedEvent::new(path.to_path_buf(), DebouncedEventKind::Any))
+            .collect();
+        report_delivery(
+            &events,
+            registry,
+            &make_set(),
+            &mut LastSeen::new(),
+            pending,
+            tracking,
+            Instant::now(),
+        )
+    }
+
+    /// Each message as the change and the two paths it names.
+    fn changes(events: &[JotraEvent]) -> Vec<(&ExternalChange, &str, Option<&str>)> {
+        events
+            .iter()
+            .map(|event| match event {
+                JotraEvent::BufferExternal {
+                    path,
+                    change,
+                    new_path,
+                    ..
+                } => (change, path.as_str(), new_path.as_deref()),
+                other => panic!("not an external change: {other:?}"),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_renamed_folder_is_one_move_for_the_file_open_in_it() {
+        // Renaming a folder leaves its files where they were inside it, and the
+        // platform names the two folders and none of the files.
+        let notes = tempdir().unwrap();
+        let repo = tempdir().unwrap();
+        let root = ignore_key_path(repo.path());
+        let (before, after) = (root.join("Projects"), root.join("Work"));
+        fs::create_dir(&before).unwrap();
+        let (from, to) = (before.join("plan.md"), after.join("plan.md"));
+        fs::write(&from, b"the plan").unwrap();
+        let (registry, tracking, files) = open_on(notes.path(), &from, RecordingFiles::default());
+
+        fs::rename(&before, &after).unwrap();
+        let told = delivered(&registry, &tracking, &holding(), &[&before, &after]);
+
+        assert_eq!(
+            changes(&told),
+            [(
+                &ExternalChange::Moved,
+                from.to_str().unwrap(),
+                Some(to.to_str().unwrap())
+            )]
+        );
+        assert_eq!(files.moved.lock().unwrap().as_slice(), &[(from, to)]);
+        assert!(files.removed.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_rename_that_changes_only_case_is_one_move() {
+        let notes = tempdir().unwrap();
+        let repo = tempdir().unwrap();
+        let root = ignore_key_path(repo.path());
+        let (from, to) = (root.join("note.md"), root.join("Note.md"));
+        fs::write(&from, b"body").unwrap();
+        if !to.exists() {
+            return;
+        }
+        let (registry, tracking, files) = open_on(
+            notes.path(),
+            &from,
+            RecordingFiles {
+                last: Some(last_read(b"body")),
+                ..RecordingFiles::default()
+            },
+        );
+
+        fs::rename(&from, &to).unwrap();
+        assert_eq!(
+            registry.note_at(&to).as_deref(),
+            Some("note-1"),
+            "the note is open on this file, whatever case it was recorded in"
+        );
+        let told = delivered(&registry, &tracking, &holding(), &[&from, &to]);
+
+        assert_eq!(
+            changes(&told),
+            [(
+                &ExternalChange::Moved,
+                from.to_str().unwrap(),
+                Some(to.to_str().unwrap())
+            )]
+        );
+        assert_eq!(files.moved.lock().unwrap().as_slice(), &[(from, to)]);
+    }
+
+    #[test]
+    fn a_name_of_another_case_is_another_file_where_the_volume_keeps_both() {
+        let notes = tempdir().unwrap();
+        let repo = tempdir().unwrap();
+        let root = ignore_key_path(repo.path());
+        let (open, beside) = (root.join("note.md"), root.join("Note.md"));
+        fs::write(&open, b"body").unwrap();
+        if beside.exists() {
+            return;
+        }
+        fs::write(&beside, b"somebody else's").unwrap();
+        let (registry, tracking, _files) = open_on(notes.path(), &open, RecordingFiles::default());
+
+        assert_eq!(registry.note_at(&beside), None);
+        assert!(delivered(&registry, &tracking, &holding(), &[&beside]).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_that_went_with_its_volume_says_nothing_about_its_files() {
+        // An ejected disk takes the folder away as a deletion does, and the
+        // files are still on it. What is left of the path is on another device
+        // than the one the file was recorded on.
+        use std::os::unix::fs::MetadataExt;
+        let notes = tempdir().unwrap();
+        let mount = tempdir().unwrap();
+        let root = ignore_key_path(mount.path());
+        let folder = root.join("Stick");
+        fs::create_dir(&folder).unwrap();
+        let file = folder.join("plan.md");
+        fs::write(&file, b"the plan").unwrap();
+        let here = fs::metadata(&root).unwrap().dev();
+        let (registry, tracking, files) = open_on(
+            notes.path(),
+            &file,
+            RecordingFiles {
+                identity: Some(FileIdentity::Inode {
+                    dev: here.wrapping_add(1),
+                    ino: 42,
+                    birth_ns: None,
+                }),
+                ..RecordingFiles::default()
+            },
+        );
+
+        fs::remove_dir_all(&folder).unwrap();
+        let pending = holding();
+        assert!(delivered(&registry, &tracking, &pending, &[&folder]).is_empty());
+
+        assert!(pending.borrow().is_empty(), "nothing is waiting to be said");
+        assert!(files.removed.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_file_known_to_be_gone_is_not_looked_for_each_time_its_folder_changes() {
+        let notes = tempdir().unwrap();
+        let repo = tempdir().unwrap();
+        let folder = ignore_key_path(repo.path()).join("Projects");
+        fs::create_dir(&folder).unwrap();
+        let file = folder.join("plan.md");
+        fs::write(&file, b"the plan").unwrap();
+        let (registry, tracking, files) = open_on(
+            notes.path(),
+            &file,
+            RecordingFiles {
+                was_removed: true,
+                ..RecordingFiles::default()
+            },
+        );
+
+        fs::remove_file(&file).unwrap();
+        let pending = holding();
+        assert!(delivered(&registry, &tracking, &pending, &[&folder]).is_empty());
+
+        assert!(pending.borrow().is_empty(), "no save has to wait for it");
+        assert!(files.removed.lock().unwrap().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_closed_to_jotra_says_nothing_about_its_files() {
+        use std::os::unix::fs::PermissionsExt;
+        let notes = tempdir().unwrap();
+        let repo = tempdir().unwrap();
+        let folder = ignore_key_path(repo.path()).join("Projects");
+        fs::create_dir(&folder).unwrap();
+        let file = folder.join("plan.md");
+        fs::write(&file, b"the plan").unwrap();
+        let (registry, tracking, files) = open_on(notes.path(), &file, RecordingFiles::default());
+        let pending = holding();
+
+        fs::set_permissions(&folder, fs::Permissions::from_mode(0o000)).unwrap();
+        let told = delivered(&registry, &tracking, &pending, &[&folder]);
+        fs::set_permissions(&folder, fs::Permissions::from_mode(0o700)).unwrap();
+
+        assert!(told.is_empty(), "got {told:?}");
+        assert!(pending.borrow().is_empty(), "nothing is waiting to be said");
+        assert!(files.removed.lock().unwrap().is_empty());
+    }
+
+    /// Delivers the deletion of `file` and answers with the removal held for
+    /// it, which a save waits on through `tracking`.
+    #[cfg(unix)]
+    fn held_deletion(
+        registry: &OpenFileRegistry,
+        tracking: &FileTracking,
+        file: &Path,
+    ) -> RefCell<PendingRemovals> {
+        let pending = RefCell::new(PendingRemovals::publishing_to(
+            hold_window(DEBOUNCE_WINDOW),
+            tracking.holds.clone(),
+        ));
+        assert!(delivered(registry, tracking, &pending, &[file]).is_empty());
+        assert!(tracking.holds.holds("note-1"), "the removal is held");
+        pending
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_removal_is_not_announced_for_a_path_that_cannot_be_looked_at() {
+        use std::os::unix::fs::PermissionsExt;
+        let notes = tempdir().unwrap();
+        let repo = tempdir().unwrap();
+        let folder = ignore_key_path(repo.path()).join("Projects");
+        fs::create_dir(&folder).unwrap();
+        let file = folder.join("plan.md");
+        fs::write(&file, b"the plan").unwrap();
+        let (registry, tracking, files) = open_on(notes.path(), &file, RecordingFiles::default());
+        fs::remove_file(&file).unwrap();
+        let pending = held_deletion(&registry, &tracking, &file);
+
+        fs::set_permissions(&folder, fs::Permissions::from_mode(0o000)).unwrap();
+        let is_closed = fs::read_dir(&folder).is_err();
+        let told = announced_after_the_wait(&pending, &tracking);
+        fs::set_permissions(&folder, fs::Permissions::from_mode(0o700)).unwrap();
+        // No folder is closed to root.
+        if !is_closed {
+            return;
+        }
+
+        assert!(told.is_empty(), "got {told:?}");
+        assert!(files.removed.lock().unwrap().is_empty());
+        assert!(pending.borrow().is_empty());
+        assert!(!tracking.holds.holds("note-1"), "no save waits for it");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_named_as_its_volume_goes_is_not_called_deleted() {
+        // Looking at a share that dropped finds an empty folder, which names
+        // each file in it as gone.
+        use std::os::unix::fs::MetadataExt;
+        let notes = tempdir().unwrap();
+        let mount = tempdir().unwrap();
+        let root = ignore_key_path(mount.path());
+        let folder = root.join("Share");
+        fs::create_dir(&folder).unwrap();
+        let file = folder.join("plan.md");
+        fs::write(&file, b"the plan").unwrap();
+        let here = fs::metadata(&root).unwrap().dev();
+        let (registry, tracking, files) = open_on(
+            notes.path(),
+            &file,
+            RecordingFiles {
+                identity: Some(FileIdentity::Inode {
+                    dev: here.wrapping_add(1),
+                    ino: 42,
+                    birth_ns: None,
+                }),
+                ..RecordingFiles::default()
+            },
+        );
+
+        fs::remove_dir_all(&folder).unwrap();
+        let pending = held_deletion(&registry, &tracking, &file);
+        let told = announced_after_the_wait(&pending, &tracking);
+
+        assert!(told.is_empty(), "got {told:?}");
+        assert!(files.removed.lock().unwrap().is_empty());
+        assert!(!tracking.holds.holds("note-1"), "no save waits for it");
+    }
+
+    #[test]
+    fn a_file_put_back_as_the_tab_read_it_is_told_once() {
+        let notes = tempdir().unwrap();
+        let repo = tempdir().unwrap();
+        let file = ignore_key_path(repo.path()).join("plan.md");
+        fs::write(&file, b"another branch").unwrap();
+        let (registry, tracking, files) = open_on(
+            notes.path(),
+            &file,
+            RecordingFiles {
+                last: Some(last_read(b"as read")),
+                ..RecordingFiles::default()
+            },
+        );
+        let name = file.to_str().unwrap();
+
+        let changed = delivered(&registry, &tracking, &holding(), &[&file]);
+        assert_eq!(changes(&changed), [(&ExternalChange::Modified, name, None)]);
+
+        fs::write(&file, b"as read").unwrap();
+        let back = delivered(&registry, &tracking, &holding(), &[&file]);
+        assert_eq!(
+            changes(&back),
+            [(&ExternalChange::Moved, name, Some(name))],
+            "the file is where it was, holding what the tab read"
+        );
+        assert!(delivered(&registry, &tracking, &holding(), &[&file]).is_empty());
+
+        assert!(files.moved.lock().unwrap().is_empty(), "no row moved");
+        assert_eq!(
+            files.changed.lock().unwrap().len(),
+            1,
+            "bytes the tab read are no change, so nothing granted to them lapses again"
+        );
+    }
+
+    #[test]
+    fn a_file_back_from_the_trash_as_the_tab_read_it_is_told_once() {
+        let notes = tempdir().unwrap();
+        let repo = tempdir().unwrap();
+        let file = ignore_key_path(repo.path()).join("plan.md");
+        fs::write(&file, b"as read").unwrap();
+        let record = |was_removed| RecordingFiles {
+            last: Some(last_read(b"as read")),
+            was_removed,
+            ..RecordingFiles::default()
+        };
+        let (registry, tracking, _files) = open_on(notes.path(), &file, record(true));
+
+        let back = delivered(&registry, &tracking, &holding(), &[&file]);
+        assert_eq!(
+            changes(&back),
+            [(&ExternalChange::Modified, file.to_str().unwrap(), None)]
+        );
+
+        let tracking = FileTracking {
+            files: Arc::new(record(false)),
+            ..tracking
+        };
+        assert!(delivered(&registry, &tracking, &holding(), &[&file]).is_empty());
     }
 
     #[test]
@@ -2124,9 +3688,10 @@ mod tests {
         .is_none());
 
         let answers = answer_held_removals(
-            &mut pending.borrow_mut(),
+            &pending,
             std::slice::from_ref(&after),
             &tracking,
+            &make_set(),
             Instant::now(),
         );
         match answers.as_slice() {
@@ -2279,12 +3844,8 @@ mod tests {
         assert!(files.removed.lock().unwrap().is_empty());
 
         let second = vec![after.clone()];
-        let answers = answer_held_removals(
-            &mut pending.borrow_mut(),
-            &second,
-            &tracking,
-            Instant::now(),
-        );
+        let answers =
+            answer_held_removals(&pending, &second, &tracking, &make_set(), Instant::now());
         match answers.as_slice() {
             [(
                 note_id,
@@ -2344,9 +3905,10 @@ mod tests {
 
         fs::rename(&parked, &path).unwrap();
         let answers = answer_held_removals(
-            &mut pending.borrow_mut(),
+            &pending,
             std::slice::from_ref(&path),
             &tracking,
+            &make_set(),
             Instant::now() + hold_window(DEBOUNCE_WINDOW),
         );
         assert!(answers.is_empty(), "saw {answers:?}");
@@ -2356,13 +3918,11 @@ mod tests {
     }
 
     #[test]
-    fn another_file_at_the_path_is_not_the_note_s_file_come_back() {
-        // The note's file is gone and something else holds its path: another
-        // program's write, or a save Jotra let through during the hold. The
-        // path answers the same for both and for the file itself, so the path
-        // is not what is asked — the id is. Forgetting the hold here would
-        // leave the tab bound to a file it never opened, and the next save
-        // would write over it (ADR-033 §12).
+    fn another_file_at_the_path_when_the_wait_ends_is_a_change_and_no_deletion() {
+        // The file was deleted and written again before the removal was
+        // settled: another program's rewrite, or a file put back from a copy.
+        // The tab is on a path with a file at it, so it hears what that file
+        // holds and its saves go on.
         let dir = tempdir().unwrap();
         let path = dir.path().join("note.md");
         fs::write(&path, b"as jotra left it").unwrap();
@@ -2388,26 +3948,74 @@ mod tests {
         .is_none());
 
         fs::write(&path, b"somebody else's file").unwrap();
-        let answers = answer_held_removals(
-            &mut pending.borrow_mut(),
-            std::slice::from_ref(&path),
-            &tracking,
-            Instant::now() + hold_window(DEBOUNCE_WINDOW),
+        let told = announced_after_the_wait(&pending, &tracking);
+
+        assert_eq!(
+            changes(&told),
+            [(&ExternalChange::Modified, path.to_str().unwrap(), None)]
         );
-        assert_eq!(answers.len(), 1, "saw {answers:?}");
-        assert!(matches!(
-            &answers[0].1,
-            JotraEvent::BufferExternal {
-                change: ExternalChange::Removed,
-                ..
-            }
-        ));
+        assert!(files.removed.lock().unwrap().is_empty());
         assert!(files.moved.lock().unwrap().is_empty());
+        assert_eq!(
+            files.returned.lock().unwrap().last(),
+            Some(&path),
+            "the file that is there now is the one the tab is on"
+        );
         assert_eq!(
             fs::read(&path).unwrap(),
             b"somebody else's file",
             "the file that is there now was written over"
         );
+    }
+
+    #[test]
+    fn a_file_found_where_it_went_is_followed_past_another_one_at_its_path() {
+        // One delivery names both: the tab's own file under its new name, and
+        // the file another program put where it was.
+        let dir = tempdir().unwrap();
+        let archive = dir.path().join("archive");
+        fs::create_dir(&archive).unwrap();
+        let (path, moved_to) = (dir.path().join("note.md"), archive.join("note.md"));
+        fs::write(&path, b"as jotra left it").unwrap();
+        let identity = crate::watcher::identity::read_identity(&path);
+        fs::rename(&path, &moved_to).unwrap();
+        let (tracking, files) = tracking_with(RecordingFiles {
+            identity,
+            last: Some(last_read(b"as jotra left it")),
+            ..RecordingFiles::default()
+        });
+        let pending = holding();
+        assert!(open_note_vanished(
+            "note-1",
+            &path,
+            &VanishedContext {
+                hold: &pending,
+                batch: std::slice::from_ref(&path),
+                tracking: &tracking,
+            },
+        )
+        .is_none());
+
+        fs::write(&path, b"somebody else's file").unwrap();
+        let answers = answer_held_removals(
+            &pending,
+            &[path.clone(), moved_to.clone()],
+            &tracking,
+            &make_set(),
+            Instant::now(),
+        );
+
+        let told: Vec<JotraEvent> = answers.into_iter().map(|(_, event)| event).collect();
+        assert_eq!(
+            changes(&told),
+            [(
+                &ExternalChange::Moved,
+                path.to_str().unwrap(),
+                moved_to.to_str()
+            )]
+        );
+        assert!(files.removed.lock().unwrap().is_empty());
+        assert!(pending.borrow().is_empty());
     }
 
     #[test]
@@ -2471,6 +4079,7 @@ mod tests {
             probe: Arc::new(BlindProbe),
             files: tracking.files.clone(),
             holds: Default::default(),
+            told: Default::default(),
         };
         let event = open_note_vanished(
             "note-1",
@@ -2531,6 +4140,7 @@ mod tests {
             }),
             files: tracking.files.clone(),
             holds: Default::default(),
+            told: Default::default(),
         };
         let event = open_note_vanished(
             "note-1",
@@ -3455,8 +5065,8 @@ mod tests {
         let file = repo.path().join("one.md");
         fs::write(&file, b"x").unwrap();
 
-        let Harness { mut registry, .. } = registry_with(false, false, notes.path());
-        registry.watch_parent_of("note-1", &file);
+        let Harness { registry, .. } = registry_with(false, false, notes.path());
+        registry.watch_parent_of("note-1", &ignore_key_path(&file));
         registry.set_notes_root(moved_to.path());
 
         assert_eq!(registry.watched_dirs().len(), 1);
@@ -3465,7 +5075,7 @@ mod tests {
         let inside_new_root = moved_to.path().join("today.md");
         fs::write(&inside_new_root, b"x").unwrap();
         assert_eq!(
-            registry.watch_parent_of("note-2", &inside_new_root),
+            registry.watch_parent_of("note-2", &ignore_key_path(&inside_new_root)),
             WatchOutcome::AlreadyCovered
         );
     }
@@ -3481,11 +5091,11 @@ mod tests {
         fs::write(&file, b"x").unwrap();
 
         let Harness {
-            mut registry,
+            registry,
             native_released: released,
             ..
         } = registry_with(false, false, notes.path());
-        registry.watch_parent_of("note-1", &file);
+        registry.watch_parent_of("note-1", &ignore_key_path(&file));
         assert_eq!(registry.watched_dirs().len(), 1);
 
         registry.set_notes_root(elsewhere.path());
@@ -3514,18 +5124,33 @@ mod tests {
         fs::write(&note, b"x").unwrap();
 
         let Harness {
-            mut registry,
+            registry,
             native_watched: native_log,
             ..
         } = registry_with(false, false, notes.path());
 
         assert_eq!(
-            registry.watch_parent_of("note-1", &note),
+            registry.watch_parent_of("note-1", &ignore_key_path(&note)),
             WatchOutcome::AlreadyCovered
         );
         assert!(native_log.lock().unwrap().is_empty());
 
         registry.set_notes_root(moved_to.path());
+
+        assert!(
+            native_log.lock().unwrap().is_empty(),
+            "a folder on a disk that no longer answers is not read here"
+        );
+        assert_eq!(registry.kind(notes.path()), None);
+        assert_eq!(registry.note_at(&note).as_deref(), Some("note-1"));
+
+        let left = registry.take_left_dirs();
+        assert_eq!(left, vec![ignore_key_path(notes.path())]);
+        assert!(
+            registry.take_left_dirs().is_empty(),
+            "another thread asks about it already"
+        );
+        assert!(registry.arm_left(&left[0]));
 
         assert_eq!(
             registry.kind(notes.path()),
@@ -3534,6 +5159,102 @@ mod tests {
         );
         assert_eq!(native_log.lock().unwrap().len(), 1);
         assert_eq!(registry.note_at(&note).as_deref(), Some("note-1"));
+        assert!(
+            !registry.arm_left(&left[0]),
+            "a folder already watched is not watched twice"
+        );
+        assert_eq!(native_log.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_folder_the_notes_root_came_back_to_is_never_watched_twice() {
+        let notes = tempdir().unwrap();
+        let elsewhere = tempdir().unwrap();
+        let note = notes.path().join("today.md");
+        fs::write(&note, b"x").unwrap();
+        let Harness {
+            registry,
+            native_watched: native_log,
+            native_released: released,
+            ..
+        } = registry_with(false, false, notes.path());
+        registry.watch_parent_of("note-1", &ignore_key_path(&note));
+
+        registry.set_notes_root(elsewhere.path());
+        registry.set_notes_root(notes.path());
+
+        assert!(
+            registry.take_left_dirs().is_empty(),
+            "the notes watcher has it"
+        );
+        assert!(!registry.arm_left(&ignore_key_path(notes.path())));
+        assert!(native_log.lock().unwrap().is_empty());
+        assert!(
+            released.lock().unwrap().is_empty(),
+            "there was no watch to let go"
+        );
+        assert_eq!(registry.note_at(&note).as_deref(), Some("note-1"));
+    }
+
+    #[test]
+    fn a_file_opened_in_a_folder_the_notes_root_left_has_it_watched() {
+        let notes = tempdir().unwrap();
+        let elsewhere = tempdir().unwrap();
+        for name in ["one.md", "two.md"] {
+            fs::write(notes.path().join(name), b"x").unwrap();
+        }
+        let Harness { registry, .. } = registry_with(false, false, notes.path());
+        registry.watch_parent_of("note-1", &ignore_key_path(&notes.path().join("one.md")));
+        registry.set_notes_root(elsewhere.path());
+
+        assert_eq!(
+            registry.watch_parent_of("note-2", &ignore_key_path(&notes.path().join("two.md"))),
+            WatchOutcome::Watching(WatcherKind::Native)
+        );
+        assert!(registry.take_left_dirs().is_empty());
+        assert_eq!(
+            registry.note_at(&notes.path().join("one.md")).as_deref(),
+            Some("note-1")
+        );
+    }
+
+    /// What changed in a folder while nothing watched it is told once it is
+    /// watched: the folder's own backend only reports what comes after.
+    #[test]
+    fn a_file_deleted_before_its_folder_is_watched_again_is_still_told() {
+        let notes = tempdir().unwrap();
+        let elsewhere = tempdir().unwrap();
+        let note = notes.path().join("today.md");
+        fs::write(&note, b"x").unwrap();
+        let bus = Arc::new(EventBus::new());
+        let (heard, told) = mpsc::channel();
+        let heard = Mutex::new(heard);
+        bus.subscribe(move |event| {
+            if let JotraEvent::BufferExternal {
+                buffer_id, change, ..
+            } = event
+            {
+                let _ = heard
+                    .lock()
+                    .unwrap()
+                    .send((buffer_id.clone(), change.clone()));
+            }
+        });
+        let watcher =
+            start_open_file_watcher(bus, make_set(), notes.path(), FileTracking::untracked())
+                .unwrap();
+        watcher
+            .registry()
+            .watch_parent_of("note-1", &ignore_key_path(&note));
+        watcher.registry().set_notes_root(elsewhere.path());
+        fs::remove_file(&note).unwrap();
+
+        watcher.watch_left();
+
+        assert_eq!(
+            told.recv_timeout(Duration::from_secs(10)),
+            Ok(("note-1".to_string(), ExternalChange::Removed))
+        );
     }
 
     #[test]
@@ -3543,10 +5264,11 @@ mod tests {
         let note = notes.path().join("today.md");
         fs::write(&note, b"x").unwrap();
 
-        let Harness { mut registry, .. } = registry_with(true, true, notes.path());
-        registry.watch_parent_of("note-1", &note);
+        let Harness { registry, .. } = registry_with(true, true, notes.path());
+        registry.watch_parent_of("note-1", &ignore_key_path(&note));
 
         registry.set_notes_root(moved_to.path());
+        assert!(!registry.arm_left(&ignore_key_path(notes.path())));
 
         assert!(registry.watched_dirs().is_empty());
         assert_eq!(
@@ -3559,7 +5281,7 @@ mod tests {
         // to the backends rather than trusting a record of a folder no longer
         // held, and closing the tab afterwards finds nothing to release.
         assert_eq!(
-            registry.watch_parent_of("note-1", &note),
+            registry.watch_parent_of("note-1", &ignore_key_path(&note)),
             WatchOutcome::Unwatchable
         );
         registry.unwatch_parent_of("note-1");
@@ -3578,8 +5300,8 @@ mod tests {
         fs::write(&note, b"x").unwrap();
         fs::write(&other, b"x").unwrap();
 
-        let Harness { mut registry, .. } = registry_with(false, false, notes.path());
-        registry.watch_parent_of("note-1", &note);
+        let Harness { registry, .. } = registry_with(false, false, notes.path());
+        registry.watch_parent_of("note-1", &ignore_key_path(&note));
 
         assert_eq!(registry.note_at(&note).as_deref(), Some("note-1"));
         assert_eq!(

@@ -1,7 +1,12 @@
 use crate::poison::recover_poison;
 use crate::watcher::changes_only::ChangesOnly;
+use crate::watcher::folders::FoldersSeen;
 use crate::watcher::moves::FileTracking;
-use crate::watcher::open_files::{answer_held_removals, open_delivery, OpenNotes, VanishedContext};
+use crate::watcher::open_files::{
+    answer_held_removals, is_absence, is_worth_a_look, open_delivery, report_indirect_change,
+    with_the_edit, OpenNotes, VanishedContext,
+};
+use crate::watcher::spelling::is_same_path;
 use jotra_core::events::bus::{EventBus, JotraEvent};
 use jotra_core::watcher::budget::{Emission, EmissionBudget, SweptPaths};
 use jotra_core::watcher::ignore::{IgnoreStamps, SuppressDecision, DEFAULT_IGNORE_TTL};
@@ -180,6 +185,35 @@ impl WatcherHandle {
 
     fn send(&self, batch: DebouncedEventBatch) -> Result<(), WatcherStopped> {
         self.deliveries.send(Ok(batch)).map_err(|_| WatcherStopped)
+    }
+}
+
+/// Owner of the inbox watcher: its stream, and the thread that judges what the
+/// stream delivers. Dropping it ends both.
+pub struct InboxWatcher {
+    stream: WatcherHandle,
+    judging: std::thread::JoinHandle<InboxEvents>,
+}
+
+impl InboxWatcher {
+    /// [`WatcherHandle::deliver`].
+    pub fn deliver(&self, paths: &[PathBuf]) -> Result<(), WatcherStopped> {
+        self.stream.deliver(paths)
+    }
+
+    /// [`WatcherHandle::deliver_rescan`].
+    pub fn deliver_rescan(&self) -> Result<(), WatcherStopped> {
+        self.stream.deliver_rescan()
+    }
+
+    /// Ends the watch and answers what its thread held, or `None` when the
+    /// thread panicked.
+    ///
+    /// What was delivered before is judged first. A change still inside the
+    /// debounce window was not, and goes with the stream.
+    pub fn stop(self) -> Option<InboxEvents> {
+        drop(self.stream);
+        self.judging.join().ok()
     }
 }
 
@@ -511,7 +545,7 @@ pub fn start_inbox_watcher(
     bus: Arc<EventBus>,
     root: PathBuf,
     ignore_set: IgnoreSet,
-) -> Result<WatcherHandle, Box<dyn std::error::Error>> {
+) -> Result<InboxWatcher, Box<dyn std::error::Error>> {
     let (tx, rx) = mpsc::channel::<DebounceEventResult>();
 
     let mut debouncer = new_changes_debouncer(Duration::from_millis(500), tx.clone())?;
@@ -528,7 +562,7 @@ pub fn start_inbox_watcher(
         "inbox watcher started"
     );
 
-    std::thread::spawn(move || {
+    let judging = std::thread::spawn(move || {
         while let Ok(result) = rx.recv() {
             match result {
                 Ok(batch) => {
@@ -549,11 +583,15 @@ pub fn start_inbox_watcher(
             }
         }
         info!("inbox watcher thread exiting");
+        inbox
     });
 
-    Ok(WatcherHandle {
-        _debouncer: debouncer,
-        deliveries: tx,
+    Ok(InboxWatcher {
+        stream: WatcherHandle {
+            _debouncer: debouncer,
+            deliveries: tx,
+        },
+        judging,
     })
 }
 
@@ -563,8 +601,11 @@ pub fn start_inbox_watcher(
 pub struct InboxEvents {
     root: PathBuf,
     preexisting: std::collections::HashSet<PathBuf>,
-    /// The arrivals already announced, which a rescan does not announce again.
-    arrived: HashSet<PathBuf>,
+    /// The files judged since, whatever came of it, and the files of each
+    /// folder that came: the platform names the folder and none of them.
+    judged: HashSet<PathBuf>,
+    /// The folders whose files are in one of the two sets above.
+    folders: HashSet<PathBuf>,
     ignore_set: IgnoreSet,
     seen: LastSeen,
 }
@@ -573,11 +614,12 @@ impl InboxEvents {
     /// Takes the snapshot of what `root` holds now, which is the arrival
     /// discriminator, so it is made after the watch is registered.
     pub fn new(root: PathBuf, ignore_set: IgnoreSet) -> Self {
-        let preexisting = snapshot_files(&root);
+        let Snapshot { files, folders } = Snapshot::of(&root);
         Self {
             root,
-            preexisting,
-            arrived: HashSet::new(),
+            preexisting: files,
+            judged: HashSet::new(),
+            folders,
             ignore_set,
             seen: LastSeen::new(),
         }
@@ -589,11 +631,23 @@ impl InboxEvents {
     }
 
     /// The files the folder holds that were not there at the start and have
-    /// not been announced since, for when the platform lost changes.
+    /// not been judged since, for when the platform lost changes.
     pub fn unreported(&self) -> Vec<PathBuf> {
-        snapshot_files(&self.root)
+        Snapshot::of(&self.root)
+            .files
             .into_iter()
-            .filter(|path| !self.preexisting.contains(path) && !self.arrived.contains(path))
+            .filter(|path| !self.preexisting.contains(path) && !self.judged.contains(path))
+            .collect()
+    }
+
+    /// The files that were there at the start or have been judged since, named
+    /// from the folder on: none of them is an arrival nobody was told of.
+    pub fn settled(&self) -> HashSet<PathBuf> {
+        self.preexisting
+            .iter()
+            .chain(&self.judged)
+            .filter_map(|path| path.strip_prefix(&self.root).ok())
+            .map(Path::to_path_buf)
             .collect()
     }
 
@@ -607,34 +661,75 @@ impl InboxEvents {
             &mut self.seen,
             DEFAULT_IGNORE_TTL,
             now,
-        )?;
-        self.arrived.insert(path.to_path_buf());
-        Some(event)
+        );
+        self.settle(&ignore_key_path(path));
+        event
     }
-}
 
-/// Collects every regular file under `root`, recursively. The snapshot is
-/// the arrival discriminator (ADR-024): events for paths in this set are
-/// pre-existing backlog or modifications, never arrivals.
-fn snapshot_files(root: &Path) -> std::collections::HashSet<PathBuf> {
-    let mut files = std::collections::HashSet::new();
-    let mut stack = vec![root.to_path_buf()];
-    while let Some(dir) = stack.pop() {
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            match entry.file_type() {
-                Ok(t) if t.is_dir() => stack.push(path),
-                Ok(t) if t.is_file() => {
-                    files.insert(path);
+    /// Records that `path`, spelled as the disk has it, was judged. Nothing is
+    /// recorded of one that is gone: what is put there next is new.
+    fn settle(&mut self, path: &Path) {
+        // A link leads out of the folder, and no snapshot goes through one.
+        if !path.starts_with(&self.root) {
+            return;
+        }
+        match std::fs::symlink_metadata(path) {
+            Ok(at) if at.is_dir() => {
+                if !self.folders.contains(path) {
+                    let Snapshot { files, folders } = Snapshot::of(path);
+                    self.judged.extend(files);
+                    self.folders.extend(folders);
                 }
-                _ => {}
+            }
+            Ok(_) => {
+                if !self.preexisting.contains(path) {
+                    self.judged.insert(path.to_path_buf());
+                }
+            }
+            Err(_) => {
+                self.judged.remove(path);
+                if self.folders.remove(path) {
+                    self.judged.retain(|file| !file.starts_with(path));
+                    self.folders.retain(|folder| !folder.starts_with(path));
+                }
             }
         }
     }
-    files
+}
+
+/// Every regular file under a folder, and every folder from it on down.
+///
+/// The one taken when the watch starts is the arrival discriminator (ADR-024):
+/// events for its files are pre-existing backlog or modifications, never
+/// arrivals.
+#[derive(Default)]
+struct Snapshot {
+    files: HashSet<PathBuf>,
+    folders: HashSet<PathBuf>,
+}
+
+impl Snapshot {
+    fn of(root: &Path) -> Self {
+        let mut snapshot = Self::default();
+        let mut stack = vec![root.to_path_buf()];
+        while let Some(dir) = stack.pop() {
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                match entry.file_type() {
+                    Ok(t) if t.is_dir() => stack.push(path),
+                    Ok(t) if t.is_file() => {
+                        snapshot.files.insert(path);
+                    }
+                    _ => {}
+                }
+            }
+            snapshot.folders.insert(dir);
+        }
+        snapshot
+    }
 }
 
 /// What one *delivered* inbox event is worth saying, or nothing.
@@ -736,7 +831,9 @@ pub fn classify_inbox_event_with(
 /// Starts a recursive watcher on the notes `root`, emitting
 /// [`JotraEvent::NotesChanged`] for a file another program created, changed or
 /// removed there, and [`JotraEvent::BufferExternal`] as well when that file is
-/// open in a tab.
+/// open in a tab. A folder that was made, renamed, moved or removed is named
+/// the same way and stands for the files in it: the platform names nothing
+/// else.
 ///
 /// This keeps the index honest about a folder the user also edits from
 /// Obsidian, a phone, or a sync client, and it is the whole route by which a
@@ -760,7 +857,7 @@ pub fn classify_inbox_event_with(
 ///
 /// Telling an open tab is outside that cap and bounded another way: by how many
 /// tabs are open, deduplicated per batch, so a folder being churned through
-/// costs at most one message per open tab per window however many files moved.
+/// costs at most one look per open tab per window however many files moved.
 /// Capping it would mean a tab losing the one change its user cares about
 /// because five hundred files they have never opened moved in the same second.
 pub fn start_notes_watcher(
@@ -826,6 +923,8 @@ pub struct NotesDeliveries {
     /// Across deliveries: a change delivered twice arrives in a later batch
     /// the second time, so a record scoped to one batch would never see it.
     seen: LastSeen,
+    /// Across deliveries too: a folder is named again for what changed in it.
+    folders: FoldersSeen,
     /// A removal waits for the delivery that might answer it, so the wait ends
     /// at its deadline as well as at the sweep's.
     pending: RefCell<PendingRemovals>,
@@ -849,6 +948,7 @@ impl NotesDeliveries {
             tracking,
             budget: EmissionBudget::new(),
             seen: LastSeen::new(),
+            folders: FoldersSeen::default(),
             pending,
         }
     }
@@ -874,7 +974,7 @@ impl NotesDeliveries {
     /// Emits what is owed at `now` with no delivery to answer it.
     pub fn on_deadline(&mut self, now: Instant, mut emit: impl FnMut(JotraEvent)) {
         let answers =
-            answer_held_removals(&mut self.pending.borrow_mut(), &[], &self.tracking, now);
+            answer_held_removals(&self.pending, &[], &self.tracking, &self.ignore_set, now);
         for (_, event) in answers {
             emit(event);
         }
@@ -888,18 +988,21 @@ impl NotesDeliveries {
     }
 
     /// Emits what a platform that lost changes leaves to say: the folder is
-    /// swept, and every open note in it is looked at as if it had been named.
+    /// swept, and every open note in it is looked at as if it had been named,
+    /// except where its tab has read nothing yet.
     pub fn rescan(&mut self, now: impl FnMut() -> Instant, mut emit: impl FnMut(JotraEvent)) {
         info!(
             root = %file_name_only(&self.root.to_string_lossy()),
             "changes in the notes folder were lost; sweeping"
         );
+        self.folders.forget_all();
         let resolved = ignore_key_path(&self.root);
         let open: Vec<DebouncedEvent> = self
             .open_notes
-            .open_files()
+            .notes_reached_by(&resolved)
             .iter()
-            .filter_map(|file| file.strip_prefix(&resolved).ok())
+            .filter(|note| is_worth_a_look(self.tracking.files.as_ref(), note))
+            .filter_map(|note| note.file.strip_prefix(&resolved).ok())
             .map(|rel| DebouncedEvent::new(self.root.join(rel), DebouncedEventKind::Any))
             .collect();
         self.deliver(&open, now, &mut emit);
@@ -914,13 +1017,18 @@ impl NotesDeliveries {
         mut now: impl FnMut() -> Instant,
         mut emit: impl FnMut(JotraEvent),
     ) {
-        // One tab message per note per delivered batch, the same rule the
-        // open-file watcher runs on, off the same code: a note moved inside the
-        // notes folder arrives as its old path leaving and its new one
-        // appearing in the same window, and the removal this delivery answers
-        // is that note's message for it.
-        let (batch, mut told, answers) =
-            open_delivery(events, &self.pending, &self.tracking, now());
+        // One look per note per delivered batch, the same rule the open-file
+        // watcher runs on, off the same code: a note moved inside the notes
+        // folder arrives as its old path leaving and its new one appearing in
+        // the same window, and what the removal this delivery answers becomes
+        // is all the delivery says to that note.
+        let (batch, mut told, answers) = open_delivery(
+            events,
+            &self.pending,
+            &self.tracking,
+            &self.ignore_set,
+            now(),
+        );
         for event in answers {
             emit(event);
         }
@@ -931,40 +1039,65 @@ impl NotesDeliveries {
         };
         for event in events {
             let at = now();
-            let domain_event = match report_notes_event(
+            // A folder that was renamed is reported by its own path, and a file
+            // by a spelling of its name that no tab need hold, so the tabs
+            // either reaches are found before the path is classified as the
+            // change to the folder it also is.
+            if is_in_the_notes_tree(&self.root, &event.path) {
+                for for_tab in report_indirect_change(
+                    &ignore_key_path(&event.path),
+                    self.open_notes.as_ref(),
+                    &self.ignore_set,
+                    &mut told,
+                    at,
+                    &vanished,
+                ) {
+                    emit(for_tab);
+                }
+            }
+            let report = report_notes_event(
                 &event.path,
                 &self.root,
                 &self.ignore_set,
                 &mut self.seen,
                 DEFAULT_IGNORE_TTL,
                 at,
-            ) {
-                NotesReport::Change(domain_event) => domain_event,
-                // The path is the tab's business even where the classifier has
-                // nothing to say about it, and the route reads it, so it runs
-                // only on a sighting that is news.
-                NotesReport::Suppressed => {
-                    if let Some(for_tab) = route_replaced_note_to_open_tab(
-                        &event.path,
-                        &self.root,
-                        self.open_notes.as_ref(),
-                        &mut told,
-                        &vanished,
-                    ) {
-                        emit(for_tab);
-                    }
-                    continue;
+            );
+            // The path is the tab's business even where the classifier has
+            // nothing to say about it, and the route reads it, so it runs only
+            // on a sighting that is news.
+            if matches!(report, NotesReport::Suppressed) {
+                let for_tab = route_replaced_note_to_open_tab(
+                    &event.path,
+                    &self.root,
+                    self.open_notes.as_ref(),
+                    &mut told,
+                    &vanished,
+                );
+                with_the_edit(for_tab, &self.ignore_set, at, &vanished).for_each(&mut emit);
+            }
+            let domain_event = match report {
+                NotesReport::Change(domain_event) => {
+                    // A file is at the path, or nothing is.
+                    self.folders.went(&event.path);
+                    domain_event
                 }
-                NotesReport::NothingNew => continue,
+                // A folder's size and time say neither what it is called now
+                // nor whether it opened, so a sighting settles nothing here.
+                NotesReport::Suppressed | NotesReport::NothingNew => {
+                    match folder_that_came(&event.path, &self.root, &mut self.folders) {
+                        Some(domain_event) => domain_event,
+                        None => continue,
+                    }
+                }
             };
-            if let Some(for_tab) = route_notes_change_to_open_tab(
+            let for_tab = route_notes_change_to_open_tab(
                 &domain_event,
                 self.open_notes.as_ref(),
                 &mut told,
                 &vanished,
-            ) {
-                emit(for_tab);
-            }
+            );
+            with_the_edit(for_tab, &self.ignore_set, at, &vanished).for_each(&mut emit);
             match self.budget.admit(at) {
                 Emission::Name => emit(domain_event),
                 Emission::Sweep => {
@@ -1008,14 +1141,15 @@ pub fn route_notes_change_to_open_tab(
 /// a tab holds that exact path.
 ///
 /// [`classify_notes_event`] answers `None` for a path outside the root, a name
-/// another client owns, a write Jotra made, and a path holding something other
-/// than a regular file. Only the last is the tab's business, and only where a
-/// tab is on it: a note's file replaced by a folder of the same name is a file
-/// that went, and dropping the event left the tab carrying the dead file's id
-/// and saving into a raw `Is a directory` rather than saying the file is gone.
+/// another client owns, a write Jotra made, a path that cannot be looked at, and
+/// one holding something other than a regular file. Only the last is the tab's
+/// business, and only where a tab is on it: a note's file replaced by a folder
+/// of the same name is a file that went, and dropping the event left the tab
+/// carrying the dead file's id and saving into a raw `Is a directory` rather
+/// than saying the file is gone.
 ///
-/// The index and the frontend are told nothing, which is right — a folder is
-/// not a note change — so this costs the emission budget nothing either.
+/// Telling the tab costs the emission budget nothing. Whether the index and the
+/// frontend hear of what is at the path now is [`folder_that_came`]'s to say.
 pub fn route_replaced_note_to_open_tab(
     path: &Path,
     root: &Path,
@@ -1023,7 +1157,7 @@ pub fn route_replaced_note_to_open_tab(
     told: &mut HashSet<String>,
     vanished: &VanishedContext<'_>,
 ) -> Option<JotraEvent> {
-    if !path.starts_with(root) || jotra_core::workspace::path_has_notes_ignored_name(root, path) {
+    if !is_in_the_notes_tree(root, path) {
         return None;
     }
     // A path holding nothing is already a change the classifier reports, and a
@@ -1036,6 +1170,38 @@ pub fn route_replaced_note_to_open_tab(
         return None;
     }
     super::open_files::open_note_change(&note_id, path, true, vanished)
+}
+
+/// The change a delivered path is when it holds a folder that was not there
+/// before: one made, renamed, moved in, put back or opened to Jotra.
+///
+/// [`classify_notes_event`] names files, and the files such a folder brought
+/// are named by nothing, so the folder is, and stands for them. One that was
+/// there already only had something in it change, which has an event of its own
+/// ([`FoldersSeen`]).
+fn folder_that_came(path: &Path, root: &Path, folders: &mut FoldersSeen) -> Option<JotraEvent> {
+    let came = path != root && is_in_the_notes_tree(root, path) && folders.came(path);
+    came.then(|| JotraEvent::NotesChanged {
+        path: path.to_string_lossy().into_owned(),
+        removed: false,
+    })
+}
+
+/// Whether the disk has what is at `path`, inside `root`, under another
+/// spelling of its name.
+fn is_an_old_spelling(root: &Path, path: &Path) -> bool {
+    let Ok(inside) = path.strip_prefix(root) else {
+        return false;
+    };
+    let named = ignore_key_path(root).join(inside);
+    let on_disk = ignore_key_path(path);
+    named != on_disk && is_same_path(&named, &on_disk)
+}
+
+/// Whether `path` is under `root` and under no name the notes folder leaves to
+/// another program.
+fn is_in_the_notes_tree(root: &Path, path: &Path) -> bool {
+    path.starts_with(root) && !jotra_core::workspace::path_has_notes_ignored_name(root, path)
 }
 
 /// The event that stands for "more changed in the notes folder than is worth
@@ -1055,13 +1221,15 @@ pub fn notes_swept(root: &Path) -> JotraEvent {
 #[derive(Debug)]
 pub enum NotesReport {
     /// The file is exactly as this watcher last looked at it, so the event is
-    /// the echo of a read of its own and nothing reads it again.
+    /// the echo of a read of its own and nothing reads it again. A folder that
+    /// looks the same can still be one that came ([`folder_that_came`]).
     NothingNew,
     /// Nothing [`classify_notes_event`] will name: a path outside the root, a
-    /// name another client owns, a write Jotra made, or a path holding
-    /// something other than a regular file. Only a tab sitting on that exact
-    /// path still has business with it
-    /// ([`route_replaced_note_to_open_tab`]).
+    /// name another client owns, a write Jotra made, a path that cannot be
+    /// looked at, or one holding something other than a regular file. A tab
+    /// sitting on that exact path still has business with it
+    /// ([`route_replaced_note_to_open_tab`]), and a folder can have come with
+    /// files in it ([`folder_that_came`]).
     Suppressed,
     /// A change to the notes folder, to name.
     Change(JotraEvent),
@@ -1085,6 +1253,10 @@ impl NotesReport {
 /// the file exactly as this watcher last found it is dropped before anything
 /// opens it, which is what keeps a classification's own read from arriving
 /// back as the next change on Linux ([`jotra_core::watcher::sighting`]).
+///
+/// A file renamed in case and back is as it was last found under both of its
+/// names, so a name the disk spells otherwise is a change however the file
+/// looks.
 pub fn report_notes_event(
     path: &Path,
     root: &Path,
@@ -1093,7 +1265,8 @@ pub fn report_notes_event(
     ttl: Duration,
     now: Instant,
 ) -> NotesReport {
-    if !seen.is_news(path, look_at(path), now, DEFAULT_SIGHTING_TTL) {
+    let is_news = seen.is_news(path, look_at(path), now, DEFAULT_SIGHTING_TTL);
+    if !is_news && !is_an_old_spelling(root, path) {
         return NotesReport::NothingNew;
     }
     match classify_notes_event(path, root, ignore_set, ttl, now) {
@@ -1112,7 +1285,8 @@ pub fn report_notes_event(
 /// file — and a write Jotra itself made, which the ignore set recognises by
 /// canonical path and content fingerprint under the source namespace (ADR-028
 /// section 6). A note under `vendor/` or `build/` is a note like any other
-/// (section 7).
+/// (section 7). A path that cannot be looked at, in a folder closed to Jotra, is
+/// suppressed as well: nothing says that the file went.
 ///
 /// Filtering those names is a correctness rule rather than a tidiness one:
 /// `write_atomic` persists through a `NamedTempFile` created beside its target,
@@ -1142,20 +1316,18 @@ pub fn classify_notes_event_with(
     now: Instant,
     reads: FileReads<'_>,
 ) -> Option<JotraEvent> {
-    if !path.starts_with(root) {
-        return None;
-    }
-    if jotra_core::workspace::path_has_notes_ignored_name(root, path) {
+    if !is_in_the_notes_tree(root, path) {
         return None;
     }
     // A path with no file name is the root itself, which is not a change to a
     // note.
     path.file_name()?;
 
-    let removed = !path.exists();
-    if !removed && !std::fs::metadata(path).is_ok_and(|m| m.is_file()) {
-        return None;
-    }
+    let removed = match std::fs::metadata(path) {
+        Ok(metadata) if metadata.is_file() => false,
+        Err(error) if is_absence(&error) => true,
+        _ => return None,
+    };
 
     let key = jotra_core::watcher::ignore::source_key(&ignore_key_path(path));
     if is_writs_own_write(&key, path, ignore_set, ttl, now, reads) {
@@ -2033,6 +2205,180 @@ mod tests {
             classify_notes_event(&sub, root, &make_set(), DEFAULT_IGNORE_TTL, Instant::now())
                 .is_none(),
             "a folder inside the notes root must never surface as a note change"
+        );
+    }
+
+    /// A watcher over `root` with no file open in a tab.
+    fn watching(root: &Path) -> NotesDeliveries {
+        NotesDeliveries::new(
+            root.to_path_buf(),
+            make_set(),
+            Arc::new(crate::watcher::open_files::NoOpenNotes),
+            FileTracking::untracked(),
+        )
+    }
+
+    /// What a delivery of `paths` at `at` says changed, and whether it went.
+    fn named_at(
+        watcher: &mut NotesDeliveries,
+        paths: &[&Path],
+        at: Instant,
+    ) -> Vec<(PathBuf, bool)> {
+        let mut named = Vec::new();
+        watcher.deliver(
+            &paths
+                .iter()
+                .map(|path| DebouncedEvent::new(path.to_path_buf(), DebouncedEventKind::Any))
+                .collect::<Vec<_>>(),
+            || at,
+            |event| match event {
+                JotraEvent::NotesChanged { path, removed } => {
+                    named.push((PathBuf::from(path), removed));
+                }
+                other => panic!("expected a change in the notes folder, got {other:?}"),
+            },
+        );
+        named
+    }
+
+    #[test]
+    fn a_folder_is_named_when_it_came_or_went_and_not_for_a_save_in_it() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        let (projects, work) = (root.join("Projects"), root.join("Work"));
+        fs::create_dir(&projects).unwrap();
+        let mut watcher = watching(root);
+        let now = Instant::now();
+        assert_eq!(
+            named_at(&mut watcher, &[&projects], now),
+            [(projects.clone(), false)]
+        );
+
+        let plan = projects.join("Plan.md");
+        fs::write(&plan, b"# Plan\n").unwrap();
+        assert_eq!(
+            named_at(&mut watcher, &[&projects, &plan], now),
+            [(plan, false)],
+            "Windows names the folder a file was saved in as well"
+        );
+
+        fs::rename(&projects, &work).unwrap();
+        assert_eq!(
+            named_at(&mut watcher, &[&work, &projects], now),
+            [(work.clone(), false), (projects.clone(), true)]
+        );
+        fs::rename(&work, &projects).unwrap();
+        assert_eq!(
+            named_at(&mut watcher, &[&work, &projects], now),
+            [(work, true), (projects, false)],
+            "the same folder put back came again"
+        );
+    }
+
+    #[test]
+    fn the_notes_folder_and_what_another_tool_keeps_are_never_named_as_folders() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        let own = [".git", ".obsidian", ".jotra-tmp-a1b2"].map(|name| root.join(name));
+        for folder in &own {
+            fs::create_dir(folder).unwrap();
+        }
+        let [git, obsidian, temp] = &own;
+        let inside = obsidian.join("plugins");
+        fs::create_dir(&inside).unwrap();
+
+        assert_eq!(
+            named_at(
+                &mut watching(root),
+                &[root, git, obsidian, temp, &inside, Path::new("/elsewhere")],
+                Instant::now()
+            ),
+            []
+        );
+    }
+
+    #[test]
+    fn a_folder_seen_before_changes_were_lost_is_named_again() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        let projects = root.join("Projects");
+        fs::create_dir(&projects).unwrap();
+        let mut watcher = watching(root);
+        let named = [(projects.clone(), false)];
+        let start = Instant::now();
+        // Each time past the one a sighting of the path is kept.
+        let [second, lost, third] = [2, 4, 6].map(|times| start + DEFAULT_SIGHTING_TTL * times);
+
+        assert_eq!(named_at(&mut watcher, &[&projects], start), named);
+        assert_eq!(named_at(&mut watcher, &[&projects], second), []);
+        let mut swept = 0;
+        watcher.rescan(
+            || lost,
+            |event| swept += usize::from(matches!(event, JotraEvent::NotesSwept { .. })),
+        );
+        assert_eq!(swept, 1);
+        assert_eq!(
+            named_at(&mut watcher, &[&projects], third),
+            named,
+            "it can have gone and come back unheard"
+        );
+    }
+
+    #[test]
+    fn a_file_renamed_in_case_and_back_is_named_by_the_name_it_lost() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        let (small, large) = (root.join("plan.md"), root.join("Plan.md"));
+        fs::write(&small, b"# Plan\n").unwrap();
+        if !large.exists() {
+            return;
+        }
+        let mut watcher = watching(root);
+        let now = Instant::now();
+        fs::rename(&small, &large).unwrap();
+        assert_eq!(
+            named_at(&mut watcher, &[&small, &large], now),
+            [(small.clone(), false), (large.clone(), false)]
+        );
+
+        // The same size and time, well inside what a sighting is kept for.
+        fs::rename(&large, &small).unwrap();
+        assert_eq!(
+            named_at(&mut watcher, &[&large, &small], now),
+            [(large, false)]
+        );
+        assert_eq!(
+            named_at(&mut watcher, &[&small], now),
+            [],
+            "a file under its own name says nothing twice"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_note_in_a_folder_closed_to_jotra_is_not_called_gone() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        let projects = root.join("Projects");
+        let plan = projects.join("Plan.md");
+        fs::create_dir(&projects).unwrap();
+        fs::write(&plan, b"# Plan\n").unwrap();
+
+        fs::set_permissions(&projects, fs::Permissions::from_mode(0o000)).unwrap();
+        let named = named_at(&mut watching(root), &[&plan], Instant::now());
+        let is_closed = fs::metadata(&plan).is_err();
+        fs::set_permissions(&projects, fs::Permissions::from_mode(0o755)).unwrap();
+        // No folder is closed to root.
+        if !is_closed {
+            return;
+        }
+
+        assert_eq!(named, []);
+        fs::remove_file(&plan).unwrap();
+        assert_eq!(
+            named_at(&mut watching(root), &[&plan], Instant::now()),
+            [(plan, true)]
         );
     }
 

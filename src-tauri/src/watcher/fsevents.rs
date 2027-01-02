@@ -1,8 +1,8 @@
 //! macOS: one FSEvents stream over every folder an open file sits in.
 //!
 //! `notify`'s FSEvents backend stops, joins and restarts its stream on every
-//! `watch` and `unwatch`, on the calling thread, which is the main thread
-//! under the registry's lock, and the new stream starts from "now": a change
+//! `watch` and `unwatch`, on the calling thread, which every other caller of
+//! the backend waits for, and the new stream starts from "now": a change
 //! landing between the stop and the start is never reported, and the tab shows
 //! stale text with no prompt (TS-18).
 //!
@@ -17,10 +17,11 @@
 //! ([`jotra_core::watcher::sighting`]).
 //!
 //! `watch` waits for no stream. It lists the folder's entries, from metadata
-//! alone, and hands that listing to the stream thread. Once a stream that
-//! reports the folder is running, the thread lists the folder again and
-//! reports every entry that differs, so a change made after `watch` returned
-//! and before the stream ran is reported all the same, as it was by `notify`.
+//! alone, or takes the listing its caller made ([`super::poll`]), and hands it
+//! to the stream thread. Once a stream that reports the folder is running, the
+//! thread lists the folder again and reports every entry that differs, so a
+//! change made after `watch` returned and before the stream ran is reported all
+//! the same, as it was by `notify`.
 //!
 //! A stream that fails to start changes nothing that was running: the old
 //! stream keeps reporting its folders, and each folder no running stream
@@ -33,9 +34,15 @@
 //! before it reports anything live, and that replay took from 0.6 s to 3.4 s
 //! here, holding back every change made after the open for as long.
 //!
+//! FSEvents reports only what this computer does to a network volume. `watch`
+//! refuses a folder on one, and its caller polls the folder
+//! ([`super::open_files`]).
+//!
 //! The stream sees whole trees; only an entry directly inside a watched folder,
 //! or the folder itself, is passed on, which is the non-recursive watch every
-//! other backend gives.
+//! other backend gives. Changes FSEvents dropped are the exception: it names a
+//! folder above all of them, and asks for what is under it to be looked at
+//! again.
 
 use std::collections::{BTreeSet, HashMap};
 use std::ffi::{c_void, CStr};
@@ -46,17 +53,20 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use dispatch2::{DispatchQueue, DispatchQueueAttr, DispatchRetained};
+use notify::event::Flag;
 use notify::{Config, Event, EventHandler, EventKind, RecursiveMode, Watcher, WatcherKind};
 use objc2_core_foundation::{CFArray, CFRetained, CFString};
 use objc2_core_services::{
     kFSEventStreamCreateFlagFileEvents, kFSEventStreamCreateFlagNoDefer,
-    kFSEventStreamEventFlagHistoryDone, kFSEventStreamEventIdSinceNow, ConstFSEventStreamRef,
-    FSEventStreamContext, FSEventStreamCreate, FSEventStreamEventFlags, FSEventStreamEventId,
-    FSEventStreamInvalidate, FSEventStreamRef, FSEventStreamRelease, FSEventStreamSetDispatchQueue,
-    FSEventStreamStart, FSEventStreamStop,
+    kFSEventStreamEventFlagHistoryDone, kFSEventStreamEventFlagMustScanSubDirs,
+    kFSEventStreamEventIdSinceNow, ConstFSEventStreamRef, FSEventStreamContext,
+    FSEventStreamCreate, FSEventStreamEventFlags, FSEventStreamEventId, FSEventStreamInvalidate,
+    FSEventStreamRef, FSEventStreamRelease, FSEventStreamSetDispatchQueue, FSEventStreamStart,
+    FSEventStreamStop,
 };
 
-use super::poll::{changes, snapshot, Snapshot};
+use super::poll::{changes, first_listing, snapshot, Snapshot};
+use super::spelling::is_same_path;
 use crate::poison::recover_poison;
 
 /// How long a replaced stream keeps reporting after its successor started.
@@ -99,8 +109,25 @@ pub fn stream_roots(folders: &BTreeSet<PathBuf>) -> Vec<PathBuf> {
 
 /// Whether an event at `path` belongs to a folder in `folders`: the folder
 /// itself, or an entry directly inside it.
+///
+/// A folder that was renamed, moved or deleted is named as the program that did
+/// it typed its name, and the folders above it as the disk spells them. A stream
+/// over a folder above it delivers that in every spelling, and the stream over
+/// the folder itself only in the one it was started with.
 pub fn is_reported(path: &Path, folders: &BTreeSet<PathBuf>) -> bool {
-    folders.contains(path) || path.parent().is_some_and(|parent| folders.contains(parent))
+    folders.contains(path)
+        || path.parent().is_some_and(|parent| {
+            folders.contains(parent)
+                || folders
+                    .iter()
+                    .any(|folder| folder.parent() == Some(parent) && is_same_path(folder, path))
+        })
+}
+
+/// Whether changes dropped somewhere under `lost` can be ones a folder in
+/// `folders` reports: the folder is at it or below it.
+fn is_lost_for(lost: &Path, folders: &BTreeSet<PathBuf>) -> bool {
+    folders.iter().any(|folder| folder.starts_with(lost))
 }
 
 /// Starts the stream that reports `folders`, from `roots`.
@@ -160,6 +187,22 @@ impl FsEventsWatcher {
     }
 }
 
+/// Whether the volume `folder` is on belongs to this computer. One that cannot
+/// be asked about counts as belonging to it.
+fn is_on_this_computer(folder: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(folder) = std::ffi::CString::new(folder.as_os_str().as_bytes()) else {
+        return true;
+    };
+    // SAFETY: an all-zero `statfs` is a valid value of the plain C struct the call
+    // fills in.
+    let mut volume: libc::statfs = unsafe { std::mem::zeroed() };
+    // SAFETY: `folder` is NUL-terminated and outlives the call, and `volume` is a
+    // valid place for the answer.
+    let status = unsafe { libc::statfs(folder.as_ptr(), &mut volume) };
+    status != 0 || volume.f_flags & libc::MNT_LOCAL as u32 != 0
+}
+
 impl Watcher for FsEventsWatcher {
     fn new<F: EventHandler>(event_handler: F, config: Config) -> notify::Result<Self> {
         let poll_interval = config.poll_interval().unwrap_or(DEFAULT_POLL_INTERVAL);
@@ -176,7 +219,11 @@ impl Watcher for FsEventsWatcher {
         if self.folders.contains_key(path) {
             return Ok(());
         }
-        let before = snapshot(&resolved);
+        if !is_on_this_computer(&resolved) {
+            let reason = "what other computers do to a network volume is not reported";
+            return Err(notify::Error::generic(reason).add_path(path.to_path_buf()));
+        }
+        let before = first_listing(&resolved);
         self.folders.insert(path.to_path_buf(), resolved.clone());
         self.request(Some((resolved, before)));
         Ok(())
@@ -386,6 +433,16 @@ fn deliver(handler: &SharedHandler, paths: Vec<PathBuf>) {
     }
 }
 
+/// Tells the handler that changes under `lost` were dropped, so nothing names
+/// what has to be looked at again.
+fn ask_for_rescan(handler: &SharedHandler, lost: PathBuf) {
+    recover_poison(handler.lock(), "watcher::fsevents::ask_for_rescan").handle_event(Ok(
+        Event::new(EventKind::Other)
+            .set_flag(Flag::Rescan)
+            .add_path(lost),
+    ));
+}
+
 /// The real streams, each delivering on a serial dispatch queue of its own.
 struct FsEvents;
 
@@ -424,6 +481,8 @@ impl StartStream for FsEvents {
                 paths.as_opaque(),
                 kFSEventStreamEventIdSinceNow,
                 0.0,
+                // Not `WatchRoot`: it keeps a descriptor open for each root and
+                // every folder above it, and macOS starts an app with 256.
                 kFSEventStreamCreateFlagFileEvents | kFSEventStreamCreateFlagNoDefer,
             );
             if stream.is_null() {
@@ -532,6 +591,7 @@ unsafe fn deliver_stream_events(
     let context = unsafe { &*info.cast::<StreamContext>() };
     let paths = paths.cast::<*const c_char>();
     let mut reported = Vec::new();
+    let mut lost = None;
     for i in 0..count {
         // SAFETY: `i < count`, the length of both arrays.
         let (flag, raw) = unsafe { (*flags.as_ptr().add(i), *paths.as_ptr().add(i)) };
@@ -543,17 +603,27 @@ unsafe fn deliver_stream_events(
             continue;
         };
         let path = PathBuf::from(path);
-        if is_reported(&path, &context.folders) {
+        // Before the folder filter: what FSEvents names here is a folder above
+        // the changes it dropped, which may be the root of the disk.
+        if flag & kFSEventStreamEventFlagMustScanSubDirs != 0
+            && is_lost_for(&path, &context.folders)
+        {
+            lost = Some(path);
+        } else if is_reported(&path, &context.folders) {
             reported.push(path);
         }
     }
     deliver(&context.handler, reported);
+    if let Some(lost) = lost {
+        ask_for_rescan(&context.handler, lost);
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::collections::VecDeque;
+    use std::ffi::CString;
 
     fn set(paths: &[&str]) -> BTreeSet<PathBuf> {
         paths.iter().map(PathBuf::from).collect()
@@ -580,6 +650,98 @@ mod tests {
         assert!(is_reported(Path::new("/a/b/c/x.md"), &folders));
         assert!(!is_reported(Path::new("/a/b/note.md"), &folders));
         assert!(!is_reported(Path::new("/elsewhere/x.md"), &folders));
+    }
+
+    /// A folder that was deleted or moved is named as the program that did it
+    /// typed the name, which need not be how the folder was watched.
+    #[test]
+    fn a_watched_folder_is_reported_under_every_spelling_of_its_name() {
+        let folders = set(&["/a/Caf\u{e9}", "/a/Projects", "/b"]);
+        for named in ["/a/Cafe\u{301}", "/a/CAF\u{c9}", "/a/projects", "/B"] {
+            assert!(is_reported(Path::new(named), &folders), "{named}");
+        }
+        for named in ["/a/Cafe", "/a/Project", "/a/projects/2026", "/a", "/"] {
+            assert!(!is_reported(Path::new(named), &folders), "{named}");
+        }
+    }
+
+    /// What the handler hears when FSEvents hands a stream over `watched` each
+    /// path in `named` with its flags.
+    fn heard_from_the_stream(
+        watched: &[&str],
+        named: &[(&str, FSEventStreamEventFlags)],
+    ) -> Vec<Event> {
+        let (tx, rx) = mpsc::channel::<notify::Result<Event>>();
+        let context = StreamContext {
+            folders: set(watched),
+            handler: Arc::new(Mutex::new(tx)),
+        };
+        let names: Vec<CString> = named
+            .iter()
+            .map(|(path, _)| CString::new(*path).unwrap())
+            .collect();
+        let mut paths: Vec<*const c_char> = names.iter().map(|name| name.as_ptr()).collect();
+        let mut flags: Vec<FSEventStreamEventFlags> = named.iter().map(|(_, flag)| *flag).collect();
+        // SAFETY: the context outlives the call, and both arrays hold
+        // `named.len()` entries, NUL-terminated paths in the first.
+        unsafe {
+            deliver_stream_events(
+                std::ptr::from_ref(&context).cast_mut().cast::<c_void>(),
+                named.len(),
+                NonNull::new(paths.as_mut_ptr()).unwrap().cast::<c_void>(),
+                NonNull::new(flags.as_mut_ptr()).unwrap(),
+            );
+        }
+        rx.try_iter().map(Result::unwrap).collect()
+    }
+
+    /// FSEvents names a folder above the ones it is watching, `/` included,
+    /// when it dropped changes under it.
+    #[test]
+    fn changes_lost_above_a_watched_folder_ask_for_a_rescan() {
+        for above in ["/", "/a", "/a/", "/a/b/c", "/a/b/c/"] {
+            let heard = heard_from_the_stream(
+                &["/a/b/c", "/z"],
+                &[(above, kFSEventStreamEventFlagMustScanSubDirs)],
+            );
+            assert!(
+                heard.iter().any(Event::need_rescan),
+                "changes lost under {above} went unsaid: {heard:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn changes_lost_twice_in_one_batch_ask_for_one_rescan() {
+        let dropped = kFSEventStreamEventFlagMustScanSubDirs;
+        let heard = heard_from_the_stream(
+            &["/a/b", "/z"],
+            &[("/a", dropped), ("/z/note.md", 0), ("/", dropped)],
+        );
+        assert_eq!(
+            heard.iter().filter(|event| event.need_rescan()).count(),
+            1,
+            "{heard:?}"
+        );
+        assert!(
+            heard
+                .iter()
+                .any(|event| event.paths == [PathBuf::from("/z/note.md")]),
+            "a change the stream did name was dropped: {heard:?}"
+        );
+    }
+
+    #[test]
+    fn changes_lost_where_nothing_is_watched_ask_for_nothing() {
+        let heard = heard_from_the_stream(
+            &["/a"],
+            &[
+                ("/elsewhere", kFSEventStreamEventFlagMustScanSubDirs),
+                ("/ab", kFSEventStreamEventFlagMustScanSubDirs),
+                ("/a/deeper/still", kFSEventStreamEventFlagMustScanSubDirs),
+            ],
+        );
+        assert!(heard.is_empty(), "{heard:?}");
     }
 
     /// Long enough for a loaded machine; only a failing run waits it out.
@@ -622,6 +784,22 @@ mod tests {
             reported,
             "FSEvents never reported a write in a watched folder"
         );
+    }
+
+    /// Every Mac has one volume that is not its own: what the automounter shows
+    /// for the home folders of a network.
+    #[test]
+    fn a_folder_on_a_network_volume_is_left_to_the_polling() {
+        let (tx, _rx) = mpsc::channel::<notify::Result<Event>>();
+        let mut watcher = FsEventsWatcher::new(tx, Config::default()).unwrap();
+        let here = tempfile::tempdir().unwrap();
+        watcher
+            .watch(here.path(), RecursiveMode::NonRecursive)
+            .expect("a folder of this computer");
+
+        let elsewhere = Path::new("/System/Volumes/Data/home");
+        let refused = watcher.watch(elsewhere, RecursiveMode::NonRecursive);
+        assert!(refused.is_err(), "its changes would go unreported");
     }
 
     /// What one scripted start does.
@@ -929,6 +1107,25 @@ mod tests {
         assert!(
             wait_for(&s.events, &file, BOUND),
             "a write before the stream ran was never reported"
+        );
+    }
+
+    #[test]
+    fn a_folder_listed_before_its_watch_reports_what_changed_in_between() {
+        let s = script(vec![]);
+        let mut watcher = FsEventsWatcher::spawn(s.handler, s.starter, TEST_POLL).unwrap();
+        let (_a, a) = folder();
+        let file = a.join("before-the-watch.md");
+
+        super::super::poll::with_listing_of(&a, || {
+            std::fs::write(&file, "x").unwrap();
+            watcher.watch(&a, RecursiveMode::NonRecursive)
+        })
+        .unwrap();
+
+        assert!(
+            wait_for(&s.events, &file, BOUND),
+            "a write after the listing was never reported"
         );
     }
 

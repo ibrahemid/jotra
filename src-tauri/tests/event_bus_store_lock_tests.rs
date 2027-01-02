@@ -1,13 +1,14 @@
-//! No subscriber on the app's bus takes the buffer store (ADR-043 §1).
+//! No subscriber on the app's bus takes the buffer store (ADR-043 §1), the open
+//! folder or that folder's watch.
 //!
 //! The bus runs its subscribers on the emitting thread, and some emitters hold
 //! the store while they emit, so a subscriber that took it would wait on its
 //! own thread for good, with every later save and journal write behind it.
-//! These tests hang the app's own subscribers on a state built here, hold the
-//! store and emit one of every event; and they drive the two opens that
-//! announce a change from under the store, a reopen of a tab whose file
-//! another program changed and Today's note on a changed file, which also turn
-//! the file's preview scripts off.
+//! Opening a folder holds the other two the same way. These tests hang the
+//! app's own subscribers on a state built here, hold the locks and emit one of
+//! every event; and they drive the two opens that announce a change from under
+//! the store, a reopen of a tab whose file another program changed and Today's
+//! note on a changed file, which also turn the file's preview scripts off.
 
 #[path = "support/app_state.rs"]
 mod app_state;
@@ -30,6 +31,9 @@ use jotra_tauri_lib::commands::login_item::{
 use jotra_tauri_lib::commands::notes::open_or_mint_dated_note;
 use jotra_tauri_lib::commands::preview::{
     preview_set_scripts_inner, render_into_cache, CachedRender,
+};
+use jotra_tauri_lib::commands::workspace::{
+    clear_workspace_root_inner, set_workspace_root_from_path,
 };
 use jotra_tauri_lib::events::JotraFrontendEvent;
 use jotra_tauri_lib::preview::renderers::HtmlRenderer;
@@ -176,6 +180,24 @@ fn on_a_worker<T: Send + 'static>(
     finished.recv_timeout(DEADLINE).ok()
 }
 
+/// Emits each of `events` on a thread of its own, and fails on one that does
+/// not return while the caller holds `held`.
+fn emit_while_held(state: &AppState, events: Vec<JotraEvent>, held: &str) {
+    for event in events {
+        let named = format!("{event:?}");
+        let bus = Arc::clone(&state.event_bus);
+        let (done, finished) = mpsc::channel();
+        std::thread::spawn(move || {
+            bus.emit(event);
+            let _ = done.send(());
+        });
+        assert!(
+            finished.recv_timeout(DEADLINE).is_ok(),
+            "a subscriber waited on {held} while {named} was emitted"
+        );
+    }
+}
+
 fn external(buffer_id: &str, path: &str, change: ExternalChange) -> JotraEvent {
     JotraEvent::BufferExternal {
         buffer_id: buffer_id.to_string(),
@@ -222,9 +244,14 @@ fn every_event(state: &AppState, id: &str, path: &str) -> Vec<JotraEvent> {
             root: root.clone(),
             paths: None,
         },
+        JotraEvent::WorkspaceRootChanged {
+            root: Some(root.clone()),
+        },
+        JotraEvent::WorkspaceRootChanged { root: None },
         JotraEvent::NotesSwept { root },
         JotraEvent::NotesIndexed {
             paths: vec![path.to_string()],
+            is_save: false,
         },
         JotraEvent::InboxFileArrived {
             path: path.to_string(),
@@ -256,6 +283,7 @@ fn listed(event: &JotraEvent) {
         | JotraEvent::BufferExternal { .. }
         | JotraEvent::WorkspaceChanged { .. }
         | JotraEvent::WorkspaceSwept { .. }
+        | JotraEvent::WorkspaceRootChanged { .. }
         | JotraEvent::NotesChanged { .. }
         | JotraEvent::NotesSwept { .. }
         | JotraEvent::NotesIndexed { .. }
@@ -277,20 +305,51 @@ fn no_event_waits_on_the_buffer_store() {
     let events = every_event(&state, &id, &path);
 
     let held = state.store.lock().expect("store");
-    for event in events {
-        let named = format!("{event:?}");
-        let bus = Arc::clone(&state.event_bus);
-        let (done, finished) = mpsc::channel();
-        std::thread::spawn(move || {
-            bus.emit(event);
-            let _ = done.send(());
-        });
-        assert!(
-            finished.recv_timeout(DEADLINE).is_ok(),
-            "a subscriber waited on the buffer store while {named} was emitted"
-        );
-    }
+    emit_while_held(&state, events, "the buffer store");
     drop(held);
+}
+
+/// Opening a folder holds its watch while the settings take the folder in, and
+/// with it an edit to config.toml nobody had read, which is announced there and
+/// then.
+#[test]
+fn no_event_waits_on_the_open_folder_or_its_watch() {
+    let dir = TempDir::new().expect("temp dir");
+    let state = running(&dir);
+    let (id, path) = opted_in_note(&state, "report.html", "<p>one</p><script>one()</script>");
+    let events = every_event(&state, &id, &path);
+
+    let watch = state.workspace_watcher.lock().expect("watch");
+    let folder = state.workspace_root.lock().expect("folder");
+    emit_while_held(&state, events, "the open folder");
+    drop(folder);
+    drop(watch);
+}
+
+/// The opened folder's change is raised under the lock that holds the folder,
+/// so a subscriber that took it would wait on its own thread for good.
+#[test]
+fn a_folder_change_waits_on_no_subscriber_for_the_folder() {
+    let dir = TempDir::new().expect("temp dir");
+    let folder = TempDir::new().expect("a folder to open");
+    let state = running(&dir);
+    let path = folder.path().to_path_buf();
+
+    let opened = on_a_worker(&state, move |state| {
+        set_workspace_root_from_path(state, &path)?;
+        clear_workspace_root_inner(state)
+    })
+    .expect("a subscriber waited for the folder while its change was raised");
+
+    assert_eq!(opened, Ok(()));
+    assert_eq!(
+        state
+            .event_bus
+            .last_root_change()
+            .map(|event| matches!(event, JotraEvent::WorkspaceRootChanged { root: None })),
+        Some(true),
+        "the change was never raised"
+    );
 }
 
 /// Every `.rs` file under the library's `src`, relative to it, with its text

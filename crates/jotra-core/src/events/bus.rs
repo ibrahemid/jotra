@@ -1,6 +1,6 @@
 use crate::watcher::change_event::ExternalChange;
 use serde::{Deserialize, Serialize};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 /// Domain events emitted by `jotra-core`.
 ///
@@ -40,9 +40,9 @@ pub enum JotraEvent {
         path: String,
         /// Nature of the external change.
         change: ExternalChange,
-        /// Where the file went, for a change that is a move. Nothing sets
-        /// this yet; the identity work that decides a move from a delete is
-        /// its own unit.
+        /// Where the file went, for a move: the path it already had when it
+        /// holds again what the tab read. For a removal, the path of the tab
+        /// whose file it was moved onto.
         new_path: Option<String>,
         /// The digest of what the file holds now, in the form the editor
         /// compares its document against
@@ -76,17 +76,34 @@ pub enum JotraEvent {
         /// [`crate::watcher::budget::MAX_SWEPT_PATHS`].
         paths: Option<Vec<String>>,
     },
+    /// The folder opened as the workspace was replaced, opened again or closed,
+    /// whoever asked for it.
+    ///
+    /// Raised under the lock that holds the folder, so the last one heard names
+    /// the folder that is open. A subscriber that took that lock would wait on
+    /// its own thread for good.
+    WorkspaceRootChanged {
+        /// Absolute path of the folder now open, or `None` when none is.
+        root: Option<String>,
+    },
     /// A file inside the notes folder was created, changed or removed on
     /// disk by something other than Jotra. Listeners refresh the notes tree
     /// and the index patches the one path; the event carries no content.
+    ///
+    /// A folder that came or went is named the same way and stands for the
+    /// files in it, which nothing else names. The index walks the notes folder
+    /// for one with files in it, and [`Self::NotesIndexed`] follows when that
+    /// changed rows.
     ///
     /// It must never route into a reload of the document registry. Recreating
     /// a loaded `jotra-preview://` iframe hard-freezes the macOS webview
     /// (PR #127), and a blanket reload does exactly that.
     NotesChanged {
-        /// Absolute path of the changed file.
+        /// Absolute path of the changed file or folder, as the platform named
+        /// it: a name that was renamed or deleted can be in another case or
+        /// Unicode form than the disk had it in.
         path: String,
-        /// `true` when the file no longer exists on disk.
+        /// `true` when nothing is at the path any more.
         removed: bool,
     },
     /// More changed in the notes folder in one window than was worth listing.
@@ -124,6 +141,9 @@ pub enum JotraEvent {
         /// keys them. A walk or a folder move names the notes folder itself,
         /// standing for every file under it.
         paths: Vec<String>,
+        /// Only the text of these files changed, in files that were there
+        /// before: the reindex of a save.
+        is_save: bool,
     },
     /// A qualifying new file appeared inside the watched inbox folder
     /// (ADR-018). The frontend opens it through the normal open path.
@@ -153,7 +173,7 @@ pub enum JotraEvent {
     /// The application is shutting down and the frontend may still be holding
     /// text inside the autosave debounce window. Listeners write everything
     /// pending and confirm; the shutdown path waits for that confirmation, but
-    /// only as far as [`crate::recovery::QUIT_FLUSH_TIMEOUT`].
+    /// only as far as [`crate::recovery::quit_flush_limit`].
     FlushBeforeQuit,
     /// A plugin-defined event payload.
     PluginEvent {
@@ -172,6 +192,7 @@ type Subscriber = Arc<dyn Fn(&JotraEvent) + Send + Sync>;
 /// The bus is internally synchronized and may be shared across threads.
 pub struct EventBus {
     subscribers: Arc<Mutex<Vec<Subscriber>>>,
+    last_root_change: Mutex<Option<JotraEvent>>,
 }
 
 impl EventBus {
@@ -179,6 +200,7 @@ impl EventBus {
     pub fn new() -> Self {
         Self {
             subscribers: Arc::new(Mutex::new(Vec::new())),
+            last_root_change: Mutex::new(None),
         }
     }
 
@@ -205,6 +227,9 @@ impl EventBus {
     /// event. Poisoned locks are recovered transparently so a panicking
     /// subscriber cannot take the bus down with it.
     pub fn emit(&self, event: JotraEvent) {
+        if matches!(event, JotraEvent::WorkspaceRootChanged { .. }) {
+            *self.root_change("events::bus::emit") = Some(event.clone());
+        }
         let subscribers = self
             .subscribers
             .lock()
@@ -217,10 +242,92 @@ impl EventBus {
             subscriber(&event);
         }
     }
+
+    /// The last [`JotraEvent::WorkspaceRootChanged`] delivered, for a listener
+    /// that came after it. `None` while the folder open at launch still stands.
+    pub fn last_root_change(&self) -> Option<JotraEvent> {
+        self.root_change("events::bus::last_root_change").clone()
+    }
+
+    /// Drops what [`Self::last_root_change`] answers, for a listener that will
+    /// read the open folder itself.
+    pub fn forget_root_change(&self) {
+        *self.root_change("events::bus::forget_root_change") = None;
+    }
+
+    fn root_change(&self, location: &'static str) -> MutexGuard<'_, Option<JotraEvent>> {
+        self.last_root_change.lock().unwrap_or_else(|poisoned| {
+            tracing::error!(location, "recovered poisoned mutex");
+            poisoned.into_inner()
+        })
+    }
 }
 
 impl Default for EventBus {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn root_change(root: Option<&str>) -> JotraEvent {
+        JotraEvent::WorkspaceRootChanged {
+            root: root.map(str::to_string),
+        }
+    }
+
+    /// The folder a root change names, or `None` for no event and any other.
+    fn named(event: Option<JotraEvent>) -> Option<Option<String>> {
+        match event {
+            Some(JotraEvent::WorkspaceRootChanged { root }) => Some(root),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn a_listener_that_came_late_reads_the_last_root_change() {
+        let bus = EventBus::new();
+        assert_eq!(named(bus.last_root_change()), None);
+
+        bus.emit(root_change(Some("/a")));
+        bus.emit(root_change(Some("/b")));
+        bus.emit(JotraEvent::HotkeyToggle);
+
+        assert_eq!(
+            named(bus.last_root_change()),
+            Some(Some("/b".to_string())),
+            "another event took its place"
+        );
+        bus.emit(root_change(None));
+        assert_eq!(named(bus.last_root_change()), Some(None));
+    }
+
+    #[test]
+    fn a_forgotten_root_change_is_not_read_back() {
+        let bus = EventBus::new();
+        bus.emit(root_change(Some("/a")));
+        bus.forget_root_change();
+        assert_eq!(named(bus.last_root_change()), None);
+
+        bus.emit(root_change(Some("/b")));
+        assert!(bus.last_root_change().is_some());
+    }
+
+    #[test]
+    fn a_root_change_can_be_read_back_while_it_is_delivered() {
+        let bus = Arc::new(EventBus::new());
+        let read = Arc::new(Mutex::new(Vec::new()));
+        let (inner, log) = (Arc::downgrade(&bus), Arc::clone(&read));
+        bus.subscribe(move |_| {
+            let bus = inner.upgrade().expect("the bus");
+            log.lock().unwrap().push(named(bus.last_root_change()));
+        });
+
+        bus.emit(root_change(Some("/a")));
+
+        assert_eq!(*read.lock().unwrap(), [Some(Some("/a".to_string()))]);
     }
 }
