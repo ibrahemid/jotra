@@ -20,6 +20,13 @@ updates:
     groups:
       cargo-all:
         patterns: ["*"]
+    ignore:
+      # These follow the versions tauri, tao and wry take; a newer one links the
+      # Win32 bindings twice.
+      - dependency-name: "windows"
+        update-types: ["version-update:semver-minor"]
+      - dependency-name: "windows-registry"
+        update-types: ["version-update:semver-minor"]
 
   # Root frontend (Tauri / SolidJS / Vite)
   - package-ecosystem: "npm"
@@ -50,12 +57,6 @@ updates:
       # testing library for it have no stable release.
       - dependency-name: "solid-js"
         update-types: ["version-update:semver-major"]
-      # These match the minor version of the `tauri` crate, which the wry pin in
-      # Cargo.toml holds at 2.12.
-      - dependency-name: "@tauri-apps/api"
-        update-types: ["version-update:semver-minor"]
-      - dependency-name: "@tauri-apps/cli"
-        update-types: ["version-update:semver-minor"]
 
   # Site (Astro)
   - package-ecosystem: "npm"

@@ -1543,6 +1543,33 @@ mod tests {
         assert!(opened[0].ends_with("dropped-113.txt"));
     }
 
+    fn read_workspace_toml(name: &str) -> toml::Table {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        std::fs::read_to_string(root.join(name))
+            .unwrap_or_else(|e| panic!("read workspace {name}: {e}"))
+            .parse()
+            .unwrap_or_else(|e| panic!("parse workspace {name}: {e}"))
+    }
+
+    #[test]
+    fn the_windows_bindings_resolve_to_one_version() {
+        // tauri, tao and wry choose the version. Asking for a newer one links
+        // the Win32 bindings twice.
+        let lock = read_workspace_toml("Cargo.lock");
+        let packages = lock
+            .get("package")
+            .and_then(toml::Value::as_array)
+            .expect("Cargo.lock lists packages");
+        for name in ["windows", "windows-registry"] {
+            let versions: Vec<&str> = packages
+                .iter()
+                .filter(|package| package.get("name").and_then(toml::Value::as_str) == Some(name))
+                .filter_map(|package| package.get("version").and_then(toml::Value::as_str))
+                .collect();
+            assert_eq!(versions.len(), 1, "{name} resolves to {versions:?}");
+        }
+    }
+
     #[test]
     fn wry_resolves_to_the_nil_safe_fork() {
         // wry's collect_paths unwraps a nil pasteboard read that some drag and
@@ -1550,15 +1577,7 @@ mod tests {
         // Cargo drops a patch that no longer matches the wry version tauri asks
         // for with only a warning and a [[patch.unused]] entry, so this checks
         // what the lock resolved, not what the manifest asks for.
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
-        let read_toml = |name: &str| -> toml::Table {
-            std::fs::read_to_string(root.join(name))
-                .unwrap_or_else(|e| panic!("read workspace {name}: {e}"))
-                .parse()
-                .unwrap_or_else(|e| panic!("parse workspace {name}: {e}"))
-        };
-
-        let manifest = read_toml("Cargo.toml");
+        let manifest = read_workspace_toml("Cargo.toml");
         let patch = manifest
             .get("patch")
             .and_then(|p| p.get("crates-io"))
@@ -1578,7 +1597,7 @@ mod tests {
             "the wry patch must pin a full commit sha, got {rev:?}"
         );
 
-        let lock = read_toml("Cargo.lock");
+        let lock = read_workspace_toml("Cargo.lock");
         let unused: Vec<&str> = lock
             .get("patch")
             .and_then(|p| p.get("unused"))
