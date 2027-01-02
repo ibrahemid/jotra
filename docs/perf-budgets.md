@@ -265,6 +265,7 @@ numbers.
 ```
 JOTRA_PERF_GATE=1 node scripts/perf-editor.mjs                    # every scenario but the two 300 MiB ones
 JOTRA_PERF_GATE=1 node scripts/perf-editor.mjs --only prose-50MiB
+JOTRA_PERF_GATE=1 node scripts/perf-editor.mjs --only pictures    # the selection over pictures, and nothing else
 JOTRA_PERF_GATE=1 node scripts/perf-editor.mjs --large            # adds prose-300MiB and log-300MiB-counts
 JOTRA_PERF_GATE=1 node scripts/perf-editor.mjs --large --strict   # adds the timing checks of the section 6 targets (scripts/perf-gate.sh)
 ```
@@ -306,17 +307,22 @@ a count of the whole text. `md-blocks`, `prose-1MiB-split` and
 row at a time over 40 rows: each of those keystrokes is held to the
 scenario's typing max, one layer paints the selection, and every piece of it
 has to stay out of the gutter, inside the text column where lines wrap, and
-within the text of the lines it covers plus a newline box. A page error fails the scenario.
+within the text of the lines it covers plus a newline box. Over a picture, a
+piece is held to the picture instead: it covers the picture to within 1 px and
+passes it by no more than a newline box, and a picture outside the selection
+stays bare. With everything selected, the picture of `md-blocks` has to be
+drawn and covered. A page error fails the scenario.
 
 **Scenarios** (fixed seeds, `src/__tests__/editor/fixtures/editor-corpus.ts`):
 
+<!-- editor-perf-scenarios:start -->
 | Scenario | File | Bytes | Tier | Opens as |
 |---|---|---:|---|---|
 | `prose-1MiB` | prose | 1,048,576 | Normal | Normal |
 | `prose-4.9MiB` | prose | 5,138,022 | Normal | Normal |
 | `prose-4.9MiB-counts` | the same prose, with the word, character and token counts on in the status bar | 5,138,022 | Normal | Normal |
 | `md-4.9MiB` | Markdown, a heading every 10,480 bytes, shown Inline | 5,138,022 | Normal | Normal |
-| `md-blocks` | Markdown with 50 tables, 20 Mermaid diagrams, 20 display formulas and inline math between paragraphs, shown Inline with the blocks drawn; the scenario fails unless the first screen shows drawn tables, diagrams and formulas | 35,254 | Normal | Normal |
+| `md-blocks` | Markdown with a picture under its heading and 50 tables, 20 Mermaid diagrams, 20 display formulas and inline math between paragraphs, shown Inline with the blocks drawn; the scenario fails unless the first screen shows the picture and drawn tables, diagrams and formulas | 35,278 | Normal | Normal |
 | `prose-1MiB-split` | the `prose-1MiB` file shown in both panes after Split right, typed and searched in the second pane while the first takes every change; the scenario fails unless both panes hold the whole file | 1,048,576 | Normal | Normal |
 | `json-1line-5MiB` | JSON on one line | 5,242,880 | Normal | LongLines |
 | `prose-5.1MiB` | prose | 5,347,738 | LargeFile | LargeFile |
@@ -327,6 +333,17 @@ within the text of the lines it covers plus a newline box. A page error fails th
 | `prose-60MiB` | prose, opened through the size question | 62,914,560 | LargeFileConfirm | LargeFile |
 | `prose-300MiB` | prose, opened through the size question; `--large` only | 314,572,800 | LargeFileConfirm | LargeFile |
 | `log-300MiB-counts` | a log of 2,800,000 lines, the 300 MB log of the acceptance check, with the counts on, opened through the size question; `--large` only | 314,198,768 | LargeFileConfirm | LargeFile |
+<!-- editor-perf-scenarios:end -->
+
+**The selection over pictures** (`pictures`) runs after the scenarios, in a
+page of its own and with no time budget; `--only pictures` runs it without a
+scenario or the toggle. Its note names four pictures: one in a line of its own
+and one in a line of text, left to right and then right to left. The page's
+host answers every picture, the one in `md-blocks` too, with a 240 by 160 PNG.
+Once the four have loaded, the check selects all, then each picture's line half
+by half: up to its middle, short of the picture, and from there across the
+picture to the next line. Each of these selections is held to the rules above,
+and a picture that is not drawn fails the check.
 
 **Budgets**
 
@@ -379,15 +396,15 @@ every file, and typing with Find open p50 on `prose-1MiB`, `prose-4.9MiB` and
 CI's Linux runners, which are slower than the machine the runs were taken on.
 `md-blocks` came after the audit, which measured no such file, so it has no
 audit floor (`afterAudit` in `budgets.mjs`); its budgets follow the same rule
-from three runs on 2026-10-15. Its numbers include drawing the blocks: KaTeX
-typesets in a worker, and Mermaid lays each diagram out in a task of its own on
-the page's thread, after typing pauses. `prose-1MiB-split` came with the
-second pane (ADR-056) and has no audit floor either; its budgets follow the
-same rule from three runs on 2026-10-15, and its typing includes carrying each
-keystroke into the first pane's editor. `prose-5.1MiB-split` carries the
-`prose-5.1MiB` budgets as they stand, with no audit floor and no runs of its
-own yet; what it adds is the count of calls that take the whole document
-during Split right.
+from three runs on 2026-10-15, before its file held a picture. Its numbers
+include drawing the blocks: KaTeX typesets in a worker, and Mermaid lays each
+diagram out in a task of its own on the page's thread, after typing pauses.
+`prose-1MiB-split` came with the second pane (ADR-056) and has no audit floor
+either; its budgets follow the same rule from three runs on 2026-10-15, and its
+typing includes carrying each keystroke into the first pane's editor.
+`prose-5.1MiB-split` carries the `prose-5.1MiB` budgets as they stand, with no
+audit floor and no runs of its own yet; what it adds is the count of calls that
+take the whole document during Split right.
 
 **Measured** (worst of three runs; Chromium 153.0.8010.12 headless, Apple M1 Pro with 16 GiB, macOS 26.5, 2026-10-13; the one-minute load average at the start and end of each run beside every row; taken before a window counted only the long tasks that started in it, which can only lower the three longest-task columns):
 
@@ -411,10 +428,11 @@ during Split right.
 The `prose-4.9MiB-counts` and `log-300MiB-counts` rows were taken later the
 same day, with the window rule in place and the counts read from the
 document's strings; the status bar showed the finished counts in every run
-(995,271 words and 25,202,816 words).
+(995,271 words and 25,202,816 words). The `md-blocks` row was taken before its
+file held a picture.
 
-The toggle's frontend half is measured on every run too; its numbers and
-budget are in [toggle-latency-baseline.md](perf/toggle-latency-baseline.md).
+Every run with a scenario measures the toggle's frontend half too; its numbers
+and budget are in [toggle-latency-baseline.md](perf/toggle-latency-baseline.md).
 
 ### The section 6 targets
 

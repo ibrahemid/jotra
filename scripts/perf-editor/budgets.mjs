@@ -180,6 +180,13 @@ export const TAB_SWITCH = {
   topDriftPx: 2,
 };
 
+// The note the selection over pictures is checked in; `--only` takes the id
+// like a scenario's.
+export const PICTURES = {
+  id: "pictures",
+  spec: { name: "pictures.md", kind: "markdown-pictures", size: 0 },
+};
+
 export const PAIRED_TYPING = {
   scenario: "prose-4.9MiB",
   rounds: 12,
@@ -326,34 +333,73 @@ export function tabSwitchProblems({ before, after, ipcCalls, bigCalls }) {
   return problems;
 }
 
+const sharedRows = (a, b) => Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top);
+const across = ({ left, right }) => `${Math.round(left)} to ${Math.round(right)}`;
+const corners = ({ left, right, top, bottom }) =>
+  `${Math.round(left)},${Math.round(top)} to ${Math.round(right)},${Math.round(bottom)}`;
+
+/**
+ * What the pieces do to one picture: a picture in the selection is covered to
+ * within 1 px and passed by no more than a newline box, any other is bare.
+ */
+function pictureProblems(picture, pieces, slack) {
+  const over = pieces.filter((piece) => sharedRows(piece, picture) > 1);
+  if (!picture.selected) {
+    return over.map(
+      (piece) => `a selection piece paints a picture outside the selection: ${across(piece)}, the picture ${across(picture)}`,
+    );
+  }
+  if (over.length === 0) return [`the selection leaves a picture bare: ${corners(picture)}`];
+  const past = over.filter((piece) => piece.right > picture.right + slack || piece.left < picture.left - slack);
+  if (past.length) {
+    return past.map((piece) => `a selection piece runs past a picture: ${across(piece)}, the picture ${across(picture)}`);
+  }
+  const covered = over.some(
+    (piece) =>
+      piece.left <= picture.left + 1 &&
+      piece.right >= picture.right - 1 &&
+      piece.top <= picture.top + 1 &&
+      piece.bottom >= picture.bottom - 1,
+  );
+  if (covered) return [];
+  return over.map((piece) => `the selection leaves part of a picture bare: ${corners(piece)}, the picture ${corners(picture)}`);
+}
+
 /**
  * Where the selection painted, from `selectionGeometry`'s measure of each
  * editor: one layer paints it, and every piece stays out of the gutter and
  * within the text of the lines it covers, plus a newline box. A line that
- * does not wrap runs past the column, and its pieces with it.
+ * does not wrap runs past the column, and its pieces with it. A piece over a
+ * picture is held to the picture instead of the text, and `held` is how many
+ * drawn pictures the selection has to take in.
  */
-export function selectionProblems(editors) {
+export function selectionProblems(editors, held = 0) {
   const problems = [];
-  for (const { wraps, column, layers, pieces, lines } of editors) {
+  const taken = editors.flatMap(({ pictures }) => pictures).filter((picture) => picture.selected).length;
+  if (taken < held) problems.push(`drawn pictures in the selection: ${taken}, not ${held}`);
+  for (const { wraps, column, layers, pieces, lines, pictures } of editors) {
     if (layers > 1) problems.push(`${layers} layers paint the selection`);
     for (const rect of pieces) {
       if (rect.left < column.left - 0.5 || (wraps && rect.right > column.right + 0.5)) {
-        problems.push(
-          `a selection piece paints into the gutter: ${Math.round(rect.left)} to ${Math.round(rect.right)}, the column ${Math.round(column.left)} to ${Math.round(column.right)}`,
-        );
+        problems.push(`a selection piece paints into the gutter: ${across(rect)}, the column ${across(column)}`);
         continue;
       }
+      if (pictures.some((picture) => sharedRows(rect, picture) > 1)) continue;
       const past = lines.find(
         (line) =>
           line.textLeft !== null &&
-          Math.min(line.bottom, rect.bottom) - Math.max(line.top, rect.top) > 1 &&
+          sharedRows(line, rect) > 1 &&
           (rect.right > line.textRight + line.slack || rect.left < line.textLeft - line.slack),
       );
       if (past) {
         problems.push(
-          `a selection piece runs past its line's text: ${Math.round(rect.left)} to ${Math.round(rect.right)}, the text ${Math.round(past.textLeft)} to ${Math.round(past.textRight)}`,
+          `a selection piece runs past its line's text: ${across(rect)}, the text ${across({ left: past.textLeft, right: past.textRight })}`,
         );
       }
+    }
+    for (const picture of pictures) {
+      const line = lines.find((candidate) => sharedRows(candidate, picture) > 1);
+      problems.push(...pictureProblems(picture, pieces, line?.slack ?? 0));
     }
   }
   return [...new Set(problems)].slice(0, 5);

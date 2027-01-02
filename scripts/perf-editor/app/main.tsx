@@ -279,6 +279,14 @@ function answerFor(cmd: string, args: Record<string, unknown>): { value: unknown
   }
 }
 
+// The host's answer for every picture, whatever file names it: a 240 by 160 PNG.
+const PICTURE = {
+  kind: "ready",
+  url: "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAPAAAACgAQMAAAAIFXMmAAAAA1BMVEUva1fnbUo8AAAAHElEQVR42u3BMQEAAADCoPVPbQdvoAAAAACA1wATYAAB+o0sSQAAAABJRU5ErkJggg==",
+  mime: "image/png",
+  byte_len: 100,
+};
+
 const firstPaints: { mode: string; elapsedMs: number }[] = [];
 let emitEvent: ((event: string, payload: unknown) => void) | null = null;
 
@@ -293,6 +301,7 @@ installIpc((bridge) => {
       firstPaints.push({ mode: String(args?.mode), elapsedMs: Number(args?.elapsedMs) });
       return null;
     }
+    if (cmd === "preview_inline_image") return PICTURE;
     return hostSide(() => {
       const own = answerFor(cmd, args ?? {});
       if (own) return own.value;
@@ -376,7 +385,13 @@ async function addFile(spec: CorpusSpec) {
   const digest = [...new Uint8Array(digestBuffer)].map((byte) => byte.toString(16).padStart(2, "0")).join("");
   const path = `${HARNESS_ROOT}/${spec.name}`;
   files.set(path, { path, size: corpus.bytes.length, bytes: corpus.bytes, digest, doc: null });
-  return { path, size: corpus.bytes.length, lines: corpus.lines, rareWordCount: countWord(corpus.bytes, RARE_WORD) };
+  return {
+    path,
+    size: corpus.bytes.length,
+    lines: corpus.lines,
+    pictures: corpus.pictures,
+    rareWordCount: countWord(corpus.bytes, RARE_WORD),
+  };
 }
 
 /** Lets the generated files go, so the heap holds only what the editor keeps. */
@@ -472,17 +487,65 @@ function features() {
   };
 }
 
-// What the Inline block widgets have drawn on screen, so a scenario of tables
-// and diagrams can tell that it measured them and not their source.
+/** The pictures drawn in `editor` whose bytes have arrived, in the note's order. */
+function loadedPictures(editor: HTMLElement | undefined): HTMLImageElement[] {
+  const images = editor?.querySelectorAll<HTMLImageElement>(".cm-md-image img") ?? [];
+  return [...images].filter((image) => image.complete && image.naturalWidth > 0);
+}
+
+// What the Inline widgets have drawn on screen, so a scenario of pictures,
+// tables and diagrams can tell that it measured them and not their source.
 function blocks() {
   const dom = activeWindow().editor.getView()?.dom;
   const count = (selector: string) => dom?.querySelectorAll(selector).length ?? 0;
   return {
+    pictures: loadedPictures(dom).length,
     tables: count(".cm-md-table-widget"),
     diagrams: count(".cm-md-diagram[data-status='ready'] svg"),
     failedDiagrams: count(".cm-md-diagram[data-status='failed']"),
     math: count(".cm-md-math-block[data-status='ready'] .katex, .cm-md-math-inline[data-status='ready'] .katex"),
   };
+}
+
+/** Each loaded picture of `editor`: its box, and whether the selection takes it in. */
+function pictures(editor: HTMLElement) {
+  const view = EditorView.findFromDOM(editor);
+  if (!view) return [];
+  const ranges = view.state.selection.ranges.filter((range) => !range.empty);
+  return loadedPictures(editor).map((image) => {
+    const { left, right, top, bottom } = image.getBoundingClientRect();
+    const at = view.posAtDOM(image);
+    return { left, right, top, bottom, selected: ranges.some((range) => range.from <= at && at <= range.to) };
+  });
+}
+
+/** How many pictures the editor in front has loaded, once there are `count` of them or the time is up. */
+async function waitPictures(count: number, timeoutMs: number): Promise<number> {
+  const loaded = () => loadedPictures(activeWindow().editor.getView()?.dom).length;
+  const started = performance.now();
+  while (loaded() < count && performance.now() - started < timeoutMs) {
+    await new Promise((resolve) => requestAnimationFrame(resolve));
+  }
+  return loaded();
+}
+
+/** Selects half of a line that names a picture: the first half, or the second and the picture under it. */
+function selectPictureLine(index: number, across: boolean): void {
+  const view = activeWindow().editor.getView();
+  if (!view) throw new HarnessError("no editor to select a picture in");
+  const { doc } = view.state;
+  const lines = Array.from({ length: doc.lines }, (_, at) => doc.line(at + 1));
+  const line = lines.filter(({ text }) => text.includes("!["))[index];
+  if (!line) throw new HarnessError(`the note names no picture ${index + 1}`);
+  const middle = line.from + Math.floor(line.length / 2);
+  const next = Math.min(line.to + 1, doc.length);
+  view.dispatch({ selection: across ? { anchor: middle, head: next } : { anchor: line.from, head: middle } });
+}
+
+/** Resolves once the editor has painted what the last key or selection changed. */
+async function waitPainted(): Promise<void> {
+  await nextFrame();
+  await nextFrame();
 }
 
 function focusEditor(): void {
@@ -652,6 +715,10 @@ Object.assign(window, {
     splitRight,
     features,
     blocks,
+    pictures,
+    waitPictures,
+    selectPictureLine,
+    waitPainted,
     focusEditor,
     startKeys,
     stopKeys,

@@ -8,6 +8,7 @@ import {
   METRICS,
   MiB,
   PAIRED_TYPING,
+  PICTURES,
   SCENARIOS,
   TAB_SWITCH,
   TOGGLE_BUDGETS,
@@ -33,11 +34,13 @@ import {
   type CpuProfile,
   type EditorSnapshot,
   type MetricKey,
+  type SelectionMeasure,
   type TypingRound,
 } from "../budgets.mjs";
 import { classifySize } from "../../../demo/backend/classify";
+import { autoDirectionOf } from "../../../src/editor/bidi";
 import { ANCHOR_DENSITY } from "../../../src/editor/search/scanner";
-import { RARE_WORD, generateCorpusText } from "../../../src/__tests__/editor/fixtures/editor-corpus";
+import { RARE_WORD, generateCorpus, generateCorpusText } from "../../../src/__tests__/editor/fixtures/editor-corpus";
 
 const ROOT = process.cwd();
 const doc = (path: string) => readFileSync(join(ROOT, path), "utf8");
@@ -189,6 +192,17 @@ describe("editor perf gate budgets", () => {
   it("opens each generated file in the tier it names", () => {
     for (const scenario of SCENARIOS.filter((s) => s.spec.kind !== "log")) {
       expect(classifySize(scenario.spec.size, false).kind, scenario.id).toBe(scenario.tier);
+    }
+  });
+
+  it("states the same files in docs/perf-budgets.md", () => {
+    const rows = tableRows(doc("docs/perf-budgets.md"), "editor-perf-scenarios");
+    expect(rows.map((row) => row[0])).toEqual(SCENARIOS.map((scenario) => `\`${scenario.id}\``));
+    for (const [index, { id, tier, opensAs, spec }] of SCENARIOS.entries()) {
+      const [, , bytes, ...opens] = rows[index];
+      expect(opens, id).toEqual([tier, opensAs]);
+      if (spec.kind === "log") continue;
+      expect(bytes, id).toBe((spec.size || generateCorpus(spec).bytes.length).toLocaleString("en-US"));
     }
   });
 
@@ -471,7 +485,7 @@ describe("editor perf gate selection geometry", () => {
 
   it("lets a line that does not wrap paint past the column, and only to its text", () => {
     const overflowing = { ...row, textLeft: 106, textRight: 900 };
-    const editor = { wraps: false, column, layers: 1, lines: [overflowing] };
+    const editor = { wraps: false, column, layers: 1, lines: [overflowing], pictures: [] };
     expect(selectionProblems([{ ...editor, pieces: [{ left: 300, right: 904, top: 100, bottom: 120 }] }])).toEqual([]);
     expect(selectionProblems([{ ...editor, pieces: [{ left: 300, right: 960, top: 100, bottom: 120 }] }])).toEqual([
       "a selection piece runs past its line's text: 300 to 960, the text 106 to 900",
@@ -482,11 +496,105 @@ describe("editor perf gate selection geometry", () => {
   });
 
   it("holds a wrapping editor's pieces inside the column", () => {
-    const editor = { wraps: true, column, layers: 1, lines: [{ ...row, textLeft: 106, textRight: 498 }] };
+    const editor = { wraps: true, column, layers: 1, lines: [{ ...row, textLeft: 106, textRight: 498 }], pictures: [] };
     expect(selectionProblems([{ ...editor, pieces: [{ left: 106, right: 520, top: 100, bottom: 120 }] }])).toEqual([
       "a selection piece paints into the gutter: 106 to 520, the column 100 to 500",
     ]);
     expect(selectionProblems([{ ...editor, layers: 2, pieces: [] }])).toEqual(["2 layers paint the selection"]);
+  });
+});
+
+describe("editor perf gate selection over pictures", () => {
+  // A line of text 700 px wide, and the picture drawn under it.
+  const column = { left: 100, right: 820 };
+  const line = { top: 100, bottom: 320, textLeft: 106, textRight: 806, slack: 9 };
+  const picture = { left: 106, right: 346, top: 140, bottom: 300, selected: true };
+  const measure = (shown: Partial<SelectionMeasure>): SelectionMeasure => ({
+    wraps: true,
+    column,
+    layers: 1,
+    lines: [line],
+    pieces: [],
+    pictures: [picture],
+    ...shown,
+  });
+  const over = (left: number, right: number) => ({ left, right, top: 130, bottom: 320 });
+
+  it("lets a piece pass a picture by a newline box and no more", () => {
+    expect(selectionProblems([measure({ pieces: [over(106, 350)] })])).toEqual([]);
+    expect(selectionProblems([measure({ pieces: [over(106, 498)] })])).toEqual([
+      "a selection piece runs past a picture: 106 to 498, the picture 106 to 346",
+    ]);
+  });
+
+  it("holds a picture on a right-to-left line the same way", () => {
+    const pictures = [{ ...picture, left: 626, right: 806 }];
+    expect(selectionProblems([measure({ pictures, pieces: [over(622, 806)] })])).toEqual([]);
+    expect(selectionProblems([measure({ pictures, pieces: [over(106, 806)] })])).toEqual([
+      "a selection piece runs past a picture: 106 to 806, the picture 626 to 806",
+    ]);
+  });
+
+  it("fails a selected picture that no piece covers", () => {
+    expect(selectionProblems([measure({ pieces: [over(106.9, 345.1)] })])).toEqual([]);
+    expect(selectionProblems([measure({ pieces: [over(106, 200)] })])).toEqual([
+      "the selection leaves part of a picture bare: 106,130 to 200,320, the picture 106,140 to 346,300",
+    ]);
+    expect(selectionProblems([measure({ pieces: [{ ...over(106, 350), bottom: 268 }] })])).toEqual([
+      "the selection leaves part of a picture bare: 106,130 to 350,268, the picture 106,140 to 346,300",
+    ]);
+    expect(selectionProblems([measure({})])).toEqual(["the selection leaves a picture bare: 106,140 to 346,300"]);
+  });
+
+  it("fails a piece over a picture outside the selection", () => {
+    const pictures = [{ ...picture, selected: false }];
+    expect(selectionProblems([measure({ pictures })])).toEqual([]);
+    expect(selectionProblems([measure({ pictures, pieces: [over(106, 346)] })])).toEqual([
+      "a selection piece paints a picture outside the selection: 106 to 346, the picture 106 to 346",
+    ]);
+  });
+
+  it("holds the text over a picture to the text, and the picture's piece to the picture", () => {
+    const lines = [{ ...line, textRight: 236 }];
+    const text = { left: 106, right: 236, top: 100, bottom: 130 };
+    expect(selectionProblems([measure({ lines, pieces: [text, over(106, 350)] })])).toEqual([]);
+    expect(selectionProblems([measure({ lines, pieces: [{ ...text, right: 346 }, over(106, 350)] })])).toEqual([
+      "a selection piece runs past its line's text: 106 to 346, the text 106 to 236",
+    ]);
+  });
+
+  it("fails a selection that holds fewer drawn pictures than it has to", () => {
+    const covered = measure({ pieces: [over(106, 350)] });
+    expect(selectionProblems([covered, covered], 2)).toEqual([]);
+    expect(selectionProblems([covered], 2)).toEqual(["drawn pictures in the selection: 1, not 2"]);
+    expect(selectionProblems([measure({ pictures: [] })], 1)).toEqual(["drawn pictures in the selection: 0, not 1"]);
+    expect(selectionProblems([measure({ pictures: [{ ...picture, selected: false }] })], 1)).toEqual([
+      "drawn pictures in the selection: 0, not 1",
+    ]);
+  });
+
+  it("names each picture in a line of its own and in a line of text, in both directions", () => {
+    const named = generateCorpusText(PICTURES.spec)
+      .split("\n")
+      .filter((text) => text.includes("!["));
+    expect(named.map((text) => [/^!\[[^\]]*\]\([^)]*\)$/.test(text) ? "alone" : "in text", autoDirectionOf(text)])).toEqual([
+      ["alone", "ltr"],
+      ["in text", "ltr"],
+      ["alone", "rtl"],
+      ["in text", "rtl"],
+    ]);
+  });
+
+  it("counts the pictures a generated file names", () => {
+    const blocks = SCENARIOS.find((scenario) => scenario.spec.kind === "markdown-blocks")!;
+    for (const [spec, pictures] of [[PICTURES.spec, 4], [blocks.spec, 1]] as const) {
+      expect(generateCorpusText(spec).split("![").length - 1, spec.name).toBe(pictures);
+      expect(generateCorpus(spec).pictures, spec.name).toBe(pictures);
+    }
+  });
+
+  it("is picked by an id no scenario has", () => {
+    expect(SCENARIOS.map((scenario) => scenario.id)).not.toContain(PICTURES.id);
   });
 });
 
