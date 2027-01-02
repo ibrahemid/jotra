@@ -1694,13 +1694,15 @@ fn the_upgrade_notice_names_the_folder_its_files_are_in() {
             .expect("still shown")
             .files_display_path
     };
-    assert_eq!(named(&state), notes_folder_info(&state).display_path);
+    let shown = notes_folder_info(&state).display_path;
+    assert_eq!(named(&state), shown);
 
     use_notes_folder_at(&state, &another_folder(&dir, "Vault")).expect("use");
 
+    assert_ne!(notes_folder_info(&state).display_path, shown);
     assert_eq!(
         named(&state),
-        first.to_string_lossy(),
+        shown,
         "no file of it is in the folder in use"
     );
     assert_eq!(migrated_files_to_show(&state, false), Ok(first.clone()));

@@ -88,7 +88,10 @@ fn a_launch_over_damaged_databases_starts_and_brings_the_unsaved_text_back() {
         .flat_map(|note| note.copies.iter().map(PathBuf::from))
         .collect();
     assert_eq!(copies.len(), 1, "{copies:?}");
-    assert_eq!(copies[0].parent(), note.canonicalize().unwrap().parent());
+    assert_eq!(
+        copies[0].canonicalize().unwrap().parent(),
+        note.canonicalize().unwrap().parent()
+    );
     assert_eq!(std::fs::read_to_string(&copies[0]).unwrap(), "typed\n");
     assert_eq!(std::fs::read_to_string(&note).unwrap(), "on disk\n");
 }

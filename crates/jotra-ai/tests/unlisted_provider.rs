@@ -25,8 +25,8 @@ fn unlisted() -> AiConfig {
     }
 }
 
-fn no_key(account: &str) -> Option<String> {
-    panic!("read the key of {account}")
+fn no_key(_account: &str) -> Option<String> {
+    panic!("a key was read")
 }
 
 #[test]

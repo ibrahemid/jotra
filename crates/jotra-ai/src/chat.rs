@@ -5869,16 +5869,22 @@ mod lost_connection_tests {
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
-    /// The one failure a request ends with, from a client that waits `READ` for
-    /// each byte.
+    /// The one failure a request ends with, from a client that soon gives up on
+    /// the next byte.
     fn failure(prepared: &PreparedChat) -> ChatErrorFrame {
-        const CONNECT: Duration = Duration::from_secs(2);
-        const READ: Duration = Duration::from_millis(750);
+        failure_within(prepared, Duration::from_secs(2), Duration::from_millis(750))
+    }
+
+    fn failure_within(
+        prepared: &PreparedChat,
+        connect: Duration,
+        read: Duration,
+    ) -> ChatErrorFrame {
         let seen = Arc::new(Mutex::new(Vec::<ChatErrorFrame>::new()));
         let sink = seen.clone();
         let cancel = CancellationToken::new();
         block_on(async {
-            let client = crate::connection::build_client_with(CONNECT, READ).expect("client");
+            let client = crate::connection::build_client_with(connect, read).expect("client");
             run_chat_stream(&client, prepared, &cancel, |event| {
                 if let ChatEvent::Error(frame) = event {
                     sink.lock().expect("frames").push(frame);
@@ -5906,7 +5912,9 @@ mod lost_connection_tests {
         prepared.host = "api.example.com".to_string();
         prepared.is_localhost = false;
 
-        let frame = failure(&prepared);
+        // Windows asks a port nobody listens on for two seconds before it says so.
+        let patience = Duration::from_secs(20);
+        let frame = failure_within(&prepared, patience, patience);
         assert_eq!(frame.kind, "unreachable");
         assert_eq!(frame.message, "Could not reach api.example.com.");
     }
