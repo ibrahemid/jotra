@@ -554,7 +554,8 @@ it on a machine that should take the release.
 The workflow detects the suffix and marks the draft release as a pre-release
 automatically. Pre-releases are not served by `releases/latest`, so installed
 clients will not auto-update to them unless you temporarily override the
-updater endpoint.
+updater endpoint. Publishing one changes no package manifest: `packages.yml`
+skips a pre-release, and refuses a tag that is not `v<major>.<minor>.<patch>`.
 
 Cut a candidate before any release that changes signing, notarization, the
 installer, or the release workflow. Signing failures are only visible on a
