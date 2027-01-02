@@ -11,9 +11,14 @@ interface Props {
   maximized: boolean;
 }
 
+// Singleton state — Jotra is single-window. Windows hit-tests one maximize
+// button, and each report of it listens for the press: two would toggle the
+// window twice.
+let snapReported = false;
+
 function hideHint(): string {
   const chord = hotkeyStore.chord() || configStore.config().hotkey.toggle;
-  return chord && !hotkeyStore.isTaken()
+  return chord && !hotkeyStore.isTaken() && !hotkeyStore.isUnsupported()
     ? `Jotra keeps running. ${formatKeybinding(chord)} brings it back.`
     : "Jotra keeps running in the background.";
 }
@@ -30,6 +35,8 @@ export default function CaptionButtons(props: Props) {
     if (props.kind !== "win" || !maximizeRef) return;
     // ResizeObserver is absent in jsdom, and this path only runs on Windows.
     if (typeof ResizeObserver === "undefined") return;
+    if (snapReported) return;
+    snapReported = true;
 
     const button = maximizeRef;
     let dispose: (() => void) | null = null;
@@ -60,6 +67,7 @@ export default function CaptionButtons(props: Props) {
     observer.observe(button);
 
     onCleanup(() => {
+      snapReported = false;
       disposed = true;
       observer.disconnect();
       dispose?.();

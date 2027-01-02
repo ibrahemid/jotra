@@ -1,11 +1,18 @@
 import { For, Match, Show, Switch, onCleanup, onMount } from "solid-js";
 import { firstRunStore } from "../../stores/global/first-run";
+import { osWindowStore } from "../../stores/global/os-window";
 import type { FileExtension } from "../../types/config";
 import Button from "../Button/Button";
-import { installFocusTrap } from "../../lib/focus-trap";
+import { FOCUS_TRAP_EXEMPT, installFocusTrap } from "../../lib/focus-trap";
 import { APPS } from "../../lib/apps";
+import { resolvePlatform } from "../../lib/platform";
+import { resolveChromeLayout } from "../../lib/window-chrome";
 import Icon from "../Icon/Icon";
 import AppEntryPoints from "../Apps/AppEntryPoints";
+import CaptionButtons from "../TitleBar/CaptionButtons";
+import TrafficLights from "../TitleBar/TrafficLights";
+import { createTitleBarRegion } from "../TitleBar/title-bar-region";
+import "../TitleBar/TitleBar.css";
 import "./FirstRunSetup.css";
 
 interface FormatOption {
@@ -40,14 +47,49 @@ const APPS_LEAD_ID = "first-run-apps-lead";
 export default function FirstRunSetup() {
   return (
     <div class="first-run-setup">
-      <Switch>
-        <Match when={firstRunStore.step() === "format"}>
-          <FormatStep />
-        </Match>
-        <Match when={firstRunStore.step() === "apps"}>
-          <AppsStep />
-        </Match>
-      </Switch>
+      <WindowBar />
+      <div class="first-run-setup-body">
+        <Switch>
+          <Match when={firstRunStore.step() === "format"}>
+            <FormatStep />
+          </Match>
+          <Match when={firstRunStore.step() === "apps"}>
+            <AppsStep />
+          </Match>
+        </Switch>
+      </div>
+    </div>
+  );
+}
+
+/**
+ * Moves and hides the window while the screen covers the title bar and the
+ * macOS lights. The window has no native decorations to do it.
+ */
+function WindowBar() {
+  const layout = resolveChromeLayout(resolvePlatform());
+  const region = createTitleBarRegion({ drag: true });
+
+  // A press here leaves the keyboard on the answer it was on.
+  function onMouseDown(event: MouseEvent): void {
+    region.onMouseDown(event);
+    event.preventDefault();
+  }
+
+  return (
+    <div
+      class="first-run-setup-bar"
+      classList={{ "is-blurred": !osWindowStore.focused() }}
+      onMouseDown={onMouseDown}
+      onDblClick={region.onDblClick}
+      {...{ [FOCUS_TRAP_EXEMPT]: "" }}
+    >
+      <Show
+        when={layout.caption !== "none"}
+        fallback={<TrafficLights focused={osWindowStore.focused()} />}
+      >
+        <CaptionButtons kind={layout.caption} maximized={osWindowStore.maximized()} />
+      </Show>
     </div>
   );
 }
@@ -126,7 +168,6 @@ function FormatStep() {
     <div
         class="first-run-setup-panel"
         role="dialog"
-        aria-modal="true"
         aria-labelledby={HEADING_ID}
         aria-describedby={LEAD_ID}
         ref={panel}
@@ -220,7 +261,6 @@ function AppsStep() {
     <div
       class="first-run-setup-panel"
       role="dialog"
-      aria-modal="true"
       aria-labelledby={APPS_HEADING_ID}
       aria-describedby={APPS_LEAD_ID}
       ref={panel}
