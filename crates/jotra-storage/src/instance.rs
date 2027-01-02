@@ -18,16 +18,20 @@
 //! marker when the last tab the request opened closes, and the waiting command
 //! returns when the marker is gone. Nothing listens for the marker at rest: the
 //! command looks only while it waits (ADR-017).
+//!
+//! [`HeldFile`] is the same lock on a file of any name, for two processes that
+//! have to know whether the other is still there.
 
 use std::fs::{File, OpenOptions, TryLockError};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use jotra_core::instance::{is_wait_token, OpenRequest};
 use thiserror::Error;
 
-use crate::atomic::write_atomic;
+use crate::atomic::{persist_retry_delay, retry_while_in_use, write_atomic};
 use crate::errors::StorageResult;
 
 /// The lock file inside the data folder.
@@ -88,13 +92,7 @@ pub fn requests_dir(jotra_dir: &Path) -> PathBuf {
 /// filesystem refuses advisory locks (some network mounts).
 pub fn acquire(jotra_dir: &Path) -> Result<InstanceLock, InstanceLockError> {
     std::fs::create_dir_all(jotra_dir).map_err(InstanceLockError::Unavailable)?;
-    let file = OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .open(lock_path(jotra_dir))
-        .map_err(InstanceLockError::Unavailable)?;
+    let file = open_lock_file(&lock_path(jotra_dir)).map_err(InstanceLockError::Unavailable)?;
     match file.try_lock() {
         Ok(()) => Ok(InstanceLock { file }),
         Err(TryLockError::WouldBlock) => Err(InstanceLockError::Held),
@@ -113,16 +111,108 @@ pub fn is_held(jotra_dir: &Path) -> bool {
     if std::fs::create_dir_all(jotra_dir).is_err() {
         return false;
     }
-    let Ok(file) = OpenOptions::new()
+    let Ok(file) = open_lock_file(&lock_path(jotra_dir)) else {
+        return false;
+    };
+    matches!(file.try_lock_shared(), Err(TryLockError::WouldBlock))
+}
+
+/// Opens the file at `path` to lock it, creating it when it is not there.
+fn open_lock_file(path: &Path) -> io::Result<File> {
+    OpenOptions::new()
         .create(true)
         .truncate(false)
         .read(true)
         .write(true)
-        .open(lock_path(jotra_dir))
-    else {
-        return false;
-    };
-    matches!(file.try_lock_shared(), Err(TryLockError::WouldBlock))
+        .open(path)
+}
+
+/// How long [`HeldFile::hold`] waits for a look at the file to end.
+const HOLD_WAIT: Duration = Duration::from_secs(1);
+
+/// How long it waits between two tries.
+const HOLD_RETRY: Duration = Duration::from_millis(1);
+
+/// An empty file a process holds for as long as it is there or at some work,
+/// so another process can tell when that ends, however it ends
+/// ([`is_locked`]).
+///
+/// Dropping it removes the file and lets it go. A process that is killed leaves
+/// the file behind with nobody holding it.
+#[derive(Debug)]
+pub struct HeldFile {
+    path: PathBuf,
+    file: File,
+}
+
+impl HeldFile {
+    /// Holds the file at `path`, creating it.
+    ///
+    /// A look at the file holds it for a moment too, so one met here is waited
+    /// out. A holder is not: what it is doing can take minutes.
+    ///
+    /// # Errors
+    ///
+    /// [`io::ErrorKind::WouldBlock`] when somebody else holds the file, and the
+    /// system's own error when the file cannot be opened or its disk takes no
+    /// locks.
+    pub fn hold(path: &Path) -> io::Result<Self> {
+        let deadline = Instant::now() + HOLD_WAIT;
+        loop {
+            let file = retry_while_in_use(
+                || open_lock_file(path),
+                |attempt| std::thread::sleep(persist_retry_delay(attempt)),
+            )?;
+            match file.try_lock() {
+                Ok(()) if path.exists() => {
+                    return Ok(Self {
+                        path: path.to_path_buf(),
+                        file,
+                    })
+                }
+                // Removed between the open and the lock, so nobody who looks
+                // for the name would find it: it is made again.
+                Ok(()) | Err(TryLockError::WouldBlock) => {}
+                Err(TryLockError::Error(error)) => return Err(error),
+            }
+            if Instant::now() >= deadline {
+                return Err(io::ErrorKind::WouldBlock.into());
+            }
+            drop(file);
+            std::thread::sleep(HOLD_RETRY);
+        }
+    }
+}
+
+/// Removes the file while it is still held, then unlocks it for the reason
+/// [`InstanceLock`] does.
+impl Drop for HeldFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+        if let Err(error) = self.file.unlock() {
+            tracing::warn!(%error, "a held file is left to close with its handle");
+        }
+    }
+}
+
+/// Whether somebody holds the file at `path` ([`HeldFile`]).
+///
+/// Asked as [`is_held`] asks, with a shared lock let go at once. Nobody holds a
+/// file that is not there, one this user may not open, or one on a disk that
+/// takes no locks. Any other failed look learned nothing and answers `true`, so
+/// it never ends what the other side is still doing.
+pub fn is_locked(path: &Path) -> bool {
+    let look = File::open(path).and_then(|file| match file.try_lock_shared() {
+        Ok(()) => Ok(false),
+        Err(TryLockError::WouldBlock) => Ok(true),
+        Err(TryLockError::Error(error)) => Err(error),
+    });
+    look.unwrap_or_else(|error| {
+        !matches!(
+            error.kind(),
+            io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied | io::ErrorKind::Unsupported
+        )
+    })
 }
 
 /// Where a waiting `jotra` leaves its markers inside `jotra_dir`.

@@ -29,6 +29,9 @@ const WINDOWS_SUFFIX: &str = ".exe";
 /// AppImage.
 pub const SYSTEM_LINK: &str = "/usr/local/bin/jotra";
 
+/// Where a Linux package puts the command.
+pub const PACKAGE_COMMAND: &str = "/usr/bin/jotra";
+
 /// The folder, under the home folder, an AppImage copies the command into.
 pub const USER_BIN: &str = ".local/bin";
 
@@ -49,7 +52,9 @@ pub enum InstallTarget {
     Link(PathBuf),
     /// A copy at this path: the app's own copy is gone once it quits.
     Copy(PathBuf),
-    /// The installer put the command on the PATH; the app does nothing.
+    /// A Linux package put the command at this path; the app does nothing.
+    Package(PathBuf),
+    /// The Windows installer put the command on the PATH; the app does nothing.
     ByInstaller,
 }
 
@@ -60,8 +65,9 @@ pub struct InstallFacts<'a> {
     pub windows: bool,
     /// The app runs from an AppImage.
     pub in_appimage: bool,
-    /// The app was installed from a `.deb` or `.rpm`, which puts the command
-    /// on the PATH beside it.
+    /// The app was installed by a Linux package, which puts the command at
+    /// [`PACKAGE_COMMAND`]: a `.deb`, an `.rpm`, or one that unpacks the
+    /// AppImage.
     pub linux_package: bool,
     /// The user's home folder.
     pub home: Option<&'a Path>,
@@ -70,8 +76,11 @@ pub struct InstallFacts<'a> {
 /// Where the command goes for an app running as `facts` describe, or `None`
 /// for an AppImage with no home folder to copy into.
 pub fn install_target(facts: InstallFacts<'_>) -> Option<InstallTarget> {
-    if facts.windows || facts.linux_package {
+    if facts.windows {
         return Some(InstallTarget::ByInstaller);
+    }
+    if facts.linux_package {
+        return Some(InstallTarget::Package(PathBuf::from(PACKAGE_COMMAND)));
     }
     if facts.in_appimage {
         return facts
@@ -190,13 +199,13 @@ pub fn may_replace(entry: &InstalledEntry) -> bool {
 }
 
 /// Where an install finds the command's legacy name: beside the path it puts
-/// `jotra` at, or `None` when the installer owns both names.
+/// `jotra` at, or `None` when an installer or a package owns both names.
 pub fn legacy_command_path(target: &InstallTarget) -> Option<PathBuf> {
     match target {
         InstallTarget::Link(path) | InstallTarget::Copy(path) => {
             Some(path.with_file_name(legacy_names::COMMAND_NAME))
         }
-        InstallTarget::ByInstaller => None,
+        InstallTarget::Package(_) | InstallTarget::ByInstaller => None,
     }
 }
 
@@ -233,8 +242,12 @@ pub struct ClientCommand {
 }
 
 /// The command handed to a client: the installed path wherever the app's own
-/// copy disappears when it quits, otherwise the copy bundled with the running
-/// build, and the install target when nothing is bundled (a development run).
+/// copy disappears when it quits, the one a Linux package put on the PATH when
+/// it is there, otherwise the copy bundled with the running build, and the
+/// install target when nothing is bundled (a development run).
+///
+/// A package that unpacks the AppImage puts a wrapper on the PATH that says how
+/// the app is started, which the bundled copy does not know.
 pub fn client_command(facts: ClientCommandFacts<'_>) -> ClientCommand {
     let needs_move = facts.exe.is_some_and(is_translocated);
     if let Some(InstallTarget::Copy(path)) = facts.target {
@@ -245,8 +258,9 @@ pub fn client_command(facts: ClientCommandFacts<'_>) -> ClientCommand {
         };
     }
     let path = match (facts.bundled, facts.target) {
+        (_, Some(InstallTarget::Package(path))) if facts.installed => path.clone(),
         (Some(bundled), _) => bundled.to_path_buf(),
-        (None, Some(InstallTarget::Link(path))) => path.clone(),
+        (None, Some(InstallTarget::Link(path) | InstallTarget::Package(path))) => path.clone(),
         (None, Some(InstallTarget::ByInstaller)) => PathBuf::from("jotra.exe"),
         (None, _) => PathBuf::from(SYSTEM_LINK),
     };

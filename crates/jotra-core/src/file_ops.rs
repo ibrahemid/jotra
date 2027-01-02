@@ -2,7 +2,7 @@
 //! argument paths, filename extraction, and hex-dump generation.
 
 use std::collections::HashSet;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 
 use crate::errors::{JotraError, JotraResult};
@@ -302,34 +302,52 @@ where
     let mut seen: HashSet<PathBuf> = HashSet::new();
 
     for raw in iter {
-        if raw.is_empty() {
+        let Some(candidate) = arg_path(&raw).filter(|path| path.is_file()) else {
             continue;
-        }
-        if let Some(s) = raw.to_str() {
-            if s.starts_with('-') {
-                continue;
-            }
-        }
-
-        let candidate = file_uri_path(&raw).unwrap_or_else(|| PathBuf::from(&raw));
-        if !candidate.is_file() {
-            continue;
-        }
-
-        let canonical = std::fs::canonicalize(&candidate).unwrap_or(candidate);
-        let normalized = strip_unc_prefix(canonical);
-
-        if seen.insert(normalized.clone()) {
-            out.push(normalized);
+        };
+        let resolved = resolved_path(candidate);
+        if seen.insert(resolved.clone()) {
+            out.push(resolved);
         }
     }
 
     out
 }
 
+/// The last folder among process arguments, read and resolved the way
+/// [`arg_paths_from_iter`] reads the files among them, or `None` when no
+/// argument names one.
+///
+/// One folder is open at a time (ADR-016), so a folder before the last is
+/// passed over.
+pub fn arg_folder_from_iter<I>(iter: I) -> Option<PathBuf>
+where
+    I: IntoIterator<Item = OsString>,
+{
+    iter.into_iter()
+        .filter_map(|raw| arg_path(&raw))
+        .filter(|path| path.is_dir())
+        .last()
+        .map(resolved_path)
+}
+
+/// The local path an argument names, or `None` for a flag and an empty one.
+fn arg_path(raw: &OsStr) -> Option<PathBuf> {
+    if raw.is_empty() || raw.to_str().is_some_and(|text| text.starts_with('-')) {
+        return None;
+    }
+    Some(file_uri_path(raw).unwrap_or_else(|| PathBuf::from(raw)))
+}
+
+/// `path` as an absolute path with its links resolved, or as it came when it
+/// cannot be resolved.
+fn resolved_path(path: PathBuf) -> PathBuf {
+    strip_unc_prefix(std::fs::canonicalize(&path).unwrap_or(path))
+}
+
 /// The local path a `file://` URI names, or `None` for any other argument and
 /// for a URI that names a file on another host.
-fn file_uri_path(raw: &std::ffi::OsStr) -> Option<PathBuf> {
+fn file_uri_path(raw: &OsStr) -> Option<PathBuf> {
     let text = raw.to_str()?;
     if !text.get(..7)?.eq_ignore_ascii_case("file://") {
         return None;
@@ -342,18 +360,33 @@ fn file_uri_path(raw: &std::ffi::OsStr) -> Option<PathBuf> {
     uri.to_file_path().ok()
 }
 
+/// `path` without the prefix Windows canonicalisation gives it
+/// ([`without_verbatim_prefix`]).
 #[cfg(windows)]
-fn strip_unc_prefix(path: PathBuf) -> PathBuf {
-    const UNC: &str = r"\\?\";
-    match path.to_str() {
-        Some(s) if s.starts_with(UNC) => PathBuf::from(&s[UNC.len()..]),
-        _ => path,
+pub(crate) fn strip_unc_prefix(path: PathBuf) -> PathBuf {
+    match path.to_str().and_then(without_verbatim_prefix) {
+        Some(plain) => PathBuf::from(plain),
+        None => path,
     }
 }
 
+/// `path` as it is: only Windows canonicalisation adds a prefix.
 #[cfg(not(windows))]
-fn strip_unc_prefix(path: PathBuf) -> PathBuf {
+pub(crate) fn strip_unc_prefix(path: PathBuf) -> PathBuf {
     path
+}
+
+/// `path` without the prefix Windows canonicalisation gives it, or `None` when
+/// there is none to take off. A share is `\\?\UNC\host\share` with it and
+/// `\\host\share` without.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn without_verbatim_prefix(path: &str) -> Option<String> {
+    let rest = path.strip_prefix(r"\\?\")?;
+    if let Some(share) = rest.strip_prefix(r"UNC\") {
+        return Some(format!(r"\\{share}"));
+    }
+    let is_drive = rest.as_bytes().get(1) == Some(&b':');
+    is_drive.then(|| rest.to_string())
 }
 
 /// Returns the file name component of `path` as an owned string, or
@@ -381,4 +414,39 @@ pub fn extract_filename(path: &Path) -> String {
 pub fn is_binary_bytes(data: &[u8]) -> bool {
     let checked = &data[..data.len().min(BINARY_CHECK_BYTES)];
     !checked.is_empty() && crate::text_encoding::sniffs_binary(checked)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The prefix is taken off on Windows alone, so that the preview takes it
+    /// off in the same one place is read from the source.
+    #[test]
+    fn the_preview_reads_a_verbatim_path_the_way_a_launch_does() {
+        let preview = include_str!("preview/protocol.rs");
+        assert!(!preview.contains("fn strip_unc_prefix("));
+        assert!(preview.contains("use crate::file_ops::strip_unc_prefix;"));
+    }
+
+    #[test]
+    fn a_verbatim_path_reads_as_the_path_that_opens_the_same_place() {
+        for (verbatim, plain) in [
+            (r"\\?\C:\Users\me\project", Some(r"C:\Users\me\project")),
+            (
+                r"\\?\UNC\wsl.localhost\Ubuntu\home\me\project",
+                Some(r"\\wsl.localhost\Ubuntu\home\me\project"),
+            ),
+            (r"\\?\Volume{4c1b02c1}\project", None),
+            (r"C:\Users\me\project", None),
+            (r"\\server\share\project", None),
+            ("/home/me/project", None),
+        ] {
+            assert_eq!(
+                without_verbatim_prefix(verbatim).as_deref(),
+                plain,
+                "{verbatim}"
+            );
+        }
+    }
 }

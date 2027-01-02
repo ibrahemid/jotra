@@ -3,8 +3,9 @@ use std::path::{Path, PathBuf};
 use jotra_core::bundle_rename::BUNDLE_IDENTIFIER;
 use jotra_core::cli_install::{
     app_bundle_of_command, carries_cli_signature, client_command, install_target,
-    is_in_appimage_mount, is_jotra_command_target, is_translocated, may_replace,
-    ClientCommandFacts, InstallFacts, InstallTarget, InstalledEntry, CLI_SIGNATURE, SYSTEM_LINK,
+    is_in_appimage_mount, is_jotra_command_target, is_translocated, legacy_command_path,
+    may_replace, ClientCommandFacts, InstallFacts, InstallTarget, InstalledEntry, CLI_SIGNATURE,
+    PACKAGE_COMMAND, SYSTEM_LINK,
 };
 
 fn facts(windows: bool, in_appimage: bool, home: Option<&Path>) -> InstallFacts<'_> {
@@ -37,11 +38,18 @@ fn an_appimage_copies_into_the_users_own_bin_folder() {
 
 #[test]
 fn a_linux_package_leaves_the_command_where_the_package_put_it() {
-    let packaged = InstallFacts {
-        linux_package: true,
-        ..facts(false, false, Some(Path::new("/home/a")))
-    };
-    assert_eq!(install_target(packaged), Some(InstallTarget::ByInstaller));
+    for in_appimage in [false, true] {
+        let packaged = InstallFacts {
+            linux_package: true,
+            ..facts(false, in_appimage, Some(Path::new("/home/a")))
+        };
+        let target = install_target(packaged).expect("a target");
+        assert_eq!(
+            target,
+            InstallTarget::Package(PathBuf::from("/usr/bin/jotra"))
+        );
+        assert_eq!(legacy_command_path(&target), None);
+    }
 }
 
 #[test]
@@ -202,6 +210,30 @@ fn an_installed_app_hands_clients_its_bundled_command() {
     );
     assert!(!command.needs_install);
     assert!(!command.needs_move);
+}
+
+#[test]
+fn a_linux_package_hands_clients_the_command_it_put_on_the_path() {
+    let target = InstallTarget::Package(PathBuf::from(PACKAGE_COMMAND));
+    let unpacked = Path::new("/opt/jotra/usr/bin/jotra");
+    let handed = |installed: bool| {
+        client_command(ClientCommandFacts {
+            exe: Some(Path::new("/opt/jotra/usr/bin/jotra-tauri")),
+            bundled: Some(unpacked),
+            target: Some(&target),
+            installed,
+        })
+    };
+
+    let command = handed(true);
+    assert_eq!(command.path, PathBuf::from("/usr/bin/jotra"));
+    assert!(!command.needs_install);
+    assert!(!command.needs_move);
+    assert_eq!(
+        handed(false).path,
+        unpacked,
+        "a package unpacked somewhere else has no command in /usr/bin"
+    );
 }
 
 #[test]

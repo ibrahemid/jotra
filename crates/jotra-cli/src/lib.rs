@@ -20,6 +20,8 @@ pub mod handoff;
 pub mod host_verbs;
 /// The MCP server, reached as `jotra mcp`.
 pub mod mcp;
+/// Writing to stdout and stderr without losing a failure.
+pub mod output;
 /// A text rewritten by the running app.
 pub mod rewrite;
 /// The note verbs: `links`, `backlinks`, `properties`, `tags`, `new`, `rename`
@@ -33,7 +35,7 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
-use jotra_core::config::{FileExtension, FilesConfig, NotesConfig};
+use jotra_core::config::{ConfigText, FileExtension, FilesConfig};
 use jotra_core::legacy_names;
 use jotra_core::notes::{
     minted_stem, resolve_notes_root_from, sanitize_title, NotesRootError, NotesRootSources,
@@ -100,18 +102,29 @@ pub enum StdinKind {
     Terminal,
     /// A pipe or a regular file: a payload to read.
     Payload,
-    /// Anything else: `/dev/null`, a socket, a device. A launcher, an agent's
-    /// shell or `spawn()` hands the command one of these, and reading it
-    /// either hangs or finds nothing.
+    /// A socket: what Node's `spawn()` hands the command, whether or not text
+    /// will come. Only a `-` says that it will, and reading it without one
+    /// hangs.
+    Socket,
+    /// Anything else: `/dev/null` or a device. A launcher or an agent's shell
+    /// hands the command one of these, and reading it either hangs or finds
+    /// nothing.
     Other,
 }
 
 /// Classifies stdin from what the terminal check and `fstat` say about it.
-pub fn classify_stdin(is_terminal: bool, is_fifo: bool, is_file: bool) -> StdinKind {
+pub fn classify_stdin(
+    is_terminal: bool,
+    is_fifo: bool,
+    is_file: bool,
+    is_socket: bool,
+) -> StdinKind {
     if is_terminal {
         StdinKind::Terminal
     } else if is_fifo || is_file {
         StdinKind::Payload
+    } else if is_socket {
+        StdinKind::Socket
     } else {
         StdinKind::Other
     }
@@ -134,7 +147,12 @@ pub fn stdin_kind() -> StdinKind {
     match std::fs::File::from(descriptor).metadata() {
         Ok(metadata) => {
             let file_type = metadata.file_type();
-            classify_stdin(false, file_type.is_fifo(), file_type.is_file())
+            classify_stdin(
+                false,
+                file_type.is_fifo(),
+                file_type.is_file(),
+                file_type.is_socket(),
+            )
         }
         Err(_) => StdinKind::Other,
     }
@@ -163,6 +181,8 @@ pub fn stdin_kind() -> StdinKind {
         false,
         file_type == FILE_TYPE_PIPE,
         file_type == FILE_TYPE_DISK,
+        // Windows calls a socket a pipe, and Node hands over named pipes there.
+        false,
     )
 }
 
@@ -241,15 +261,16 @@ pub fn is_failed_startup(exit_success: Option<bool>) -> bool {
 /// LaunchServices starts an app with launchd's environment rather than this
 /// command's, so a data folder a variable names (`data_dir`, absolute) goes
 /// with `--env`, and `-n` starts a copy for it beside one running on another
-/// folder. Both are left off when an app already holds that folder.
+/// folder. Without `-n` the bundle id names every running copy, and macOS
+/// chooses one. A copy that finds its folder held hands over to the one holding
+/// it (ADR-033).
 pub fn macos_open_args(
     bundle_id: &str,
     data_dir: Option<&Path>,
-    is_folder_held: bool,
     paths: &[PathBuf],
 ) -> Vec<OsString> {
     let mut args: Vec<OsString> = Vec::with_capacity(paths.len() + 5);
-    if let Some(folder) = data_dir.filter(|_| !is_folder_held) {
+    if let Some(folder) = data_dir {
         let mut assignment = OsString::from(UserVariable::DataDir.current_name());
         assignment.push("=");
         assignment.push(folder);
@@ -282,7 +303,8 @@ pub fn piped_text(bytes: &[u8]) -> Option<String> {
 /// the wait before it says it is still waiting with `-`.
 pub const PIPE_FIRST_BYTE_WAIT: Duration = Duration::from_secs(5);
 
-/// How long a read on a pipe that will not block waits before trying again.
+/// How long a read or a write on a pipe that will not block waits before trying
+/// again.
 const NONBLOCKING_RETRY: Duration = Duration::from_millis(10);
 
 /// Set for a debug build, it makes [`read_pipe`] print
@@ -437,25 +459,28 @@ pub enum VerbStdin {
 /// lone `-` asks it to wait however long the pipe takes.
 pub fn verb_stdin(stdin: StdinKind, dash_given: bool) -> VerbStdin {
     match stdin {
-        StdinKind::Payload if dash_given => VerbStdin::Read(PipeWait::UntilClosed {
-            notice_after: PIPE_FIRST_BYTE_WAIT,
-        }),
+        StdinKind::Payload | StdinKind::Socket if dash_given => {
+            VerbStdin::Read(PipeWait::UntilClosed {
+                notice_after: PIPE_FIRST_BYTE_WAIT,
+            })
+        }
         StdinKind::Payload => VerbStdin::Read(PipeWait::FirstByteWithin(PIPE_FIRST_BYTE_WAIT)),
         StdinKind::Terminal | StdinKind::Other if dash_given => VerbStdin::NothingPiped,
-        StdinKind::Terminal | StdinKind::Other => VerbStdin::Nothing,
+        StdinKind::Terminal | StdinKind::Socket | StdinKind::Other => VerbStdin::Nothing,
     }
 }
 
 /// Decide what to do when no paths were given.
 ///
-/// A pipe or a file on stdin is read as the payload. Anything else holds
-/// nothing to read: an explicit `-` is then an error, while a bare `jotra`
-/// opens the app.
+/// A pipe or a file on stdin is read as the payload, and a socket when an
+/// explicit `-` asks for it. Anything else holds nothing to read: `-` is then
+/// an error, while a bare `jotra` opens the app.
 pub fn no_path_action(stdin: StdinKind, dash_given: bool) -> NoPathAction {
     match stdin {
         StdinKind::Payload => NoPathAction::ReadStdin,
+        StdinKind::Socket if dash_given => NoPathAction::ReadStdin,
         StdinKind::Terminal | StdinKind::Other if dash_given => NoPathAction::NothingPiped,
-        StdinKind::Terminal | StdinKind::Other => NoPathAction::LaunchApp,
+        StdinKind::Terminal | StdinKind::Socket | StdinKind::Other => NoPathAction::LaunchApp,
     }
 }
 
@@ -579,11 +604,11 @@ pub const NOTES_FOLDER: &str = "Jotra";
 /// Returns `None` when the file is absent or unreadable, or the key is unset
 /// or blank. Deliberately tolerant: piping text into Jotra must not fail
 /// because the app has never run, and a hand edit that left the file not
-/// TOML still names the folder the app uses
-/// ([`NotesConfig::root_from_config_text`]).
+/// TOML, or saved it in another encoding, still names the folder the app uses
+/// ([`ConfigText::notes_root`]).
 pub fn read_notes_root_from_config(jotra_dir: &Path) -> Option<PathBuf> {
-    let text = std::fs::read_to_string(jotra_dir.join("config.toml")).ok()?;
-    let root = NotesConfig::root_from_config_text(&text)?;
+    let bytes = std::fs::read(jotra_dir.join("config.toml")).ok()?;
+    let root = ConfigText::decode(&bytes).notes_root()?;
     let root = root.trim();
     if root.is_empty() {
         None
@@ -975,6 +1000,18 @@ mod tests {
             format!("[editor\n\n[notes]\nroot = '{}'\n", configured.display()),
         )
         .unwrap();
+
+        assert_eq!(read_notes_root_from_config(dir.path()), Some(configured));
+    }
+
+    #[test]
+    fn a_config_that_is_not_utf_8_still_names_the_notes_folder() {
+        let dir = TempDir::new().unwrap();
+        let configured = dir.path().join("Élsewhere");
+        let text = format!("[notes]\nroot = '{}'\n", configured.display());
+        let utf16 = text.encode_utf16().flat_map(u16::to_le_bytes);
+        let bytes: Vec<u8> = [0xFF, 0xFE].into_iter().chain(utf16).collect();
+        std::fs::write(dir.path().join("config.toml"), bytes).unwrap();
 
         assert_eq!(read_notes_root_from_config(dir.path()), Some(configured));
     }
@@ -1489,8 +1526,14 @@ mod tests {
 
     #[test]
     fn a_pipe_or_a_file_on_stdin_is_read() {
-        assert_eq!(classify_stdin(false, true, false), StdinKind::Payload);
-        assert_eq!(classify_stdin(false, false, true), StdinKind::Payload);
+        assert_eq!(
+            classify_stdin(false, true, false, false),
+            StdinKind::Payload
+        );
+        assert_eq!(
+            classify_stdin(false, false, true, false),
+            StdinKind::Payload
+        );
         assert_eq!(
             no_path_action(StdinKind::Payload, false),
             NoPathAction::ReadStdin
@@ -1503,9 +1546,8 @@ mod tests {
 
     #[test]
     fn stdin_that_is_neither_a_pipe_nor_a_file_launches_the_app() {
-        // `/dev/null`, a socket or a device: what a launcher or `spawn()`
-        // hands the command.
-        assert_eq!(classify_stdin(false, false, false), StdinKind::Other);
+        // `/dev/null` or a device: what a launcher hands the command.
+        assert_eq!(classify_stdin(false, false, false, false), StdinKind::Other);
         assert_eq!(
             no_path_action(StdinKind::Other, false),
             NoPathAction::LaunchApp
@@ -1522,14 +1564,37 @@ mod tests {
         use std::os::unix::fs::FileTypeExt;
         let file_type = std::fs::metadata("/dev/null").unwrap().file_type();
         assert_eq!(
-            classify_stdin(false, file_type.is_fifo(), file_type.is_file()),
+            classify_stdin(
+                false,
+                file_type.is_fifo(),
+                file_type.is_file(),
+                file_type.is_socket()
+            ),
             StdinKind::Other
         );
     }
 
     #[test]
+    fn a_socket_on_stdin_is_read_only_when_a_dash_asks_for_it() {
+        let socket = classify_stdin(false, false, false, true);
+        assert_eq!(socket, StdinKind::Socket);
+        assert_eq!(no_path_action(socket, true), NoPathAction::ReadStdin);
+        assert_eq!(no_path_action(socket, false), NoPathAction::LaunchApp);
+        assert_eq!(
+            verb_stdin(socket, true),
+            VerbStdin::Read(PipeWait::UntilClosed {
+                notice_after: PIPE_FIRST_BYTE_WAIT
+            })
+        );
+        assert_eq!(verb_stdin(socket, false), VerbStdin::Nothing);
+    }
+
+    #[test]
     fn bare_invocation_on_a_terminal_launches_the_app() {
-        assert_eq!(classify_stdin(true, false, false), StdinKind::Terminal);
+        assert_eq!(
+            classify_stdin(true, false, false, false),
+            StdinKind::Terminal
+        );
         assert_eq!(
             no_path_action(StdinKind::Terminal, false),
             NoPathAction::LaunchApp

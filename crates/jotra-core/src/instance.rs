@@ -57,8 +57,8 @@ pub struct OpenRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context: Option<ContextAsk>,
     /// `jotra mcp` holding a program's write until the person applies or
-    /// discards it (ADR-053). The proposal waits beside it in
-    /// `<data dir>/write-reviews/`. A request carrying one opens nothing; the
+    /// discards it, or taking that back (ADR-053). The proposal waits beside it
+    /// in `<data dir>/write-reviews/`. A request carrying one opens nothing; the
     /// app brings the window forward itself when it shows the change.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub review: Option<ReviewAsk>,
@@ -88,6 +88,11 @@ pub struct ReviewAsk {
     /// The program whose write it is, by the name it sent, which the app
     /// checks against the settings before it shows anything.
     pub program: String,
+    /// The program gave up on the write, so its question is taken back. The
+    /// proposal is gone by then, so an app that does not know this field shows
+    /// nothing.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub withdrawn: bool,
 }
 
 /// One `get_context` call, waiting for the app's answer in
@@ -105,7 +110,45 @@ pub struct ContextAsk {
 /// waits five seconds for the answer, so an older ask has nobody waiting.
 pub const CONTEXT_ASK_FRESH_MS: i64 = 10_000;
 
+/// One thing an [`OpenRequest`] asks the running instance to do.
+///
+/// The receiver matches every one, so an ask it does nothing with does not
+/// compile.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Ask<'a> {
+    /// Say which file is open.
+    Context(&'a ContextAsk),
+    /// Show a program's held write.
+    Review(&'a ReviewAsk),
+    /// Close the question about a held write its program gave up on.
+    ReviewWithdrawn(&'a ReviewAsk),
+    /// Rewrite a text.
+    Rewrite(&'a RewriteAsk),
+    /// Open the paths and follow the links, or with neither come forward.
+    Window,
+}
+
 impl OpenRequest {
+    /// Everything the request still asks for at `now_ms`, in the order it is
+    /// acted on.
+    pub fn asks(&self, now_ms: i64) -> Vec<Ask<'_>> {
+        [
+            self.context_ask(now_ms).map(Ask::Context),
+            self.review_ask(now_ms).map(|ask| {
+                if ask.withdrawn {
+                    Ask::ReviewWithdrawn(ask)
+                } else {
+                    Ask::Review(ask)
+                }
+            }),
+            self.rewrite_ask().map(Ask::Rewrite),
+            self.shows_the_window().then_some(Ask::Window),
+        ]
+        .into_iter()
+        .flatten()
+        .collect()
+    }
+
     /// Whether the request is still worth acting on at `now_ms`.
     ///
     /// A request stamped in the future (a clock moved back) is acted on: the
@@ -135,14 +178,14 @@ impl OpenRequest {
         })
     }
 
-    /// The rewrite, when the request carries one still waited on at `now_ms`
-    /// and whose token may name a file.
-    pub fn rewrite_ask(&self, now_ms: i64) -> Option<&RewriteAsk> {
-        self.rewrite.as_ref().filter(|ask| {
-            let waited_ms =
-                i64::try_from(crate::rewrite_order::REWRITE_WAIT.as_millis()).unwrap_or(i64::MAX);
-            is_wait_token(&ask.token) && now_ms.saturating_sub(self.sent_at_ms) <= waited_ms
-        })
+    /// The rewrite, when the request carries one whose token may name a file.
+    ///
+    /// Its age says nothing: whether the command still waits is read from the
+    /// file it holds (`jotra_storage::rewrite_order::is_command_there`).
+    pub fn rewrite_ask(&self) -> Option<&RewriteAsk> {
+        self.rewrite
+            .as_ref()
+            .filter(|ask| is_wait_token(&ask.token))
     }
 
     /// Whether the request asks the window for anything: files, links, or,

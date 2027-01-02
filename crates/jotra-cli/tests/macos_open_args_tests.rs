@@ -18,7 +18,7 @@ fn a_data_folder_a_variable_names_goes_to_a_copy_started_for_it() {
     let mut assignment = OsString::from("JOTRA_DATA_DIR=");
     assignment.push(&folder);
 
-    let args = macos_open_args(BUNDLE, Some(&folder), false, &[]);
+    let args = macos_open_args(BUNDLE, Some(&folder), &[]);
 
     let mut expected = strings(&["-n", "--env"]);
     expected.push(assignment);
@@ -27,13 +27,13 @@ fn a_data_folder_a_variable_names_goes_to_a_copy_started_for_it() {
 }
 
 #[test]
-fn files_for_a_folder_an_app_already_holds_go_to_that_app() {
+fn files_for_a_data_folder_a_variable_names_go_to_the_same_copy() {
     let folder = std::env::temp_dir().join("jotra-data");
     let file = std::env::temp_dir().join("a.md");
 
-    let args = macos_open_args(BUNDLE, Some(&folder), true, std::slice::from_ref(&file));
+    let args = macos_open_args(BUNDLE, Some(&folder), std::slice::from_ref(&file));
 
-    let mut expected = strings(&["-b", BUNDLE]);
+    let mut expected = macos_open_args(BUNDLE, Some(&folder), &[]);
     expected.push(file.into_os_string());
     assert_eq!(args, expected);
 }
@@ -42,7 +42,7 @@ fn files_for_a_folder_an_app_already_holds_go_to_that_app() {
 fn without_a_variable_the_app_starts_on_its_own_folder() {
     let files: Vec<PathBuf> = vec![std::env::temp_dir().join("a.md")];
 
-    let args = macos_open_args(BUNDLE, None, false, &files);
+    let args = macos_open_args(BUNDLE, None, &files);
 
     let mut expected = strings(&["-b", BUNDLE]);
     expected.push(files[0].clone().into_os_string());
