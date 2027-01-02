@@ -1,23 +1,26 @@
 //! What the app does with a program's held write (ADR-053): it shows only a
 //! write the settings hold for the person, answers only from the main window
-//! while the write still waits, and turns an Apply into a discard for a
-//! program that may no longer write.
+//! while the write still waits, turns an Apply into a discard for a program
+//! that may no longer write, and closes the question of one that gave up.
 
 #[path = "support/app_state.rs"]
 mod app_state;
 
 use app_state::AppStateBuilder;
 use std::sync::atomic::Ordering;
-use std::time::Instant;
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
 
 use jotra_core::config::mcp::ClientApproval;
 use jotra_core::instance::ReviewAsk;
-use jotra_core::write_review::ReviewAnswer;
-use jotra_storage::write_review::take_answer;
+use jotra_core::write_review::{ProposedChange, ReviewAnswer, WriteProposal, REVIEW_WAIT};
+use jotra_storage::write_review::{answers_dir, take_answer, withdraw, write_proposal};
 use jotra_tauri_lib::state::AppState;
 use jotra_tauri_lib::write_review::{
-    answer_inner, route_review, ReviewAnswerError, ReviewAsks, ReviewRoute,
+    answer_inner, route_review, withdraw_review, ReviewAnswerError, ReviewAsks, ReviewRoute,
 };
+use tauri::test::{mock_builder, mock_context, noop_assets};
+use tauri::{Listener, Manager};
 use tempfile::TempDir;
 
 fn make_state(dir: &TempDir) -> AppState {
@@ -41,7 +44,23 @@ fn ask(token: &str, program: &str) -> ReviewAsk {
     ReviewAsk {
         token: token.to_string(),
         program: program.to_string(),
+        ..ReviewAsk::default()
     }
+}
+
+/// A write of Claude Code held under `token`: its server waits, and the main
+/// window owes it an answer.
+fn hold(state: &AppState, asks: &ReviewAsks, token: &str) {
+    let proposal = WriteProposal {
+        program: "Claude Code".to_string(),
+        path: "/notes/Plan.md".to_string(),
+        change: ProposedChange::Edit {
+            before: "one\n".to_string(),
+            after: "one\ntwo\n".to_string(),
+        },
+    };
+    write_proposal(&state.jotra_dir, token, &proposal).expect("proposal");
+    asks.hold(token, "Claude Code", REVIEW_WAIT, Instant::now());
 }
 
 #[test]
@@ -102,12 +121,7 @@ fn only_the_main_window_answers_and_only_a_write_still_waiting() {
     let state = make_state(&dir);
     set(&state, "Claude Code", true, true);
     let asks = ReviewAsks::default();
-    asks.hold(
-        "r-2",
-        "Claude Code",
-        jotra_core::write_review::REVIEW_WAIT,
-        Instant::now(),
-    );
+    hold(&state, &asks, "r-2");
 
     assert_eq!(
         answer_inner(&state, &asks, "capture", "r-2", true),
@@ -130,12 +144,7 @@ fn only_the_main_window_answers_and_only_a_write_still_waiting() {
         "answered once"
     );
 
-    asks.hold(
-        "r-3",
-        "Claude Code",
-        jotra_core::write_review::REVIEW_WAIT,
-        Instant::now(),
-    );
+    hold(&state, &asks, "r-3");
     answer_inner(&state, &asks, "main", "r-3", false).expect("discarded");
     assert_eq!(
         take_answer(&state.jotra_dir, "r-3"),
@@ -149,12 +158,7 @@ fn an_apply_for_a_program_that_may_no_longer_write_is_a_discard() {
     let state = make_state(&dir);
     set(&state, "Claude Code", true, true);
     let asks = ReviewAsks::default();
-    asks.hold(
-        "r-4",
-        "Claude Code",
-        jotra_core::write_review::REVIEW_WAIT,
-        Instant::now(),
-    );
+    hold(&state, &asks, "r-4");
 
     set(&state, "Claude Code", false, true);
     answer_inner(&state, &asks, "main", "r-4", true).expect("answered");
@@ -162,4 +166,55 @@ fn an_apply_for_a_program_that_may_no_longer_write_is_a_discard() {
         take_answer(&state.jotra_dir, "r-4"),
         Some(ReviewAnswer::Discard)
     );
+}
+
+#[test]
+fn an_answer_whose_program_gave_up_is_refused_and_written_nowhere() {
+    let dir = TempDir::new().unwrap();
+    let state = make_state(&dir);
+    set(&state, "Claude Code", true, true);
+    let asks = ReviewAsks::default();
+    hold(&state, &asks, "r-5");
+
+    withdraw(&state.jotra_dir, "r-5");
+
+    assert_eq!(
+        answer_inner(&state, &asks, "main", "r-5", true),
+        Err(ReviewAnswerError::NotAsked)
+    );
+    assert!(!answers_dir(&state.jotra_dir).join("r-5.json").exists());
+}
+
+#[test]
+fn a_write_taken_back_is_owed_no_answer_and_the_window_closes_its_question() {
+    let dir = TempDir::new().unwrap();
+    let app = mock_builder()
+        .manage(make_state(&dir))
+        .manage(ReviewAsks::default())
+        .build(mock_context(noop_assets()))
+        .expect("mock app");
+    let window = tauri::WebviewWindowBuilder::new(&app, "main", Default::default())
+        .build()
+        .expect("main window");
+    let (tell, told) = mpsc::channel();
+    window.listen("jotra://review-withdrawn", move |event| {
+        let _ = tell.send(event.payload().to_string());
+    });
+    let asks = app.state::<ReviewAsks>();
+    hold(&app.state::<AppState>(), &asks, "r-6");
+
+    let taken_back = ReviewAsk {
+        withdrawn: true,
+        ..ask("r-6", "Claude Code")
+    };
+    withdraw_review(app.handle(), &taken_back);
+
+    let event = told
+        .recv_timeout(Duration::from_secs(5))
+        .expect("the window is told");
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&event).expect("json"),
+        serde_json::json!({ "kind": "review:withdrawn", "payload": { "token": "r-6" } })
+    );
+    assert_eq!(asks.take("r-6", Instant::now()), None);
 }

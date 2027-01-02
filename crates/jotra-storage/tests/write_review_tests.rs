@@ -1,7 +1,7 @@
 use jotra_core::write_review::{ProposedChange, ReviewAnswer, WriteProposal};
 use jotra_storage::write_review::{
-    answers_dir, clear_reviews, proposals_dir, read_proposal, take_answer, withdraw, write_answer,
-    write_proposal,
+    answers_dir, clear_reviews, hold_server, is_waited_on, proposals_dir, read_proposal,
+    take_answer, withdraw, write_answer, write_proposal,
 };
 use tempfile::TempDir;
 
@@ -34,6 +34,40 @@ fn a_proposal_is_read_and_its_answer_taken_once_leaving_nothing_behind() {
     assert_eq!(take_answer(dir.path(), "rv-1"), None);
     assert_eq!(count(&proposals_dir(dir.path())), 0);
     assert_eq!(count(&answers_dir(dir.path())), 0);
+}
+
+#[test]
+fn a_proposal_is_waited_on_until_its_server_takes_it_back() {
+    let dir = TempDir::new().expect("temp dir");
+    assert!(!is_waited_on(dir.path(), "rv-4"), "nothing was asked");
+
+    let server = hold_server(dir.path(), "rv-4").expect("held");
+    assert!(!is_waited_on(dir.path(), "rv-4"), "nothing to answer yet");
+    write_proposal(dir.path(), "rv-4", &proposal()).expect("proposal");
+    assert!(is_waited_on(dir.path(), "rv-4"));
+
+    withdraw(dir.path(), "rv-4");
+    assert!(!is_waited_on(dir.path(), "rv-4"));
+    drop(server);
+    assert!(!is_waited_on(dir.path(), "rv-4"));
+    assert_eq!(count(&proposals_dir(dir.path())), 0);
+}
+
+#[test]
+fn a_proposal_whose_server_ended_without_taking_it_back_is_not_waited_on() {
+    let dir = TempDir::new().expect("temp dir");
+    write_proposal(dir.path(), "rv-5", &proposal()).expect("proposal");
+    assert!(
+        is_waited_on(dir.path(), "rv-5"),
+        "a server that holds no file may still be there"
+    );
+
+    // What a server that was killed leaves: its file, held by nobody.
+    std::fs::write(proposals_dir(dir.path()).join("rv-5.server"), "").expect("its file");
+    assert!(!is_waited_on(dir.path(), "rv-5"));
+
+    clear_reviews(dir.path());
+    assert_eq!(count(&proposals_dir(dir.path())), 0);
 }
 
 #[test]
@@ -70,6 +104,8 @@ fn a_token_that_could_name_another_file_is_never_written_or_read() {
         );
         assert_eq!(read_proposal(dir.path(), token), None, "{token:?}");
         assert_eq!(take_answer(dir.path(), token), None, "{token:?}");
+        assert!(hold_server(dir.path(), token).is_err(), "{token:?}");
+        assert!(!is_waited_on(dir.path(), token), "{token:?}");
         withdraw(dir.path(), token);
     }
     assert!(dir.path().join("config.toml").exists());

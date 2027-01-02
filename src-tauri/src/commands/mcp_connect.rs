@@ -13,7 +13,7 @@ use std::ffi::{OsStr, OsString};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::{mpsc, OnceLock};
+use std::sync::{mpsc, LazyLock, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use jotra_core::activity::OffCall;
@@ -240,24 +240,94 @@ fn login_shell_path() -> Option<String> {
     None
 }
 
-/// The login shell's `PATH`, read by `read` the first time it is asked for and
-/// kept in `cell` after that, a failed read included, so loading the client
-/// cards again starts no shell.
-pub fn remembered_login_path(
-    cell: &OnceLock<Option<String>>,
-    read: impl FnOnce() -> Option<String>,
-) -> Option<&str> {
-    cell.get_or_init(read).as_deref()
+/// How old the last try at the login shell's `PATH` has to be before a command
+/// that was not found has the shell asked again.
+const LOGIN_PATH_RETRY: Duration = Duration::from_secs(60);
+
+/// The `PATH` the login shell last gave, and when it was last asked.
+#[derive(Debug, Clone, Default)]
+struct KeptPath {
+    path: Option<String>,
+    tried: Option<Instant>,
 }
 
-/// Where this app looks for a client's command now.
-fn current_search() -> ProgramSearch {
-    static LOGIN_PATH: OnceLock<Option<String>> = OnceLock::new();
-    program_search(
-        remembered_login_path(&LOGIN_PATH, login_shell_path),
-        std::env::var_os("PATH").as_deref(),
-        dirs::home_dir().as_deref(),
-    )
+/// The login shell's `PATH`, kept between looks for a client's command.
+#[derive(Debug, Default)]
+pub struct LoginPath {
+    kept: Mutex<KeptPath>,
+    /// Held while the shell runs, and apart from `kept`, so a look that needs
+    /// no shell does not wait for one.
+    shell: Mutex<()>,
+}
+
+impl LoginPath {
+    /// Where to look for the commands of `clients`, as `folders` builds it from
+    /// the login shell's `PATH`.
+    ///
+    /// The first look asks the shell through `read`, and later ones use what it
+    /// gave. The shell is asked again only for a command in none of those
+    /// folders, once the last try is over a minute old. A try that gives
+    /// nothing leaves the `PATH` as it was. Looks that need the shell at the
+    /// same time wait for one run of it, and the rest wait for none.
+    pub fn search_for(
+        &self,
+        clients: &[McpClient],
+        clock: impl Fn() -> Instant,
+        read: impl FnOnce() -> Option<String>,
+        folders: impl Fn(Option<&str>) -> ProgramSearch,
+    ) -> ProgramSearch {
+        let programs: Vec<&str> = clients
+            .iter()
+            .filter_map(|client| client.program())
+            .collect();
+        // The folders, unless the shell has to be asked for them first.
+        let look = || {
+            let kept = lock(&self.kept).clone();
+            let search = folders(kept.path.as_deref());
+            let is_due = match kept.tried {
+                None => !programs.is_empty(),
+                Some(tried) => {
+                    clock().saturating_duration_since(tried) > LOGIN_PATH_RETRY
+                        && programs
+                            .iter()
+                            .any(|program| find_program(program, &search).is_none())
+                }
+            };
+            (!is_due).then_some(search)
+        };
+        if let Some(search) = look() {
+            return search;
+        }
+        let _shell = lock(&self.shell);
+        // The look this one waited for may have asked the shell already.
+        if let Some(search) = look() {
+            return search;
+        }
+        let given = read();
+        let mut kept = lock(&self.kept);
+        if given.is_some() {
+            kept.path = given;
+        }
+        kept.tried = Some(clock());
+        folders(kept.path.as_deref())
+    }
+}
+
+/// What `mutex` holds, also after a thread panicked while it held the lock.
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Where this app looks for the commands of `clients` now.
+fn current_search(clients: &[McpClient]) -> ProgramSearch {
+    static LOGIN_PATH: LazyLock<LoginPath> = LazyLock::new(LoginPath::default);
+    LOGIN_PATH.search_for(clients, Instant::now, login_shell_path, |login_path| {
+        program_search(
+            login_path,
+            std::env::var_os("PATH").as_deref(),
+            dirs::home_dir().as_deref(),
+        )
+    })
 }
 
 // --- Running a command to its end -------------------------------------------
@@ -547,16 +617,18 @@ fn ready_server() -> Result<PathBuf, ConnectError> {
 }
 
 /// IPC: every card, with whether each client's own command was found. Off the
-/// main thread: the first load runs the login shell.
+/// main thread: looking for one can run the login shell.
 #[tauri::command]
 pub async fn mcp_connect_cards() -> Result<Vec<ClientCard>, String> {
     super::offload::run_detached(super::offload::ERR_COMMAND_STOPPED, || {
         let command = super::activity::resolved_command();
         let ready = !command.needs_install && !command.needs_move;
+        // No card runs a command until `jotra` is ready, so none is looked for.
+        let looked_for: &[McpClient] = if ready { &McpClient::ALL } else { &[] };
         Ok(client_cards_inner(
             Path::new(&command.path),
             ready,
-            &current_search(),
+            &current_search(looked_for),
         ))
     })
     .await
@@ -568,7 +640,8 @@ pub async fn mcp_connect_add(client: McpClient) -> Result<AddResult, String> {
     super::offload::run_detached(super::offload::ERR_COMMAND_STOPPED, move || {
         let server = ready_server().map_err(|error| error.to_string())?;
         let home = dirs::home_dir().unwrap_or_else(std::env::temp_dir);
-        add_with_client_inner(client, &server, &current_search(), &home, ADD_TIMEOUT)
+        let search = current_search(&[client]);
+        add_with_client_inner(client, &server, &search, &home, ADD_TIMEOUT)
             .map_err(|error| error.to_string())
     })
     .await

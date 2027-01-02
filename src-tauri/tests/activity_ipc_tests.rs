@@ -390,9 +390,12 @@ struct Launched {
     _notes: tempfile::TempDir,
 }
 
+/// A launch after the first, which writes a change at once.
 fn launch() -> Launched {
     let data = tempfile::TempDir::new().expect("data dir");
     let notes = tempfile::TempDir::new().expect("notes dir");
+    let answered = "[files]\ndefault_extension = \"txt\"\n";
+    std::fs::write(data.path().join("config.toml"), answered).expect("a config file");
     let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     std::env::set_var("JOTRA_DATA_DIR", data.path());
     std::env::set_var("JOTRA_NOTES_DIR", notes.path());
@@ -668,6 +671,19 @@ fn the_confirmation_shows_a_programs_name_on_one_short_line() {
     let shown = dialog_name(&long);
     assert_eq!(shown.chars().count(), 61);
     assert!(shown.ends_with('…'));
+}
+
+/// On Windows a dialog with no parent can fall behind the window, and the
+/// command waits for an answer to a question nobody sees.
+#[test]
+fn the_confirmation_opens_over_the_window_on_windows() {
+    let body = ACTIVITY_RS
+        .split("fn confirm_write_grant(")
+        .nth(1)
+        .expect("the confirmation");
+    let body = &body[..body.find("\n}\n").expect("its end")];
+    assert!(body.contains("cfg!(windows)"));
+    assert!(body.contains(".parent(window)"));
 }
 
 /// Both commands that can hand a program writing ask first. The dialog itself

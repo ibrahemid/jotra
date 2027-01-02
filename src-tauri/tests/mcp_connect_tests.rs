@@ -98,38 +98,6 @@ fn a_command_that_is_not_ready_is_handed_to_no_card() {
     }
 }
 
-#[test]
-fn the_login_shell_is_read_once_however_often_the_cards_load() {
-    use jotra_tauri_lib::commands::mcp_connect::remembered_login_path;
-    use std::cell::Cell;
-    use std::sync::OnceLock;
-
-    let runs = Cell::new(0);
-    let read = |path: &str| {
-        let path = path.to_string();
-        let runs = &runs;
-        move || {
-            runs.set(runs.get() + 1);
-            Some(path)
-        }
-    };
-    let cell = OnceLock::new();
-    assert_eq!(
-        remembered_login_path(&cell, read("/opt/tools/bin")),
-        Some("/opt/tools/bin")
-    );
-    assert_eq!(
-        remembered_login_path(&cell, read("/elsewhere/bin")),
-        Some("/opt/tools/bin")
-    );
-    assert_eq!(runs.get(), 1);
-
-    let failed = OnceLock::new();
-    assert_eq!(remembered_login_path(&failed, || None), None);
-    assert_eq!(remembered_login_path(&failed, read("/opt/tools/bin")), None);
-    assert_eq!(runs.get(), 1, "a shell that gave nothing is not run again");
-}
-
 /// The `PATH` separator and an absolute path are spelled the Unix way here.
 #[cfg(unix)]
 #[test]
@@ -287,7 +255,10 @@ mod executable;
 #[cfg(unix)]
 mod a_clients_own_command {
     use super::*;
-    use jotra_tauri_lib::commands::mcp_connect::{add_with_client_inner, find_program};
+    use jotra_tauri_lib::commands::mcp_connect::{add_with_client_inner, find_program, LoginPath};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::mpsc;
+    use std::time::Instant;
 
     /// A folder holding an executable `name` that runs `body`.
     fn program(folder: &Path, name: &str, body: &str) -> PathBuf {
@@ -333,6 +304,237 @@ mod a_clients_own_command {
             .map(|card| card.client)
             .collect();
         assert_eq!(runs, [McpClient::Codex]);
+    }
+
+    /// The folders of the login shell's `PATH` and no other, so a client
+    /// installed on this machine is never found.
+    fn login_folders(login_path: Option<&str>) -> ProgramSearch {
+        ProgramSearch {
+            folders: login_path
+                .map(|path| std::env::split_paths(path).collect())
+                .unwrap_or_default(),
+            path: login_path.map(OsString::from).unwrap_or_default(),
+        }
+    }
+
+    /// The login shell's `PATH` and the moment the cards first looked for a
+    /// command, with the shell runs counted.
+    struct LoginShell {
+        path: LoginPath,
+        opened: Instant,
+        runs: AtomicUsize,
+    }
+
+    impl LoginShell {
+        fn new() -> Self {
+            Self {
+                path: LoginPath::default(),
+                opened: Instant::now(),
+                runs: AtomicUsize::new(0),
+            }
+        }
+
+        fn runs(&self) -> usize {
+            self.runs.load(Ordering::SeqCst)
+        }
+
+        /// The clients whose card runs their command, looked for `seconds`
+        /// after the first look with a shell that would give `gives`.
+        fn cards_that_run(&self, seconds: u64, gives: Option<&Path>) -> Vec<McpClient> {
+            runs_in(&self.search_for(&McpClient::ALL, seconds, gives))
+        }
+
+        fn search_for(
+            &self,
+            clients: &[McpClient],
+            seconds: u64,
+            gives: Option<&Path>,
+        ) -> ProgramSearch {
+            self.search_through(clients, seconds, || {
+                gives.map(|folder| folder.to_str().expect("a UTF-8 folder").to_string())
+            })
+        }
+
+        /// The same look, with a shell that runs as long as `read` does.
+        fn search_through(
+            &self,
+            clients: &[McpClient],
+            seconds: u64,
+            read: impl FnOnce() -> Option<String>,
+        ) -> ProgramSearch {
+            let now = self.opened + Duration::from_secs(seconds);
+            self.path.search_for(
+                clients,
+                || now,
+                || {
+                    self.runs.fetch_add(1, Ordering::SeqCst);
+                    read()
+                },
+                login_folders,
+            )
+        }
+    }
+
+    /// The clients whose card runs their command, looked for in `search`.
+    fn runs_in(search: &ProgramSearch) -> Vec<McpClient> {
+        client_cards_inner(Path::new(SERVER), true, search)
+            .iter()
+            .filter(|card| card.runs_command)
+            .map(|card| card.client)
+            .collect()
+    }
+
+    /// Long enough for a thread to run on a busy machine.
+    const LONG: Duration = Duration::from_secs(20);
+    /// Long enough to tell a look that waits from one that does not.
+    const SHORT: Duration = Duration::from_millis(300);
+
+    /// The cards look for every command at `seconds` and start a shell that
+    /// gives `gives`, and Add looks for `client`'s while it runs.
+    ///
+    /// Answers the clients Add found within `patience`, the shell still
+    /// running, and the ones it found in the end.
+    fn add_while_the_cards_run_a_shell(
+        shell: &LoginShell,
+        seconds: u64,
+        gives: &Path,
+        client: McpClient,
+        patience: Duration,
+    ) -> (Option<Vec<McpClient>>, Vec<McpClient>) {
+        let (starts, started) = mpsc::channel();
+        let (ends, end) = mpsc::channel::<()>();
+        let (answers, answered) = mpsc::channel();
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                shell.search_through(&McpClient::ALL, seconds, || {
+                    let _ = starts.send(());
+                    let _ = end.recv();
+                    gives.to_str().map(str::to_string)
+                })
+            });
+            started.recv_timeout(LONG).expect("a shell was started");
+            scope.spawn(move || {
+                let search = shell.search_for(&[client], seconds, None);
+                let _ = answers.send(runs_in(&search));
+            });
+            let early = answered.recv_timeout(patience).ok();
+            drop(ends);
+            let found = early.clone().unwrap_or_else(|| {
+                answered
+                    .recv_timeout(LONG)
+                    .expect("Add looked once the shell ended")
+            });
+            (early, found)
+        })
+    }
+
+    #[test]
+    fn a_client_the_first_read_missed_is_found_by_one_a_minute_later() {
+        let bin = tempfile::TempDir::new().expect("bin");
+        program(bin.path(), "codex", "exit 0");
+        let shell = LoginShell::new();
+
+        assert!(shell.cards_that_run(0, None).is_empty());
+        assert!(shell.cards_that_run(60, Some(bin.path())).is_empty());
+        assert_eq!(
+            shell.runs(),
+            1,
+            "no shell runs within a minute of the last try"
+        );
+
+        assert_eq!(
+            shell.cards_that_run(61, Some(bin.path())),
+            [McpClient::Codex]
+        );
+        assert_eq!(shell.runs(), 2);
+    }
+
+    #[test]
+    fn a_later_read_that_fails_keeps_the_path_it_had_and_is_the_last_try() {
+        let bin = tempfile::TempDir::new().expect("bin");
+        let later = tempfile::TempDir::new().expect("bin");
+        program(bin.path(), "claude", "exit 0");
+        program(later.path(), "gemini", "exit 0");
+        let shell = LoginShell::new();
+
+        assert_eq!(
+            shell.cards_that_run(0, Some(bin.path())),
+            [McpClient::ClaudeCode]
+        );
+        assert_eq!(shell.cards_that_run(61, None), [McpClient::ClaudeCode]);
+        assert_eq!(shell.runs(), 2, "codex and gemini were not found");
+
+        assert_eq!(
+            shell.cards_that_run(121, Some(later.path())),
+            [McpClient::ClaudeCode]
+        );
+        assert_eq!(shell.runs(), 2, "the failed try counts as the last one");
+        assert_eq!(
+            shell.cards_that_run(122, Some(later.path())),
+            [McpClient::GeminiCli],
+            "the newest PATH a shell gave is the one kept"
+        );
+    }
+
+    #[test]
+    fn only_a_command_that_is_not_found_starts_a_shell_again() {
+        let bin = tempfile::TempDir::new().expect("bin");
+        program(bin.path(), "claude", "exit 0");
+        let shell = LoginShell::new();
+
+        shell.search_for(&[], 0, Some(bin.path()));
+        shell.search_for(&[McpClient::Cursor], 0, Some(bin.path()));
+        assert_eq!(shell.runs(), 0, "neither looks for a command");
+
+        let day = 24 * 60 * 60;
+        for seconds in [0, 61, day] {
+            let search = shell.search_for(&[McpClient::ClaudeCode], seconds, Some(bin.path()));
+            assert_eq!(
+                find_program("claude", &search),
+                Some(bin.path().join("claude"))
+            );
+        }
+        assert_eq!(shell.runs(), 1, "a command that is found starts none");
+
+        shell.search_for(&[McpClient::Codex], day, Some(bin.path()));
+        assert_eq!(shell.runs(), 2);
+    }
+
+    #[test]
+    fn a_command_that_is_found_does_not_wait_for_a_shell_run_for_another() {
+        let bin = tempfile::TempDir::new().expect("bin");
+        program(bin.path(), "claude", "exit 0");
+        let shell = LoginShell::new();
+        shell.search_for(&McpClient::ALL, 0, Some(bin.path()));
+
+        let (early, _) =
+            add_while_the_cards_run_a_shell(&shell, 61, bin.path(), McpClient::ClaudeCode, LONG);
+
+        assert_eq!(early, Some(vec![McpClient::ClaudeCode]));
+        assert_eq!(shell.runs(), 2, "the cards looked for codex and gemini");
+    }
+
+    /// The first look of a run has no `PATH` to go by, and a command that was
+    /// not found can be in the one the shell is about to give.
+    #[test]
+    fn a_look_that_needs_the_shell_waits_for_the_run_another_started() {
+        let bin = tempfile::TempDir::new().expect("bin");
+        let later = tempfile::TempDir::new().expect("bin");
+        program(bin.path(), "claude", "exit 0");
+        program(later.path(), "codex", "exit 0");
+        let shell = LoginShell::new();
+
+        for (runs, seconds, gives, client) in [
+            (1, 0, bin.path(), McpClient::ClaudeCode),
+            (2, 61, later.path(), McpClient::Codex),
+        ] {
+            let (early, found) =
+                add_while_the_cards_run_a_shell(&shell, seconds, gives, client, SHORT);
+
+            assert_eq!(early, None, "{client:?} was looked for without the shell");
+            assert_eq!(found, [client]);
+            assert_eq!(shell.runs(), runs);
+        }
     }
 
     #[test]

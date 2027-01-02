@@ -8,17 +8,24 @@
 //! rather than that the index is missing. Each of those three would be a
 //! different answer if the check ran second.
 
+use std::cell::RefCell;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::time::SystemTime;
 
 use jotra_core::config::FileExtension;
 use jotra_core::notes::containment::resolve_for_containment;
-use jotra_core::notes::host::{Capability, HostError, LastKnown, NoteHost, PermissionSet};
+use jotra_core::notes::host::{
+    Capability, HostError, LastKnown, NoteHost, NoteSummary, PermissionSet, MAX_NOTE_BYTES,
+};
 use jotra_core::notes::WriteOrigin;
+use jotra_core::text_encoding::TextEncoding;
+use jotra_storage::buffer_store::OpenFileEncodings;
 use jotra_storage::database::connection::open_database;
 use jotra_storage::database::migrations::run_migrations;
 use jotra_storage::note_host::NoteHostImpl;
 use jotra_storage::notes_index;
+use jotra_storage::paths::relative_slug;
 use tempfile::TempDir;
 
 /// A notes folder and the path an index would live at.
@@ -121,7 +128,7 @@ fn a_host_holding_nothing_refuses_every_method() {
     let host = indexed_host(&fixture, &[]);
 
     refused(
-        host.list_notes(None, 10).expect_err("list"),
+        host.list_notes(None, None, 10).expect_err("list"),
         Capability::ListNotes,
     );
     refused(
@@ -286,15 +293,286 @@ fn list_notes_answers_in_path_order_and_stops_at_the_limit() {
     write_note(&fixture, "diagram.png", "not a note\n");
     let host = host(&fixture, &[Capability::ListNotes]);
 
-    let listed = host.list_notes(None, 10).expect("list");
+    let listed = host.list_notes(None, None, 10).expect("list");
     let names: Vec<&str> = listed.iter().map(|note| note.name.as_str()).collect();
     assert_eq!(names, ["Alpha", "Beta", "Notes.txt", "Jotra"]);
     assert_eq!(listed[0].bytes, 2);
 
-    assert_eq!(host.list_notes(None, 1).expect("list").len(), 1);
-    let scoped = host.list_notes(Some("Projects"), 10).expect("list");
+    assert_eq!(host.list_notes(None, None, 1).expect("list").len(), 1);
+    let scoped = host.list_notes(Some("Projects"), None, 10).expect("list");
     assert_eq!(scoped.len(), 1);
     assert_eq!(scoped[0].name, "Jotra");
+}
+
+/// The path of each listed note relative to the folder, with `/` between the
+/// parts, which is the spelling `after` takes.
+fn relative_paths(fixture: &Fixture, listed: &[NoteSummary]) -> Vec<String> {
+    let root = resolve_for_containment(&fixture.notes).expect("the notes folder");
+    listed
+        .iter()
+        .map(|note| relative_slug(&root, Path::new(&note.path)).expect("a note in the folder"))
+        .collect()
+}
+
+/// The notes on a page cost their length, and the notes before it and after
+/// it cost nothing.
+#[test]
+fn a_page_asks_the_length_of_the_notes_on_it_and_of_no_other() {
+    let fixture = fixture();
+    for number in 0..500 {
+        write_note(
+            &fixture,
+            &format!("Folder {}/Note {number:03}.md", number / 100),
+            "text\n",
+        );
+    }
+    let host = host(&fixture, &[Capability::ListNotes]);
+    let asked = RefCell::new(Vec::new());
+
+    let page = host
+        .list_notes_measured(None, Some("Folder 2/Note 249.md"), 2, &|file| {
+            let name = file.file_name().expect("a name").to_string_lossy();
+            asked.borrow_mut().push(name.into_owned());
+            5
+        })
+        .expect("a page");
+
+    assert_eq!(
+        relative_paths(&fixture, &page),
+        ["Folder 2/Note 250.md", "Folder 2/Note 251.md"]
+    );
+    assert!(page.iter().all(|note| note.bytes == 5), "{page:?}");
+    let asked = asked.into_inner();
+    assert_eq!(asked.len(), 2, "the page asked {} files", asked.len());
+    assert_eq!(asked, ["Note 250.md", "Note 251.md"]);
+}
+
+/// Notes around the `/` that ends a folder's name: siblings that sort before
+/// it, folders named like a file, and names in the other case.
+const AROUND_A_FOLDER: &[&str] = &[
+    ".hidden/Note.md",
+    "Log.txt/Monday.md",
+    "Log.txt-old.txt",
+    "Log.txt copy/Monday.md",
+    "Log.txt.md",
+    "Projects/Plan.md",
+    "Projects/Sub/Deep/Note.md",
+    "Projects/Sub.md",
+    "Projects/Sub copy.md",
+    "Projects/Sub-old/Note.md",
+    "Projects copy/Plan.md",
+    "Projects (old)/Plan.md",
+    "Projects-old/Plan.md",
+    "Projects.md",
+    "Projects2/Plan.md",
+    "Zebra.md",
+    "apple.md",
+    "projectors/Lamp.md",
+    "\u{c9}clair.md",
+    "\u{645}\u{644}\u{627}\u{62d}\u{638}\u{627}\u{62a}/\u{62e}\u{637}\u{629}.md",
+];
+
+#[test]
+fn the_pages_of_any_size_are_the_paths_sorted_as_text() {
+    let fixture = fixture();
+    for name in AROUND_A_FOLDER {
+        write_note(&fixture, name, "a note\n");
+    }
+    let host = host(&fixture, &[Capability::ListNotes]);
+    let mut sorted = AROUND_A_FOLDER.to_vec();
+    sorted.sort_unstable();
+
+    let whole = host.list_notes(None, None, usize::MAX).expect("list");
+    assert_eq!(relative_paths(&fixture, &whole), sorted);
+
+    for size in 1..=sorted.len() {
+        let mut paged: Vec<String> = Vec::new();
+        loop {
+            let page = host
+                .list_notes(None, paged.last().map(String::as_str), size)
+                .expect("a page");
+            assert!(page.len() <= size);
+            if page.is_empty() {
+                break;
+            }
+            paged.extend(relative_paths(&fixture, &page));
+        }
+        assert_eq!(paged, sorted, "pages of {size}");
+    }
+}
+
+/// A cursor is a place among the paths, so one stays good when the note it
+/// names is gone, when it names a folder, and when it names nothing.
+#[test]
+fn a_page_starts_at_the_first_path_that_sorts_after_its_cursor() {
+    let fixture = fixture();
+    for name in AROUND_A_FOLDER {
+        write_note(&fixture, name, "a note\n");
+    }
+    let host = host(&fixture, &[Capability::ListNotes]);
+    let mut sorted = AROUND_A_FOLDER.to_vec();
+    sorted.sort_unstable();
+    let nowhere = [
+        "",
+        "/",
+        "Log.txt",
+        "Log.txt/",
+        "Projects",
+        "Projects/",
+        "Projects/Gone.md",
+        "Projects/Plan.md/",
+        "Projects/Sub",
+        "Projects/Sub/",
+        "Projects/Sub/Deep",
+        "Projects0",
+        "PROJECTS/Plan.md",
+        "projects/plan.md",
+        "zzz",
+    ];
+
+    for after in sorted.iter().chain(&nowhere) {
+        let expected: Vec<&str> = sorted.iter().copied().filter(|path| path > after).collect();
+        for size in [1, 3, usize::MAX] {
+            let page = host.list_notes(None, Some(after), size).expect("a page");
+            assert_eq!(
+                relative_paths(&fixture, &page),
+                expected[..expected.len().min(size)],
+                "{size} after {after:?}"
+            );
+        }
+    }
+
+    let scoped = host
+        .list_notes(Some("Projects/"), Some("Projects/Sub copy.md"), usize::MAX)
+        .expect("a page");
+    assert_eq!(
+        relative_paths(&fixture, &scoped),
+        [
+            "Projects/Sub-old/Note.md",
+            "Projects/Sub.md",
+            "Projects/Sub/Deep/Note.md"
+        ]
+    );
+}
+
+#[test]
+fn names_that_differ_only_in_case_are_each_listed_where_the_volume_keeps_both() {
+    let fixture = fixture();
+    write_note(&fixture, "Plan.md", "one\n");
+    let folds_case = fixture.notes.join("plan.md").exists();
+    write_note(&fixture, "PLANS/One.md", "two\n");
+    if !folds_case {
+        write_note(&fixture, "plan.md", "three\n");
+        write_note(&fixture, "plans/One.md", "four\n");
+    }
+    let host = host(&fixture, &[Capability::ListNotes]);
+    let expected: &[&str] = if folds_case {
+        &["PLANS/One.md", "Plan.md"]
+    } else {
+        &["PLANS/One.md", "Plan.md", "plan.md", "plans/One.md"]
+    };
+
+    let listed = host.list_notes(None, None, 10).expect("list");
+    assert_eq!(relative_paths(&fixture, &listed), expected);
+
+    let after = host
+        .list_notes(None, Some("PLANS/One.md"), 10)
+        .expect("a page");
+    assert_eq!(relative_paths(&fixture, &after), expected[1..]);
+    let in_the_other_case = host.list_notes(None, Some("plans/"), 10).expect("a page");
+    assert_eq!(
+        relative_paths(&fixture, &in_the_other_case),
+        expected[expected.len().min(3)..],
+        "a cursor is compared as it is written"
+    );
+}
+
+/// What the whole listing leaves out, a page leaves out wherever it starts.
+#[test]
+fn a_page_leaves_out_a_skipped_name_on_either_side_of_its_cursor() {
+    let fixture = fixture();
+    for name in [
+        ".git/Head.md",
+        ".jotra-tmp-a1b2c3.md",
+        ".obsidian/Workspace.md",
+        ".tmpfolder/Note.md",
+        ".trash/Old.md",
+        "Home.md",
+        "Notes/.obsidian/Workspace.md",
+        "Notes/Plan.md",
+        "Zebra.md",
+    ] {
+        write_note(&fixture, name, "a note\n");
+    }
+    let host = host(&fixture, &[Capability::ListNotes]);
+
+    for after in [
+        "",
+        ".git",
+        ".git/",
+        ".git/Gone.md",
+        ".git/Head.md",
+        ".obsidian/A.md",
+        ".trash/",
+    ] {
+        let page = host.list_notes(None, Some(after), 2).expect("a page");
+        assert_eq!(
+            relative_paths(&fixture, &page),
+            ["Home.md", "Notes/Plan.md"],
+            "after {after:?}"
+        );
+    }
+    let inside = host
+        .list_notes(None, Some("Notes/.obsidian/A.md"), 10)
+        .expect("a page");
+    assert_eq!(
+        relative_paths(&fixture, &inside),
+        ["Notes/Plan.md", "Zebra.md"]
+    );
+}
+
+/// A link is not walked and not listed, and a notes folder reached through one
+/// is spelled as it resolves, so a path the listing hands out is the path a
+/// read answers with.
+#[cfg(unix)]
+#[test]
+fn a_link_in_the_folder_is_not_listed_and_a_linked_folder_is_spelled_as_it_resolves() {
+    use std::os::unix::fs::symlink;
+
+    let fixture = fixture();
+    let beside = fixture.notes.parent().expect("a parent").to_path_buf();
+    let elsewhere = beside.join("elsewhere");
+    std::fs::create_dir(&elsewhere).expect("a folder outside");
+    std::fs::write(elsewhere.join("Outside.md"), "not in the folder\n").expect("seed");
+    write_note(&fixture, "Ideas/One.md", "one\n");
+    write_note(&fixture, "Plan.md", "a plan\n");
+    symlink(&elsewhere, fixture.notes.join("Linked")).expect("a linked folder");
+    symlink(elsewhere.join("Outside.md"), fixture.notes.join("Link.md")).expect("a linked file");
+    symlink(&fixture.notes, beside.join("notes-link")).expect("a link to the notes folder");
+
+    let host = NoteHostImpl::open(
+        &beside.join("notes-link"),
+        None,
+        held(&[Capability::ListNotes, Capability::ReadNote]),
+        FileExtension::Md,
+    )
+    .expect("open the host");
+
+    let listed = host.list_notes(None, None, 10).expect("list");
+    assert_eq!(
+        relative_paths(&fixture, &listed),
+        ["Ideas/One.md", "Plan.md"]
+    );
+    for note in &listed {
+        let read = host.read_note(&note.path).expect("read");
+        assert_eq!(note.path, read.path);
+        assert_eq!(note.bytes, read.bytes);
+    }
+
+    let after_the_link = host
+        .list_notes(None, Some("Linked/Outside.md"), 10)
+        .expect("a page");
+    assert_eq!(relative_paths(&fixture, &after_the_link), ["Plan.md"]);
 }
 
 /// The listing walks the notes folder the way the index does: a note under
@@ -323,7 +601,7 @@ fn list_notes_lists_every_note_the_index_walks_and_nothing_another_tool_keeps() 
     write_note(&fixture, ".gitignore", "scratch/\nvendor/\nbuild/\n*.md\n");
     let host = host(&fixture, &[Capability::ListNotes]);
 
-    let listed = host.list_notes(None, 50).expect("list");
+    let listed = host.list_notes(None, None, 50).expect("list");
 
     let names: Vec<&str> = listed.iter().map(|note| note.name.as_str()).collect();
     assert_eq!(names, ["Home", "Plan", "Report", "Readme", "Idea", "Acme"]);
@@ -375,6 +653,115 @@ fn a_note_in_another_encoding_reads_as_the_app_reads_it_and_its_hash_guards_a_wr
     let hash = jotra_core::hash::digest_from_hex(&content.hash).expect("a digest");
     host.write_note("Prices.md", "café,3.75\n", LastKnown::Hash(hash), origin())
         .expect("the hash the read handed out lets the write land");
+}
+
+/// A tab that reads every note in `reads_in`, and what it was told was written.
+struct OpenTab {
+    reads_in: TextEncoding,
+    told: Mutex<Vec<(PathBuf, Vec<u8>, TextEncoding)>>,
+}
+
+impl OpenFileEncodings for OpenTab {
+    fn encoding_of(&self, _file: &Path, _bytes: &[u8]) -> Option<TextEncoding> {
+        Some(self.reads_in)
+    }
+
+    fn wrote(&self, file: &Path, bytes: &[u8], encoding: TextEncoding) {
+        let told = (file.to_path_buf(), bytes.to_vec(), encoding);
+        self.told.lock().expect("told").push(told);
+    }
+}
+
+#[test]
+fn a_note_a_tab_has_open_is_read_and_written_in_the_encoding_the_tab_reads_it_in() {
+    let named = |label: &str| TextEncoding::from_label(label).expect("an encoding");
+    let fixture = fixture();
+    let note = fixture.notes.join("Call.md");
+    let bytes = named("windows-1251")
+        .encode("Привет! Встретимся завтра утром у метро.\n")
+        .expect("Windows-1251 text")
+        .into_owned();
+    std::fs::write(&note, &bytes).expect("seed");
+    let chosen = named("KOI8-R");
+    let shown = |bytes: &[u8]| chosen.decode(bytes).expect("KOI8-R text").into_owned();
+    let tab = OpenTab {
+        reads_in: chosen,
+        told: Mutex::default(),
+    };
+    let host =
+        host(&fixture, &[Capability::ReadNote, Capability::WriteNote]).with_encodings(Some(&tab));
+    // What the note holds as the tab shows it, once the tab knows the encoding
+    // of exactly those bytes.
+    let landed = || {
+        let held = std::fs::read(&note).expect("read back");
+        let (file, bytes, encoding) = tab
+            .told
+            .lock()
+            .expect("told")
+            .pop()
+            .expect("the tab is told of the write");
+        assert_eq!(file, PathBuf::from(notes_index::index_key(&note)));
+        assert_eq!((&bytes, encoding), (&held, chosen));
+        shown(&held)
+    };
+
+    assert_eq!(host.read_note("Call.md").expect("read").text, shown(&bytes));
+    assert_eq!(host.note_encoding("Call.md"), Ok(chosen));
+
+    let whole = format!("{}Буду.\n", shown(&bytes));
+    host.write_note("Call.md", &whole, LastKnown::LastSeen, origin())
+        .expect("write");
+    assert_eq!(landed(), whole);
+
+    host.append_note("Call.md", "Опоздаю", origin())
+        .expect("append");
+    let appended = landed();
+    assert!(appended.starts_with(&whole) && appended.contains("Опоздаю"));
+
+    host.replace_in_note("Call.md", "Опоздаю", "Не приду", origin())
+        .expect("replace");
+    assert_eq!(landed(), appended.replace("Опоздаю", "Не приду"));
+
+    host.replace_note("Call.md", "Завтра\n", LastKnown::LastSeen, origin())
+        .expect("replace the note");
+    assert_eq!(landed(), "Завтра\n");
+}
+
+#[test]
+fn the_encoding_of_a_note_no_tab_has_open_is_the_one_an_open_finds() {
+    let fixture = fixture();
+    let prices: &[u8] = b"caf\xe9,3.50\n";
+    let too_long_to_read = [vec![b' '; MAX_NOTE_BYTES as usize], prices.to_vec()].concat();
+    std::fs::write(fixture.notes.join("Prices.md"), prices).expect("seed");
+    std::fs::write(fixture.notes.join("Long.md"), too_long_to_read).expect("seed");
+    std::fs::write(fixture.notes.join("Bytes.md"), [0x00, 0x9f, 0x92]).expect("seed");
+    let reader = host(&fixture, &[Capability::ReadNote]);
+
+    for note in ["Prices.md", "Long.md"] {
+        assert_eq!(
+            reader.note_encoding(note),
+            Ok(TextEncoding::windows_1252()),
+            "{note}"
+        );
+    }
+    assert_eq!(
+        reader.note_encoding("Bytes.md"),
+        Err(HostError::NotText {
+            path: "Bytes.md".to_string()
+        })
+    );
+    assert_eq!(
+        reader.note_encoding("Missing.md"),
+        Err(HostError::NotFound {
+            path: "Missing.md".to_string()
+        })
+    );
+    assert_eq!(
+        host(&fixture, &[Capability::WriteNote]).note_encoding("Prices.md"),
+        Err(HostError::NotPermitted {
+            capability: Capability::ReadNote
+        })
+    );
 }
 
 #[test]

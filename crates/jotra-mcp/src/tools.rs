@@ -53,6 +53,7 @@
 //! thing it could be: the ignore set lives in the app process and this one is
 //! the client's child.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Instant, SystemTime};
@@ -67,7 +68,9 @@ use jotra_core::notes::host::{
 };
 use jotra_core::notes::WriteOrigin;
 use jotra_core::open_context::{OpenContext, Selected, TextPoint};
-pub use jotra_core::write_review::{ReviewAnswer, ReviewUnavailable, WriteProposal, WriteReview};
+pub use jotra_core::write_review::{
+    Cancelled, ReviewAnswer, ReviewUnavailable, WriteProposal, WriteReview,
+};
 use jotra_storage::note_history::NoteHistoryStore;
 use jotra_storage::note_host::NoteHostImpl;
 use jotra_storage::note_ops::{find_todays_file, TodaysFileAt};
@@ -510,7 +513,11 @@ pub trait ContextSource: Send + Sync {
 pub struct NoReview;
 
 impl WriteReview for NoReview {
-    fn review(&self, _proposal: &WriteProposal) -> Result<ReviewAnswer, ReviewUnavailable> {
+    fn review(
+        &self,
+        _proposal: &WriteProposal,
+        _cancelled: Cancelled<'_>,
+    ) -> Result<ReviewAnswer, ReviewUnavailable> {
         Err(ReviewUnavailable::NotRunning)
     }
 }
@@ -671,12 +678,10 @@ pub fn write_permissions() -> PermissionSet {
 
 /// Where the app keeps its notes.
 ///
-/// The version store under the data folder is the app's, and every key in it
-/// is a path relative to the app's notes folder. A server serving another
-/// folder that keyed its writes against its own would file one note's
-/// versions under another note at the same relative path, so the store is
-/// keyed against this folder instead, asked at every write: the app can move
-/// its folder while this process runs.
+/// The version store under the data folder is the app's, and it keeps versions
+/// of files in the app's notes folder alone. A server can serve another folder,
+/// so the store is told this one instead, asked at every write: the app can
+/// move its folder while this process runs.
 pub trait AppNotesFolder: Send + Sync {
     /// The app's notes folder as it stands now, or `None` when it cannot be
     /// resolved, in which case a write keeps no version.
@@ -690,6 +695,26 @@ pub struct FixedAppFolder(pub PathBuf);
 impl AppNotesFolder for FixedAppFolder {
     fn app_notes_root(&self) -> Option<PathBuf> {
         Some(self.0.clone())
+    }
+}
+
+/// The program a tool changes a file for, and whether it still waits for the
+/// call's answer.
+#[derive(Clone, Copy)]
+pub struct Caller<'a> {
+    pub client: &'a ClientId,
+    /// Asked while the write is held for the person: one whose program has
+    /// given up on the call is refused ([`ToolError::ReviewUnavailable`]).
+    pub cancelled: Cancelled<'a>,
+}
+
+/// A caller that waits however long the person takes.
+impl<'a> From<&'a ClientId> for Caller<'a> {
+    fn from(client: &'a ClientId) -> Self {
+        Self {
+            client,
+            cancelled: &|| false,
+        }
     }
 }
 
@@ -850,7 +875,8 @@ impl ToolHost {
     }
 
     /// The same host, holding each write of a program the person set to
-    /// "ask first" for `review` to answer (ADR-053).
+    /// "ask first" for `review` to answer (ADR-053), for as long as its
+    /// [`Caller`] waits.
     ///
     /// A host opened without one refuses those writes with
     /// [`ToolError::ReviewUnavailable`] and writes nothing.
@@ -931,8 +957,10 @@ impl ToolHost {
     ) -> Result<NotePage, ToolError> {
         let host = self.permit(client, "list_notes", None)?;
         let root = host.notes_root();
+        let limit = limit.clamp(1, MAX_RESULTS);
+        // One past the page says whether another follows.
         let listed = host
-            .list_notes(prefix, usize::MAX)
+            .list_notes(prefix, cursor, limit + 1)
             .map_err(|error| tool_error(root, client, "list_notes", error))?;
         let mut notes: Vec<NoteSummary> = listed
             .into_iter()
@@ -942,10 +970,7 @@ impl ToolHost {
                     ..note
                 })
             })
-            .filter(|note| cursor.is_none_or(|after| note.path.as_str() > after))
             .collect();
-        notes.sort_by(|a, b| a.path.cmp(&b.path));
-        let limit = limit.clamp(1, MAX_RESULTS);
         let next_cursor = (notes.len() > limit).then(|| notes[limit - 1].path.clone());
         notes.truncate(limit);
         Ok(NotePage { notes, next_cursor })
@@ -953,8 +978,8 @@ impl ToolHost {
 
     /// Notes whose text matches `query`, best match first, a page at a time.
     ///
-    /// The query is turned into the same prefix-match expression the app's own
-    /// search builds, so a tool and the window rank one folder the same way and
+    /// The query is planned by `jotra_core::search::plan_search`, as the app's
+    /// own search is, so a tool and the window rank one folder the same way and
     /// an FTS operator in the argument never reaches the `MATCH` parser. A hit
     /// the served folder does not hold is left out: the index covers the app's
     /// folder, which a server started on another one does not answer for.
@@ -1092,11 +1117,31 @@ impl ToolHost {
             .collect())
     }
 
-    /// Every tag in the folder, with the number of notes carrying each.
+    /// Every tag in the folder, with the number of notes carrying each, the
+    /// most used first.
+    ///
+    /// Counted from the files the served folder holds: the index is the app's
+    /// and covers the folder the app uses, which can be a wider one.
     pub fn folder_tags(&self, client: &ClientId) -> Result<Vec<FolderTag>, ToolError> {
         let host = self.permit(client, "folder_tags", None)?;
-        host.folder_tags()
-            .map_err(|error| tool_error(host.notes_root(), client, "folder_tags", error))
+        let root = host.notes_root();
+        let entries = host
+            .folder_index()
+            .map_err(|error| tool_error(root, client, "folder_tags", error))?;
+        let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+        for entry in entries {
+            if in_folder(root, &entry.path).is_some() {
+                for tag in entry.tags {
+                    *counts.entry(tag).or_default() += 1;
+                }
+            }
+        }
+        let mut tags: Vec<FolderTag> = counts
+            .into_iter()
+            .map(|(tag, notes)| FolderTag { tag, notes })
+            .collect();
+        tags.sort_by_key(|tag| std::cmp::Reverse(tag.notes));
+        Ok(tags)
     }
 
     /// Replaces the text of the note at `path`, keeping what it held as a
@@ -1129,19 +1174,23 @@ impl ToolHost {
     /// holds is not written again: the receipt says what the file holds and
     /// the modification time does not move, which is what keeps a sync client
     /// from uploading a change nobody made.
-    pub fn write_note(
+    pub fn write_note<'a>(
         &self,
-        client: &ClientId,
+        caller: impl Into<Caller<'a>>,
         path: &str,
         content: &str,
         expected_hash: Option<&str>,
         overwrite: bool,
     ) -> Result<WriteReceipt, ToolError> {
+        let caller = caller.into();
+        let client = caller.client;
         let permitted = self.permit(client, "write_note", Some(path));
         let root = self.root_of(&permitted);
-        let written = permitted.and_then(|host| {
-            self.replace_text(host, client, path, content, expected_hash, overwrite)
-        });
+        let written = permitted
+            .map(|host| self.reviewing(host, caller))
+            .and_then(|host| {
+                self.replace_text(host, client, path, content, expected_hash, overwrite)
+            });
         self.record(
             client,
             if overwrite {
@@ -1178,12 +1227,14 @@ impl ToolHost {
     /// one place a write tool does not land the bytes verbatim, and it applies
     /// only to a file that has no line-ending convention yet because it has
     /// never existed.
-    pub fn create_note(
+    pub fn create_note<'a>(
         &self,
-        client: &ClientId,
+        caller: impl Into<Caller<'a>>,
         name: &str,
         content: &str,
     ) -> Result<WriteReceipt, ToolError> {
+        let caller = caller.into();
+        let client = caller.client;
         let permitted = self.permit(client, "create_note", None);
         let root = self.root_of(&permitted);
         let extension = match &permitted {
@@ -1191,7 +1242,7 @@ impl ToolHost {
             Err(_) => self.resolved().host.default_extension(),
         };
         let created = permitted
-            .and_then(|host| self.mint_note(&self.reviewing(host, client), client, name, content));
+            .and_then(|host| self.mint_note(&self.reviewing(host, caller), client, name, content));
         self.record(
             client,
             "create_note",
@@ -1217,16 +1268,18 @@ impl ToolHost {
     /// The rename goes through the same guard a write does, so a note whose
     /// bytes are not on this machine is left where it is rather than pulled
     /// down.
-    pub fn rename_note(
+    pub fn rename_note<'a>(
         &self,
-        client: &ClientId,
+        caller: impl Into<Caller<'a>>,
         path: &str,
         new_name: &str,
     ) -> Result<RenameReceipt, ToolError> {
+        let caller = caller.into();
+        let client = caller.client;
         let permitted = self.permit(client, "rename_note", Some(path));
         let root = self.root_of(&permitted);
         let renamed = permitted
-            .and_then(|host| self.move_name(&self.reviewing(host, client), client, path, new_name));
+            .and_then(|host| self.move_name(&self.reviewing(host, caller), client, path, new_name));
         self.record(
             client,
             "rename_note",
@@ -1249,15 +1302,19 @@ impl ToolHost {
     /// sent or replaced: the append is compared against the bytes it was built
     /// from, and a note that changed in between is read again
     /// ([`NoteHost::append_note`]). Text with nothing in it writes nothing.
-    pub fn append_note(
+    pub fn append_note<'a>(
         &self,
-        client: &ClientId,
+        caller: impl Into<Caller<'a>>,
         path: &str,
         text: &str,
     ) -> Result<LinkedReceipt, ToolError> {
+        let caller = caller.into();
+        let client = caller.client;
         let permitted = self.permit(client, "append_note", Some(path));
         let root = self.root_of(&permitted);
-        let appended = permitted.and_then(|host| self.add_text(host, client, path, text));
+        let appended = permitted
+            .map(|host| self.reviewing(host, caller))
+            .and_then(|host| self.add_text(host, client, path, text));
         self.record(
             client,
             "append_note",
@@ -1281,17 +1338,20 @@ impl ToolHost {
     /// hold, or holds in more than one place, is refused and nothing is
     /// written ([`NoteHost::replace_in_note`]). The answer names the line the
     /// new text starts on.
-    pub fn replace_in_note(
+    pub fn replace_in_note<'a>(
         &self,
-        client: &ClientId,
+        caller: impl Into<Caller<'a>>,
         path: &str,
         old_text: &str,
         new_text: &str,
     ) -> Result<LinkedReceipt, ToolError> {
+        let caller = caller.into();
+        let client = caller.client;
         let permitted = self.permit(client, "replace_in_note", Some(path));
         let root = self.root_of(&permitted);
-        let replaced =
-            permitted.and_then(|host| self.replace_passage(host, client, path, old_text, new_text));
+        let replaced = permitted
+            .map(|host| self.reviewing(host, caller))
+            .and_then(|host| self.replace_passage(host, client, path, old_text, new_text));
         self.record(
             client,
             "replace_in_note",
@@ -1313,10 +1373,18 @@ impl ToolHost {
     /// The dated name and the format are the app's own
     /// ([`jotra_storage::note_ops::find_todays_file`]), so this is the file
     /// Today's File opens in Jotra and `jotra today` answers with.
-    pub fn today(&self, client: &ClientId, text: Option<&str>) -> Result<TodayReceipt, ToolError> {
+    pub fn today<'a>(
+        &self,
+        caller: impl Into<Caller<'a>>,
+        text: Option<&str>,
+    ) -> Result<TodayReceipt, ToolError> {
+        let caller = caller.into();
+        let client = caller.client;
         let permitted = self.permit(client, "today", None);
         let root = self.root_of(&permitted);
-        let result = permitted.and_then(|host| self.todays_file(host, client, text));
+        let result = permitted
+            .map(|host| self.reviewing(host, caller))
+            .and_then(|host| self.todays_file(host, client, text));
         self.record(
             client,
             "today",
@@ -1539,7 +1607,7 @@ impl ToolHost {
     /// [`ToolHost::append_note`] past the gate.
     fn add_text(
         &self,
-        host: NoteHostImpl<'static>,
+        host: NoteHostImpl<'_>,
         client: &ClientId,
         path: &str,
         text: &str,
@@ -1547,8 +1615,7 @@ impl ToolHost {
         self.text_fits(text)?;
         let root = host.notes_root().to_path_buf();
         let history = self.history(&root, path)?;
-        let receipt = self
-            .reviewing(host, client)
+        let receipt = host
             .with_history(history)
             .append_note(path, text, self.origin(client))
             .map_err(|error| tool_error(&root, client, "append_note", error))?;
@@ -1558,7 +1625,7 @@ impl ToolHost {
     /// [`ToolHost::replace_in_note`] past the gate.
     fn replace_passage(
         &self,
-        host: NoteHostImpl<'static>,
+        host: NoteHostImpl<'_>,
         client: &ClientId,
         path: &str,
         old_text: &str,
@@ -1568,8 +1635,7 @@ impl ToolHost {
         self.text_fits(new_text)?;
         let root = host.notes_root().to_path_buf();
         let history = self.history(&root, path)?;
-        let PassageReceipt { written, line } = self
-            .reviewing(host, client)
+        let PassageReceipt { written, line } = host
             .with_history(history)
             .replace_in_note(path, old_text, new_text, self.origin(client))
             .map_err(|error| tool_error(&root, client, "replace_in_note", error))?;
@@ -1579,7 +1645,7 @@ impl ToolHost {
     /// [`ToolHost::today`] past the gate.
     fn todays_file(
         &self,
-        host: NoteHostImpl<'static>,
+        host: NoteHostImpl<'_>,
         client: &ClientId,
         text: Option<&str>,
     ) -> Result<TodayReceipt, ToolError> {
@@ -1593,7 +1659,7 @@ impl ToolHost {
             Some(_) => self.history(&root, TODAYS_FILE)?,
             None => None,
         };
-        let host = self.reviewing(host, client).with_history(history);
+        let host = host.with_history(history);
         for _ in 0..TODAY_ATTEMPTS {
             let at =
                 find_todays_file(&root, chrono::Utc::now(), extension).map_err(
@@ -1658,7 +1724,7 @@ impl ToolHost {
     /// [`ToolHost::write_note`] past the gate.
     fn replace_text(
         &self,
-        host: NoteHostImpl<'static>,
+        host: NoteHostImpl<'_>,
         client: &ClientId,
         path: &str,
         content: &str,
@@ -1685,8 +1751,7 @@ impl ToolHost {
         };
         let root = host.notes_root().to_path_buf();
         let history = self.history(&root, path)?;
-        let receipt = self
-            .reviewing(host, client)
+        let receipt = host
             .with_history(history)
             .write_note(path, content, last_known, self.origin(client))
             .map_err(|error| tool_error(&root, client, "write_note", error))?;
@@ -1801,14 +1866,14 @@ impl ToolHost {
         ))
     }
 
-    /// `host`, holding each write for the person when they set `client` to
-    /// ask first (ADR-053).
-    fn reviewing<'a>(&'a self, host: NoteHostImpl<'a>, client: &ClientId) -> NoteHostImpl<'a> {
+    /// `host`, holding each write for the person when they set `caller`'s
+    /// program to ask first (ADR-053).
+    fn reviewing<'a>(&'a self, host: NoteHostImpl<'a>, caller: Caller<'a>) -> NoteHostImpl<'a> {
         let review = self
             .gate
-            .reviews_writes(client)
+            .reviews_writes(caller.client)
             .then_some(&*self.review as &dyn WriteReview);
-        host.with_review(review, &client.name)
+        host.with_review(review, &caller.client.name, caller.cancelled)
     }
 
     /// The origin every write from this host carries.
@@ -2134,7 +2199,8 @@ fn review_unavailable(reason: ReviewUnavailable) -> &'static str {
     match reason {
         ReviewUnavailable::NotRunning => "Jotra is not open to ask. Open Jotra and try again",
         ReviewUnavailable::NotShown => "Jotra could not show this change",
-        ReviewUnavailable::Unanswered => "nobody answered within 5 minutes",
+        ReviewUnavailable::Unanswered => "nobody answered in time",
+        ReviewUnavailable::Cancelled => "the call was canceled before anybody answered",
     }
 }
 
@@ -2981,6 +3047,28 @@ mod tests {
     }
 
     #[test]
+    fn the_tags_of_a_server_on_a_subfolder_are_those_of_its_own_files() {
+        let fixture = fixture();
+        write_note(&fixture, "Launch.md", "the plan #ship #private\n");
+        write_note(&fixture, "Projects/Plan.md", "later #ship\n#ship again\n");
+        write_note(&fixture, "Projects/Notes.md", "#ship and #draft\n");
+        build_index(&fixture);
+        let host = approved_host_serving(
+            &fixture,
+            &fixture.notes.join("Projects"),
+            Box::new(FixedAppFolder(fixture.notes.clone())),
+        );
+
+        let tags = host.folder_tags(&client()).expect("tags");
+
+        let pairs: Vec<(&str, usize)> = tags
+            .iter()
+            .map(|tag| (tag.tag.as_str(), tag.notes))
+            .collect();
+        assert_eq!(pairs, [("ship", 2), ("draft", 1)]);
+    }
+
+    #[test]
     fn a_walk_out_of_the_folder_is_refused_and_reads_nothing() {
         let fixture = fixture();
         let outside = fixture.notes.parent().expect("parent").join("secrets.md");
@@ -3429,6 +3517,60 @@ mod tests {
         assert_eq!(second.notes[0].path, "Note 3.md");
     }
 
+    /// A cursor is the last path of the page before it and its place is where
+    /// that path sorts as text, so one a client was handed earlier still asks
+    /// for the notes it has not seen.
+    #[test]
+    fn list_notes_pages_through_folders_in_the_order_their_paths_sort() {
+        let fixture = fixture();
+        let mut names = [
+            "Projects/Plan.md",
+            "Projects/Sub/Deep.md",
+            "Projects/Sub-old.md",
+            "Projects copy/Plan.md",
+            "Projects-old/Plan.md",
+            "Projects.md",
+            "Projects2.md",
+            "apple.md",
+        ];
+        for name in names {
+            write_note(&fixture, name, "text\n");
+        }
+        names.sort_unstable();
+        let host = host(&fixture);
+
+        for size in 1..=names.len() {
+            let mut seen = Vec::new();
+            let mut cursor: Option<String> = None;
+            let mut pages = 0;
+            loop {
+                let page = host
+                    .list_notes(&client(), None, cursor.as_deref(), size)
+                    .expect("a page");
+                pages += 1;
+                seen.extend(page.notes.into_iter().map(|note| note.path));
+                match page.next_cursor {
+                    Some(next) => {
+                        assert_eq!(seen.last(), Some(&next));
+                        cursor = Some(next);
+                    }
+                    None => break,
+                }
+            }
+            assert_eq!(seen, names, "pages of {size}");
+            assert_eq!(pages, names.len().div_ceil(size), "pages of {size}");
+        }
+
+        for name in names {
+            let page = host
+                .list_notes(&client(), None, Some(name), 100)
+                .expect("a page");
+            let expected: Vec<&str> = names.into_iter().filter(|path| *path > name).collect();
+            let listed: Vec<&str> = page.notes.iter().map(|note| note.path.as_str()).collect();
+            assert_eq!(listed, expected, "after {name}");
+        }
+    }
+
     #[test]
     fn search_notes_pages_through_the_ranked_hits_by_cursor() {
         let fixture = fixture();
@@ -3712,8 +3854,8 @@ mod tests {
             keep_versions, write_note_guarded, ConflictPolicy, DiskRead, GuardedWrite, WriteCapture,
         };
         let store = app_store_over(fixture, notes_root);
-        let keep = keep_versions(&store);
         let target = notes_root.join(name);
+        let keep = keep_versions(&store, &target);
         let last_known =
             jotra_storage::buffer_store::read_disk_state(&target).expect("read the note");
         write_note_guarded(
@@ -5513,15 +5655,23 @@ mod tests {
         );
     }
 
-    /// Answers every held write the same way and keeps what it was shown.
+    /// Answers every held write the same way while its program waits, and
+    /// keeps what it was shown.
     struct Answers {
         answer: ReviewAnswer,
         shown: Arc<Mutex<Vec<WriteProposal>>>,
     }
 
     impl WriteReview for Answers {
-        fn review(&self, proposal: &WriteProposal) -> Result<ReviewAnswer, ReviewUnavailable> {
+        fn review(
+            &self,
+            proposal: &WriteProposal,
+            cancelled: Cancelled<'_>,
+        ) -> Result<ReviewAnswer, ReviewUnavailable> {
             self.shown.lock().expect("shown").push(proposal.clone());
+            if cancelled() {
+                return Err(ReviewUnavailable::Cancelled);
+            }
             Ok(self.answer)
         }
     }
@@ -5582,6 +5732,33 @@ mod tests {
             .expect("applied");
         assert_eq!(std::fs::read_to_string(&file).expect("read"), "one\ntwo\n");
         assert_eq!(shown.lock().expect("shown").len(), 1);
+    }
+
+    #[test]
+    fn a_held_write_whose_program_gave_up_writes_nothing_and_is_logged_as_refused() {
+        let fixture = fixture();
+        let file = write_note(&fixture, "Plan.md", "one\n");
+        let (host, shown) = held_host(&fixture, true, ReviewAnswer::Apply);
+        let gave_up = Caller {
+            client: &client(),
+            cancelled: &|| true,
+        };
+
+        let refused = host
+            .append_note(gave_up, "Plan.md", "two")
+            .expect_err("nobody waits for it");
+
+        assert_eq!(
+            refused,
+            ToolError::ReviewUnavailable {
+                path: "Plan.md".to_string(),
+                reason: ReviewUnavailable::Cancelled,
+            }
+        );
+        assert!(refused.to_string().contains("canceled"), "{refused}");
+        assert_eq!(std::fs::read_to_string(&file).expect("read"), "one\n");
+        assert_eq!(shown.lock().expect("shown").len(), 1);
+        assert_eq!(records_a_tool_wrote(&fixture)[0].decision, Decision::Refuse);
     }
 
     #[test]

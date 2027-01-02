@@ -11,14 +11,18 @@
 //! ran after the resolution would already have told a caller whether a path
 //! outside the folder exists.
 
-use std::collections::HashMap;
+use std::cell::LazyCell;
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use jotra_core::config::FileExtension;
 use jotra_core::hash::{digest_hex, Sha256Digest};
 use jotra_core::notes::containment::{resolve_for_containment, resolve_inside};
+use jotra_core::notes::extensions::has_text_extension;
 use jotra_core::notes::guard::{is_not_downloaded, DiskState};
+use jotra_core::notes::host::spelling::may_resolve_otherwise;
 use jotra_core::notes::host::{
     Capability, FolderTag, HostError, IndexEntry, LastKnown, NoteBacklink, NoteContent, NoteFacts,
     NoteHit, NoteHost, NoteLink, NoteSummary, PassageReceipt, PermissionSet, RenameReceipt,
@@ -26,19 +30,24 @@ use jotra_core::notes::host::{
 };
 use jotra_core::notes::passage::{replace_passage, PassageError};
 use jotra_core::notes::WriteOrigin;
-use jotra_core::write_review::{verdict, ProposedChange, Refused, WriteProposal, WriteReview};
-use tracing::warn;
+use jotra_core::text_encoding::{decode_file_in, DecodedText, TextEncoding};
+use jotra_core::workspace::is_notes_ignored_name;
+use jotra_core::write_review::{
+    verdict, Cancelled, ProposedChange, Refused, WriteProposal, WriteReview,
+};
 
-use crate::buffer_store::{dataless_flags, read_disk_state, read_disk_state_and_bytes};
+use crate::buffer_store::{
+    dataless_flags, read_disk_state, read_disk_state_and_bytes, OpenFileEncodings,
+};
 use crate::database::migrations::binary_schema_version;
 use crate::errors::StorageError;
 use crate::guarded::{
-    create_note_guarded, history_hook, write_note_guarded, ConflictPolicy, CreateNote, DiskRead,
-    GuardedWrite, TakenName, WriteCapture,
+    create_note_guarded, follow_to_target, history_hook, write_note_guarded, ConflictPolicy,
+    CreateNote, DiskRead, GuardedWrite, TakenName, WriteCapture,
 };
 use crate::note_history::NoteHistoryStore;
 use crate::notes_index::{self, NotesIndexStore};
-use crate::paths::{file_name_only, relative_slug};
+use crate::paths::{relative_slug, strip_verbatim_prefix};
 use crate::write_lock::WriteLock;
 
 /// How many times an append or a passage replace reads the note again when it
@@ -62,6 +71,7 @@ pub struct NoteHostImpl<'a> {
     default_extension: FileExtension,
     seen: Arc<Mutex<HashMap<String, Sha256Digest>>>,
     review: Option<Reviewer<'a>>,
+    encodings: Option<&'a dyn OpenFileEncodings>,
 }
 
 /// Who a write made through a handle is held for, and whose write it is.
@@ -69,6 +79,7 @@ pub struct NoteHostImpl<'a> {
 struct Reviewer<'a> {
     review: &'a dyn WriteReview,
     program: String,
+    cancelled: Cancelled<'a>,
 }
 
 /// A guarded write that landed, and what the version store kept of it.
@@ -89,6 +100,7 @@ impl std::fmt::Debug for NoteHostImpl<'_> {
             .field("default_extension", &self.default_extension)
             .field("seen", &self.seen().len())
             .field("review", &self.review.is_some())
+            .field("encodings", &self.encodings.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -130,6 +142,7 @@ impl<'a> NoteHostImpl<'a> {
             default_extension,
             seen: Arc::default(),
             review: None,
+            encodings: None,
         })
     }
 
@@ -157,6 +170,7 @@ impl<'a> NoteHostImpl<'a> {
             history: self.history,
             write_lock: self.write_lock.clone(),
             seen: Arc::clone(&self.seen),
+            encodings: self.encodings,
             ..opened
         })
     }
@@ -180,6 +194,7 @@ impl<'a> NoteHostImpl<'a> {
             default_extension: self.default_extension,
             seen: Arc::clone(&self.seen),
             review: self.review.clone(),
+            encodings: self.encodings,
         }
     }
 
@@ -214,12 +229,29 @@ impl<'a> NoteHostImpl<'a> {
     /// under the guard and against the bytes the change was built from, so a
     /// file that changed while the person looked is refused rather than
     /// written over, and nothing is set beside it. Nothing is held while the
-    /// lock is: it is taken after the answer. `None` writes without asking.
-    pub fn with_review(mut self, review: Option<&'a dyn WriteReview>, program: &str) -> Self {
+    /// lock is: it is taken after the answer. A write still waiting once
+    /// `cancelled` answers `true` is refused. `None` writes without asking.
+    pub fn with_review(
+        mut self,
+        review: Option<&'a dyn WriteReview>,
+        program: &str,
+        cancelled: Cancelled<'a>,
+    ) -> Self {
         self.review = review.map(|review| Reviewer {
             review,
             program: program.to_string(),
+            cancelled,
         });
+        self
+    }
+
+    /// The same handle, reading and writing a note a tab has open in the
+    /// encoding the tab reads it in (ADR-049).
+    ///
+    /// A note no tab holds is read as an open would read it, and so is every
+    /// note through a handle given no tabs to ask, as `jotra mcp` opens it.
+    pub fn with_encodings(mut self, encodings: Option<&'a dyn OpenFileEncodings>) -> Self {
+        self.encodings = encodings;
         self
     }
 
@@ -236,6 +268,89 @@ impl<'a> NoteHostImpl<'a> {
     /// What this handle may ask for.
     pub fn permissions(&self) -> &PermissionSet {
         &self.permissions
+    }
+
+    /// The encoding the note at `path` is read in as it stands, which is the
+    /// one a write of it is made in.
+    ///
+    /// A note past [`MAX_NOTE_BYTES`] has one too: its read is refused and a
+    /// write of it is not.
+    ///
+    /// # Errors
+    ///
+    /// The refusals of a read of the note, and [`HostError::NotDownloaded`] as
+    /// a write of it answers.
+    pub fn note_encoding(&self, path: &str) -> Result<TextEncoding, HostError> {
+        self.permit(Capability::ReadNote)?;
+        let file = self.note_file(path)?;
+        // Asked before the read below, because the read is what would pull an
+        // evicted file down (ADR-028 section 5).
+        if is_not_downloaded(dataless_flags(&file)) {
+            return Err(HostError::NotDownloaded {
+                path: path.to_string(),
+            });
+        }
+        let read = std::fs::read(&file).map_err(|_| HostError::Unreadable {
+            path: path.to_string(),
+        })?;
+        let text = self
+            .text_of(&file, &read)
+            .ok_or_else(|| HostError::NotText {
+                path: path.to_string(),
+            })?;
+        Ok(text.encoding)
+    }
+
+    /// [`NoteHost::list_notes`], with each listed note's length read through
+    /// `length`, so a test can count the files a page asks.
+    pub fn list_notes_measured(
+        &self,
+        prefix: Option<&str>,
+        after: Option<&str>,
+        limit: usize,
+        length: &dyn Fn(&Path) -> u64,
+    ) -> Result<Vec<NoteSummary>, HostError> {
+        self.permit(Capability::ListNotes)?;
+        Ok(self.list_notes_on(&MountedDisks, prefix, after, limit, length))
+    }
+
+    /// [`NoteHostImpl::list_notes_measured`] past its check, for a folder on
+    /// one of `disks`.
+    fn list_notes_on(
+        &self,
+        disks: &dyn Disks,
+        prefix: Option<&str>,
+        after: Option<&str>,
+        limit: usize,
+        length: &dyn Fn(&Path) -> u64,
+    ) -> Vec<NoteSummary> {
+        // The walk starts at the resolved folder and follows no link, so the
+        // folder's own key spells every path under it.
+        let root_key = PathBuf::from(notes_index::index_key(&self.notes_root));
+        // A prefix taken from a folder's own listing is in the disk's spelling.
+        let starts_as_listed = |file: &Path, prefix: &str| {
+            relative_slug(&self.notes_root, file).is_some_and(|listed| listed.starts_with(prefix))
+        };
+        FilesByPath::new(&self.notes_root, after, disks)
+            .filter_map(|file| {
+                let mut key = root_key.clone();
+                key.extend(file.relative.split('/'));
+                let key = key.to_string_lossy().into_owned();
+                prefix
+                    .is_none_or(|prefix| {
+                        file.relative.starts_with(prefix)
+                            || key.starts_with(prefix)
+                            || starts_as_listed(&file.path, prefix)
+                    })
+                    .then_some((key, file.path))
+            })
+            .take(limit)
+            .map(|(key, file)| NoteSummary {
+                name: jotra_core::notes::note_display_name(&key),
+                path: key,
+                bytes: length(&file),
+            })
+            .collect()
     }
 
     /// The first line of every method.
@@ -339,16 +454,7 @@ impl<'a> NoteHostImpl<'a> {
         origin: WriteOrigin,
     ) -> Result<LandedWrite, StorageError> {
         if let Some(history) = self.history {
-            // The capture after the write finds the note by its path, so a note
-            // renamed since the store last saw it is moved to its new path
-            // first, while the file still has the identity the store knows.
-            if let Err(error) = history.follow_rename(file) {
-                warn!(
-                    note = %file_name_only(&file.to_string_lossy()),
-                    error = %error,
-                    "the versions this note kept under another name could not be moved to it"
-                );
-            }
+            follow_to_target(history, file);
         }
         let replaced_kept = std::cell::Cell::new(false);
         let keep = self.history.map(|store| {
@@ -414,6 +520,31 @@ impl<'a> NoteHostImpl<'a> {
         }
     }
 
+    /// The text of the note at `file`, read from its `bytes` as the tab holding
+    /// it reads them, or as an open would when none does. `None` for a binary
+    /// file.
+    fn text_of<'b>(&self, file: &Path, bytes: &'b [u8]) -> Option<DecodedText<'b>> {
+        let tab = self
+            .open_tabs_by(file)
+            .and_then(|(open, file)| open.encoding_of(&file, bytes));
+        decode_file_in(bytes, tab)
+    }
+
+    /// Tells the tab holding the note at `file`, if one does, what a write left
+    /// it holding.
+    fn tell_tab(&self, file: &Path, bytes: &[u8], encoding: TextEncoding) {
+        if let Some((open, file)) = self.open_tabs_by(file) {
+            open.wrote(&file, bytes, encoding);
+        }
+    }
+
+    /// The open tabs, with the path they know the note at `file` by: a resolved
+    /// path has a prefix on Windows that theirs do not.
+    fn open_tabs_by(&self, file: &Path) -> Option<(&'a dyn OpenFileEncodings, PathBuf)> {
+        let open = self.encodings?;
+        Some((open, strip_verbatim_prefix(file.to_path_buf())))
+    }
+
     /// Holds a write for the person, when this handle has a reviewer.
     ///
     /// `Ok(true)` once they applied it, `Ok(false)` for a handle that asks
@@ -432,7 +563,7 @@ impl<'a> NoteHostImpl<'a> {
             path: file.to_string_lossy().into_owned(),
             change: change(),
         };
-        match verdict(reviewer.review.review(&proposal)) {
+        match verdict(reviewer.review.review(&proposal, reviewer.cancelled)) {
             Ok(()) => Ok(true),
             Err(Refused::Discarded) => Err(HostError::Discarded {
                 path: path.to_string(),
@@ -467,17 +598,9 @@ impl<'a> NoteHostImpl<'a> {
         let read = std::fs::read(file).map_err(|_| HostError::Unreadable {
             path: path.to_string(),
         })?;
-        let decoded = editable_text(path, &read)?;
+        let decoded = editable_text(path, self.text_of(file, &read))?;
         let appended = jotra_core::capture::append_entry(&decoded.text, entry);
-        let written = decoded
-            .encoding
-            .encode(&appended)
-            .map_err(|lossy| HostError::EncodingLossy {
-                path: path.to_string(),
-                encoding: lossy.encoding.name().to_string(),
-                characters: jotra_core::text_encoding::code_points(&lossy.characters),
-            })?
-            .into_owned();
+        let written = encoded(path, &appended, decoded.encoding)?.into_owned();
         // The append is compared against the read it was built from: the
         // entry goes after exactly those bytes or not at all.
         let state = DiskState {
@@ -503,6 +626,7 @@ impl<'a> NoteHostImpl<'a> {
             }) => {
                 let key = notes_index::index_key(file);
                 self.saw(&key, outcome.disk_state.hash);
+                self.tell_tab(file, &written, decoded.encoding);
                 Ok(Some(WriteReceipt {
                     path: key,
                     bytes: outcome.disk_state.size,
@@ -533,7 +657,7 @@ impl<'a> NoteHostImpl<'a> {
         origin: &WriteOrigin,
     ) -> Result<Option<PassageReceipt>, HostError> {
         let read = read_whole_note(path, file)?;
-        let decoded = editable_text(path, &read)?;
+        let decoded = editable_text(path, self.text_of(file, &read))?;
         let replaced = replace_passage(&decoded.text, old, new).map_err(|error| match error {
             PassageError::Empty => HostError::PassageEmpty {
                 path: path.to_string(),
@@ -546,15 +670,7 @@ impl<'a> NoteHostImpl<'a> {
                 count,
             },
         })?;
-        let written = decoded
-            .encoding
-            .encode(&replaced.text)
-            .map_err(|lossy| HostError::EncodingLossy {
-                path: path.to_string(),
-                encoding: lossy.encoding.name().to_string(),
-                characters: jotra_core::text_encoding::code_points(&lossy.characters),
-            })?
-            .into_owned();
+        let written = encoded(path, &replaced.text, decoded.encoding)?.into_owned();
         // Compared against the read the replacement was made in: the new text
         // goes in place of exactly those bytes or not at all.
         let state = DiskState {
@@ -580,6 +696,7 @@ impl<'a> NoteHostImpl<'a> {
             }) => {
                 let key = notes_index::index_key(file);
                 self.saw(&key, outcome.disk_state.hash);
+                self.tell_tab(file, &written, decoded.encoding);
                 Ok(Some(PassageReceipt {
                     written: WriteReceipt {
                         path: key,
@@ -604,6 +721,160 @@ impl<'a> NoteHostImpl<'a> {
     }
 }
 
+/// The length of the file at `path` in bytes, and 0 for one that cannot be
+/// asked.
+fn file_length(path: &Path) -> u64 {
+    std::fs::metadata(path).map_or(0, |metadata| metadata.len())
+}
+
+/// The disks a notes folder can be on, so a test can stand in for one.
+trait Disks {
+    /// Whether every path into `folder` resolves to the name the folder lists.
+    fn resolve_as_listed(&self, folder: &Path) -> bool;
+
+    /// The name the path `listed` resolves to, when the disk finds it.
+    fn resolved_name(&self, listed: &Path) -> Option<String>;
+}
+
+/// The disks this computer has mounted.
+struct MountedDisks;
+
+#[cfg(target_os = "macos")]
+impl Disks for MountedDisks {
+    /// True on the kinds a Mac formats for itself, APFS and Mac OS Extended.
+    #[allow(unsafe_code)]
+    fn resolve_as_listed(&self, folder: &Path) -> bool {
+        use std::os::unix::ffi::OsStrExt;
+        let Ok(folder) = std::ffi::CString::new(folder.as_os_str().as_bytes()) else {
+            return false;
+        };
+        // SAFETY: an all-zero `statfs` is a valid value of the plain C struct the
+        // call fills in.
+        let mut disk: libc::statfs = unsafe { std::mem::zeroed() };
+        // SAFETY: `folder` is NUL-terminated and outlives the call, and `disk` is
+        // a valid place for the answer.
+        let status = unsafe { libc::statfs(folder.as_ptr(), &mut disk) };
+        let kind = disk.f_fstypename.map(|byte| byte as u8);
+        status == 0 && (kind.starts_with(b"apfs\0") || kind.starts_with(b"hfs\0"))
+    }
+
+    fn resolved_name(&self, listed: &Path) -> Option<String> {
+        let resolved = listed.canonicalize().ok()?;
+        Some(resolved.file_name()?.to_string_lossy().into_owned())
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+impl Disks for MountedDisks {
+    fn resolve_as_listed(&self, _folder: &Path) -> bool {
+        true
+    }
+
+    fn resolved_name(&self, _listed: &Path) -> Option<String> {
+        None
+    }
+}
+
+/// The text files of the notes folder that sort after a path, in the order
+/// [`NoteHost::list_notes`] answers in.
+///
+/// They are the ones [`notes_index::build_notes_walk`] reaches: no name it
+/// skips, and nothing through a link. A folder is read when its turn comes and
+/// not before, so a page costs the folders it passes through.
+struct FilesByPath<'a> {
+    after: Option<&'a str>,
+    disks: &'a dyn Disks,
+    upcoming: BinaryHeap<Reverse<Upcoming>>,
+}
+
+/// A file or folder a listing has read the name of and not come to.
+///
+/// `relative` is its path under the notes folder as the index spells it, with
+/// `/` between the parts. A folder's ends in `/`, so the folder sorts where the
+/// paths in it start. `path` has the names as their folders list them.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct Upcoming {
+    relative: String,
+    path: PathBuf,
+}
+
+impl Upcoming {
+    fn is_folder(&self) -> bool {
+        self.relative.ends_with('/')
+    }
+
+    fn name(&self) -> &str {
+        let path = self.relative.trim_end_matches('/');
+        path.rsplit('/').next().unwrap_or(path)
+    }
+}
+
+impl<'a> FilesByPath<'a> {
+    fn new(root: &Path, after: Option<&'a str>, disks: &'a dyn Disks) -> Self {
+        let mut files = Self {
+            after,
+            disks,
+            upcoming: BinaryHeap::new(),
+        };
+        files.read_folder("", root);
+        files
+    }
+
+    /// Takes the names in the folder at `path`, whose own relative path is
+    /// `folder`. One that cannot be read holds nothing, as in the notes walk.
+    fn read_folder(&mut self, folder: &str, path: &Path) {
+        let Ok(entries) = std::fs::read_dir(path) else {
+            return;
+        };
+        let resolve_as_listed = LazyCell::new(|| self.disks.resolve_as_listed(path));
+        for entry in entries.flatten() {
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            let listed = entry.file_name();
+            if !kind.is_dir() && !(kind.is_file() && has_text_extension(Path::new(&listed))) {
+                continue;
+            }
+            let path = entry.path();
+            let listed = listed.to_string_lossy();
+            let resolved = (may_resolve_otherwise(&listed) && !*resolve_as_listed)
+                .then(|| self.disks.resolved_name(&path))
+                .flatten();
+            let mut relative = format!("{folder}{}", resolved.as_deref().unwrap_or(&listed));
+            if kind.is_dir() {
+                relative.push('/');
+            }
+            if self.after.is_some_and(|after| is_passed(&relative, after)) {
+                continue;
+            }
+            self.upcoming.push(Reverse(Upcoming { relative, path }));
+        }
+    }
+}
+
+impl Iterator for FilesByPath<'_> {
+    type Item = Upcoming;
+
+    fn next(&mut self) -> Option<Upcoming> {
+        while let Some(Reverse(next)) = self.upcoming.pop() {
+            if is_notes_ignored_name(next.name()) {
+                continue;
+            }
+            if !next.is_folder() {
+                return Some(next);
+            }
+            self.read_folder(&next.relative, &next.path);
+        }
+        None
+    }
+}
+
+/// Whether `after` is past the file at `relative`, or for a folder, whose path
+/// ends in `/`, past every path in it.
+fn is_passed(relative: &str, after: &str) -> bool {
+    relative <= after && !(relative.ends_with('/') && after.starts_with(relative))
+}
+
 /// What the note at `file` holds, and the state a write is compared with,
 /// or `None` when there is no file there.
 fn read_held_note(path: &str, file: &Path) -> Result<Option<(DiskState, Vec<u8>)>, HostError> {
@@ -619,22 +890,12 @@ fn read_held_note(path: &str, file: &Path) -> Result<Option<(DiskState, Vec<u8>)
     Ok(Some((state, read)))
 }
 
-/// The bytes `content` is in the encoding of the file that held `held`
-/// (ADR-049), UTF-8 for a new file.
-///
-/// The whole text is replaced, so a file that is binary or a UTF-8 file with
-/// damaged sequences takes it in UTF-8: nothing of theirs is kept.
-fn in_encoding_of<'a>(
+/// The bytes of `content` in `encoding`.
+fn encoded<'a>(
     path: &str,
-    held: Option<&[u8]>,
     content: &'a str,
+    encoding: TextEncoding,
 ) -> Result<std::borrow::Cow<'a, [u8]>, HostError> {
-    let Some(encoding) = held
-        .and_then(jotra_core::text_encoding::decode_file)
-        .map(|decoded| decoded.encoding)
-    else {
-        return Ok(std::borrow::Cow::Borrowed(content.as_bytes()));
-    };
     encoding
         .encode(content)
         .map_err(|lossy| HostError::EncodingLossy {
@@ -644,19 +905,18 @@ fn in_encoding_of<'a>(
         })
 }
 
-/// A note's bytes as the text an edit of part of it is made in, read in their
-/// own encoding.
+/// A note's text ([`NoteHostImpl::text_of`]) as the one an edit of part of it
+/// is made in.
 ///
 /// Text with a replacement character standing in for bytes is refused: an
 /// edit written back from it would replace those bytes with it.
 fn editable_text<'a>(
     path: &str,
-    read: &'a [u8],
-) -> Result<jotra_core::text_encoding::DecodedText<'a>, HostError> {
-    let decoded =
-        jotra_core::text_encoding::decode_file(read).ok_or_else(|| HostError::NotText {
-            path: path.to_string(),
-        })?;
+    read: Option<DecodedText<'a>>,
+) -> Result<DecodedText<'a>, HostError> {
+    let decoded = read.ok_or_else(|| HostError::NotText {
+        path: path.to_string(),
+    })?;
     if decoded.replaced {
         return Err(HostError::NotInEncoding {
             path: path.to_string(),
@@ -664,13 +924,6 @@ fn editable_text<'a>(
         });
     }
     Ok(decoded)
-}
-
-/// A note's bytes as the person reads them, for a held write's comparison.
-fn text_of(bytes: &[u8]) -> String {
-    jotra_core::text_encoding::decode_file(bytes)
-        .map(|decoded| decoded.text.into_owned())
-        .unwrap_or_else(|| String::from_utf8_lossy(bytes).into_owned())
 }
 
 /// The bytes of the note at `file`, held to [`MAX_NOTE_BYTES`].
@@ -695,41 +948,10 @@ impl NoteHost for NoteHostImpl<'_> {
     fn list_notes(
         &self,
         prefix: Option<&str>,
+        after: Option<&str>,
         limit: usize,
     ) -> Result<Vec<NoteSummary>, HostError> {
-        self.permit(Capability::ListNotes)?;
-
-        let mut notes = Vec::new();
-        for entry in notes_index::build_notes_walk(&self.notes_root).build() {
-            let Ok(entry) = entry else { continue };
-            if !entry.file_type().is_some_and(|kind| kind.is_file()) {
-                continue;
-            }
-            let path = entry.path();
-            if jotra_core::workspace::path_has_notes_ignored_name(&self.notes_root, path) {
-                continue;
-            }
-            if !jotra_core::notes::extensions::has_text_extension(path) {
-                continue;
-            }
-            let Some(relative) = relative_slug(&self.notes_root, path) else {
-                continue;
-            };
-            let key = notes_index::index_key(path);
-            if let Some(prefix) = prefix {
-                if !relative.starts_with(prefix) && !key.starts_with(prefix) {
-                    continue;
-                }
-            }
-            notes.push(NoteSummary {
-                name: jotra_core::notes::note_display_name(&key),
-                path: key,
-                bytes: std::fs::metadata(path).map(|meta| meta.len()).unwrap_or(0),
-            });
-        }
-        notes.sort_by(|a, b| a.path.cmp(&b.path));
-        notes.truncate(limit);
-        Ok(notes)
+        self.list_notes_measured(prefix, after, limit, &file_length)
     }
 
     fn read_note(&self, path: &str) -> Result<NoteContent, HostError> {
@@ -750,9 +972,10 @@ impl NoteHost for NoteHostImpl<'_> {
         let read = std::fs::read(&file).map_err(|_| HostError::Unreadable {
             path: path.to_string(),
         })?;
-        // Read as the open and the index read it (ADR-049). The digest is of
-        // the file's bytes, which is what a write compares it with.
-        let text = jotra_core::text_encoding::decode_file(&read)
+        // The digest is of the file's bytes, which is what a write compares it
+        // with.
+        let text = self
+            .text_of(&file, &read)
             .ok_or_else(|| HostError::NotText {
                 path: path.to_string(),
             })?
@@ -773,8 +996,9 @@ impl NoteHost for NoteHostImpl<'_> {
         self.permit(Capability::ReadNote)?;
         let file = self.note_file(path)?;
         let read = read_whole_note(path, &file)?;
-        let text =
-            jotra_core::text_encoding::decode_file(&read).ok_or_else(|| HostError::NotText {
+        let text = self
+            .text_of(&file, &read)
+            .ok_or_else(|| HostError::NotText {
                 path: path.to_string(),
             })?;
         Ok(jotra_core::open_context::heading_line(&text.text, heading))
@@ -947,7 +1171,13 @@ impl NoteHost for NoteHostImpl<'_> {
         };
         let on_disk = held.as_ref().map(|(state, _)| *state);
         let held = held.map(|(_, read)| read);
-        let written = in_encoding_of(path, held.as_deref(), content)?;
+        let text = held.as_deref().and_then(|read| self.text_of(&file, read));
+        // The whole text is replaced, so a new file, one that is binary and a
+        // UTF-8 file with damaged sequences take it in UTF-8.
+        let encoding = text
+            .as_ref()
+            .map_or_else(TextEncoding::utf8, |text| text.encoding);
+        let written = encoded(path, content, encoding)?;
         // Asked only for a write that would land: one the guard is about to
         // refuse, or one that leaves the file as it is, holds nothing.
         let current = expected.is_none_or(|hash| on_disk.map(|state| state.hash) == Some(hash));
@@ -964,7 +1194,10 @@ impl NoteHost for NoteHostImpl<'_> {
         if current && !unchanged {
             self.reviewed(path, &file, || match &held {
                 Some(read) => ProposedChange::Edit {
-                    before: text_of(read),
+                    before: text.map_or_else(
+                        || String::from_utf8_lossy(read).into_owned(),
+                        |text| text.text.into_owned(),
+                    ),
                     after: content.to_string(),
                 },
                 None => ProposedChange::Create {
@@ -1002,6 +1235,7 @@ impl NoteHost for NoteHostImpl<'_> {
         // Landed or already there, the note now holds the caller's text, which
         // is what the next write from this host is compared with.
         self.saw(&key, outcome.disk_state.hash);
+        self.tell_tab(&file, &written, encoding);
         Ok(WriteReceipt {
             path: key,
             bytes: outcome.disk_state.size,
@@ -1046,20 +1280,13 @@ impl NoteHost for NoteHostImpl<'_> {
         let read = std::fs::read(&file).map_err(|_| HostError::Unreadable {
             path: path.to_string(),
         })?;
-        let decoded =
-            jotra_core::text_encoding::decode_file(&read).ok_or_else(|| HostError::NotText {
+        let decoded = self
+            .text_of(&file, &read)
+            .ok_or_else(|| HostError::NotText {
                 path: path.to_string(),
             })?;
         let shaped = jotra_core::notes::line_ending::in_shape_of(&decoded.text, content);
-        let written = decoded
-            .encoding
-            .encode(&shaped)
-            .map_err(|lossy| HostError::EncodingLossy {
-                path: path.to_string(),
-                encoding: lossy.encoding.name().to_string(),
-                characters: jotra_core::text_encoding::code_points(&lossy.characters),
-            })?
-            .into_owned();
+        let written = encoded(path, &shaped, decoded.encoding)?.into_owned();
         let on_disk = DiskState {
             hash: jotra_core::hash::sha256_bytes(&read),
             size: read.len() as u64,
@@ -1096,6 +1323,7 @@ impl NoteHost for NoteHostImpl<'_> {
             )
             .map_err(|error| write_error(path, error))?;
         self.saw(&key, outcome.disk_state.hash);
+        self.tell_tab(&file, &written, decoded.encoding);
         Ok(WriteReceipt {
             path: key,
             bytes: outcome.disk_state.size,
@@ -1330,4 +1558,387 @@ fn open_index(db_path: &Path) -> Option<NotesIndexStore> {
     let is_current = store.schema_version().ok()? == binary_schema_version()
         && store.pending_schema_versions().ok()?.is_empty();
     is_current.then_some(store)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+    use tempfile::TempDir;
+
+    fn seed(root: &Path, names: &[&str]) {
+        for name in names {
+            let path = root.join(name);
+            std::fs::create_dir_all(path.parent().expect("a parent")).expect("a folder");
+            std::fs::write(&path, "text").expect("a file");
+        }
+    }
+
+    /// The folders a listing has the name of and has not read, in order.
+    fn unread<'f>(files: &'f FilesByPath<'_>) -> Vec<&'f str> {
+        let mut folders: Vec<&str> = files
+            .upcoming
+            .iter()
+            .filter(|Reverse(next)| next.is_folder())
+            .map(|Reverse(next)| next.relative.as_str())
+            .collect();
+        folders.sort_unstable();
+        folders
+    }
+
+    #[test]
+    fn a_page_reads_no_folder_before_its_cursor_and_none_after_its_last_file() {
+        let dir = TempDir::new().expect("temp dir");
+        seed(
+            dir.path(),
+            &[
+                "Archive/Old.md",
+                "Ideas/One.md",
+                "Ideas/Past/Two.md",
+                "Ideas/Three.md",
+                "Projects/Plan.md",
+            ],
+        );
+
+        let mut files = FilesByPath::new(dir.path(), Some("Ideas/Past/Two.md"), &MountedDisks);
+        assert_eq!(unread(&files), ["Ideas/", "Projects/"]);
+
+        let first = files.next().expect("a file after the cursor");
+        assert_eq!(first.relative, "Ideas/Three.md");
+        assert_eq!(unread(&files), ["Projects/"]);
+    }
+
+    /// The index and the listing agree on which notes there are.
+    #[test]
+    fn a_listing_reaches_the_text_files_the_notes_walk_reaches() {
+        let dir = TempDir::new().expect("temp dir");
+        let root = dir.path();
+        seed(
+            root,
+            &[
+                ".DS_Store/Note.md",
+                ".git/Head.md",
+                ".gitignore",
+                ".hidden/Note.md",
+                ".hidden.md",
+                ".jotra-tmp-a1b2c3.md",
+                ".obsidian/Workspace.md",
+                ".Obsidian copy/Workspace.md",
+                ".tmpfolder/Note.md",
+                "Draft.MD",
+                "Draft.md~",
+                "Folder.md/Inside.txt",
+                "Folder.md copy.md",
+                "Notes/.trash/Old.md",
+                "Notes/Plan.markdown",
+                "diagram.png",
+                "vendor/build/Acme.text",
+            ],
+        );
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(root.join("Notes"), root.join("Linked")).expect("a link");
+            std::os::unix::fs::symlink(root.join("Draft.MD"), root.join("Link.md"))
+                .expect("a link");
+        }
+        let mut walked: Vec<String> = notes_index::build_notes_walk(root)
+            .build()
+            .flatten()
+            .filter(|entry| entry.file_type().is_some_and(|kind| kind.is_file()))
+            .filter(|entry| has_text_extension(entry.path()))
+            .filter_map(|entry| relative_slug(root, entry.path()))
+            .collect();
+        walked.sort_unstable();
+
+        let listed: Vec<String> = FilesByPath::new(root, None, &MountedDisks)
+            .map(|file| file.relative)
+            .collect();
+
+        assert_eq!(listed, walked);
+        assert_eq!(listed.len(), 8, "{listed:?}");
+    }
+
+    /// Names as a disk lists them that takes every letter apart.
+    const LISTED_APART: &[&str] = &[
+        "E\u{301}clair.md",
+        "Lost;.md",
+        "Re\u{301}union/Plan.md",
+        "Re\u{301}union/E\u{301}te\u{301}.md",
+        "Rome.md",
+        "Zebra.md",
+        "\u{627}\u{654}\u{641}\u{643}\u{627}\u{631}.md",
+    ];
+
+    /// The paths of [`LISTED_APART`] as that disk resolves them, in order.
+    const RESOLVED: &[&str] = &[
+        "Lost;.md",
+        "Rome.md",
+        "R\u{e9}union/Plan.md",
+        "R\u{e9}union/\u{c9}t\u{e9}.md",
+        "Zebra.md",
+        "\u{c9}clair.md",
+        "\u{623}\u{641}\u{643}\u{627}\u{631}.md",
+    ];
+
+    /// That disk, with the names it was asked about. It does not find the lost
+    /// one by the name it lists.
+    #[derive(Default)]
+    struct ListsApart {
+        asked: RefCell<Vec<String>>,
+    }
+
+    impl Disks for ListsApart {
+        fn resolve_as_listed(&self, _folder: &Path) -> bool {
+            false
+        }
+
+        fn resolved_name(&self, listed: &Path) -> Option<String> {
+            let mut name = listed.file_name()?.to_str()?.to_string();
+            self.asked.borrow_mut().push(name.clone());
+            if name.starts_with("Lost") {
+                return None;
+            }
+            for (apart, letter) in [
+                ("E\u{301}", "\u{c9}"),
+                ("e\u{301}", "\u{e9}"),
+                ("\u{627}\u{654}", "\u{623}"),
+            ] {
+                name = name.replace(apart, letter);
+            }
+            Some(name)
+        }
+    }
+
+    fn open_folder(dir: &TempDir) -> NoteHostImpl<'static> {
+        NoteHostImpl::open(
+            dir.path(),
+            None,
+            [Capability::ListNotes].into_iter().collect(),
+            FileExtension::Md,
+        )
+        .expect("open the host")
+    }
+
+    /// The path under the folder of each note listed on that disk.
+    fn listed_there(
+        host: &NoteHostImpl<'_>,
+        prefix: Option<&str>,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Vec<String> {
+        host.list_notes_on(&ListsApart::default(), prefix, after, limit, &file_length)
+            .into_iter()
+            .map(|note| {
+                assert_eq!(note.bytes, 4, "{}", note.path);
+                relative_slug(host.notes_root(), Path::new(&note.path)).expect("a note")
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_name_listed_apart_is_ordered_and_answered_as_its_path_resolves() {
+        let dir = TempDir::new().expect("temp dir");
+        seed(dir.path(), LISTED_APART);
+        let host = open_folder(&dir);
+
+        assert_eq!(listed_there(&host, None, None, usize::MAX), RESOLVED);
+        for (at, after) in RESOLVED.iter().enumerate() {
+            for size in [1, 2, usize::MAX] {
+                let rest = &RESOLVED[at + 1..];
+                assert_eq!(
+                    listed_there(&host, None, Some(after), size),
+                    rest[..rest.len().min(size)],
+                    "{size} after {after}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_folder_is_listed_by_its_name_apart_and_as_it_resolves() {
+        let dir = TempDir::new().expect("temp dir");
+        seed(dir.path(), LISTED_APART);
+        let host = open_folder(&dir);
+
+        for prefix in ["R\u{e9}union/", "Re\u{301}union/"] {
+            assert_eq!(
+                listed_there(&host, Some(prefix), None, usize::MAX),
+                RESOLVED[2..4],
+                "{prefix}"
+            );
+        }
+    }
+
+    /// Files whose names can be listed apart, and some that cannot.
+    const SOME_APART: &[&str] = &[
+        "Archive/E\u{301}te\u{301}.md",
+        "Notes/Re\u{301}sume\u{301}.md",
+        "Re\u{301}sume\u{301}.md",
+        "Re\u{301}sume\u{301}.png",
+        "Zebra.md",
+        "\u{623}\u{641}\u{643}\u{627}\u{631}.md",
+        "\u{dc}bung.md",
+    ];
+
+    #[test]
+    fn only_a_name_that_can_be_listed_apart_is_asked_about() {
+        let dir = TempDir::new().expect("temp dir");
+        seed(dir.path(), SOME_APART);
+        let disk = ListsApart::default();
+
+        let page: Vec<String> = FilesByPath::new(dir.path(), Some("Archive0"), &disk)
+            .map(|file| file.relative)
+            .take(2)
+            .collect();
+
+        assert_eq!(page, ["Notes/R\u{e9}sum\u{e9}.md", "R\u{e9}sum\u{e9}.md"]);
+        let asked = disk.asked.into_inner();
+        assert_eq!(
+            asked, ["Re\u{301}sume\u{301}.md"; 2],
+            "one in each folder read"
+        );
+    }
+
+    /// A disk that resolves a path to the name its folder lists.
+    struct ResolvesAsListed;
+
+    impl Disks for ResolvesAsListed {
+        fn resolve_as_listed(&self, _folder: &Path) -> bool {
+            true
+        }
+
+        fn resolved_name(&self, listed: &Path) -> Option<String> {
+            panic!("asked about {}", listed.display());
+        }
+    }
+
+    #[test]
+    fn a_disk_that_resolves_names_as_listed_is_asked_about_none() {
+        let dir = TempDir::new().expect("temp dir");
+        seed(dir.path(), SOME_APART);
+
+        let listed: Vec<String> = FilesByPath::new(dir.path(), None, &ResolvesAsListed)
+            .map(|file| file.relative)
+            .collect();
+
+        assert_eq!(
+            listed,
+            [
+                "Archive/E\u{301}te\u{301}.md",
+                "Notes/Re\u{301}sume\u{301}.md",
+                "Re\u{301}sume\u{301}.md",
+                "Zebra.md",
+                "\u{dc}bung.md",
+                "\u{623}\u{641}\u{643}\u{627}\u{631}.md",
+            ]
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_mac_resolves_names_as_listed_on_the_kinds_of_disk_it_formats_for_itself() {
+        assert!(MountedDisks.resolve_as_listed(Path::new("/Users")));
+        for other in ["/dev", "/Users/nobody by this name"] {
+            assert!(!MountedDisks.resolve_as_listed(Path::new(other)), "{other}");
+        }
+    }
+
+    #[test]
+    fn a_folder_is_passed_once_no_path_in_it_sorts_after_the_cursor() {
+        for (relative, after, passed) in [
+            ("Ideas/", "Ideas/", false),
+            ("Ideas/", "Ideas/Plan.md", false),
+            ("Ideas/", "Ideas", false),
+            ("Ideas/", "Ideas.md", false),
+            ("Ideas/", "Archive/Old.md", false),
+            ("Ideas/", "", false),
+            ("Ideas/", "Ideas0", true),
+            ("Ideas/", "Plan.md", true),
+            ("Ideas/", "ideas/Plan.md", true),
+            ("Plan.md", "Plan.md", true),
+            ("Plan.md", "Plan.md/", true),
+            ("Plan.md", "Plan", false),
+            ("Plan.md", "Ideas/", false),
+        ] {
+            assert_eq!(
+                is_passed(relative, after),
+                passed,
+                "{relative} with the cursor at {after:?}"
+            );
+        }
+    }
+
+    /// A folder whose names cannot be read leaves the rest of the listing.
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_that_cannot_be_read_holds_nothing() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = TempDir::new().expect("temp dir");
+        seed(dir.path(), &["Closed/Note.md", "Ideas/One.md", "Zebra.md"]);
+        let closed = dir.path().join("Closed");
+        let set_mode = |mode| {
+            std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(mode))
+                .expect("the folder's mode")
+        };
+
+        set_mode(0o000);
+        let is_closed = std::fs::read_dir(&closed).is_err();
+        let listed: Vec<String> = FilesByPath::new(dir.path(), None, &MountedDisks)
+            .map(|file| file.relative)
+            .collect();
+        set_mode(0o755);
+
+        let expected: &[&str] = if is_closed {
+            &["Ideas/One.md", "Zebra.md"]
+        } else {
+            &["Closed/Note.md", "Ideas/One.md", "Zebra.md"]
+        };
+        assert_eq!(listed, expected);
+    }
+
+    /// A tab that reads the one file it holds in `reads_in`, and the bytes it
+    /// was told were written there.
+    struct TabOn {
+        file: PathBuf,
+        reads_in: TextEncoding,
+        told: Mutex<Vec<Vec<u8>>>,
+    }
+
+    impl OpenFileEncodings for TabOn {
+        fn encoding_of(&self, file: &Path, _bytes: &[u8]) -> Option<TextEncoding> {
+            (file == self.file).then_some(self.reads_in)
+        }
+
+        fn wrote(&self, file: &Path, bytes: &[u8], _encoding: TextEncoding) {
+            if file == self.file {
+                self.told.lock().expect("told").push(bytes.to_vec());
+            }
+        }
+    }
+
+    /// Windows resolves `C:\notes\Call.md` to `\\?\C:\notes\Call.md`, and no tab
+    /// holds its file by that.
+    #[test]
+    fn a_tab_is_asked_and_told_about_its_file_without_the_windows_prefix() {
+        let named = |label: &str| TextEncoding::from_label(label).expect("an encoding");
+        let dir = TempDir::new().expect("temp dir");
+        let tab = TabOn {
+            file: PathBuf::from(r"C:\notes\Call.md"),
+            reads_in: named("KOI8-R"),
+            told: Mutex::default(),
+        };
+        let host = open_folder(&dir).with_encodings(Some(&tab));
+        let resolved = Path::new(r"\\?\C:\notes\Call.md");
+        let bytes = named("windows-1251")
+            .encode("Привет! Встретимся завтра утром у метро.\n")
+            .expect("Windows-1251 text")
+            .into_owned();
+
+        let read = host.text_of(resolved, &bytes).expect("text");
+        host.tell_tab(resolved, &bytes, read.encoding);
+
+        assert_eq!(read.encoding, tab.reads_in);
+        assert_eq!(*tab.told.lock().expect("told"), [bytes]);
+    }
 }

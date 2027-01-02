@@ -170,8 +170,8 @@ fn the_app_and_the_server_keep_every_version_while_writing_at_once() {
 
     // The app is running before the program connects, as it is in use.
     let store = app_store(&jotra);
-    let keep = keep_versions(&store);
     let app_note = notes.join(APP_NOTE);
+    let keep = keep_versions(&store, &app_note);
     let mut last_known = read_disk_state(&app_note).expect("read the app's note");
 
     let server = Command::new(std::env::current_exe().expect("this test binary"))
