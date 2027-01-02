@@ -416,6 +416,43 @@ fn a_single_arabic_digit_is_a_whole_number() {
 
 /// One letter or digit is on many lines. A hit opens where its words are.
 #[test]
+fn a_word_that_stands_all_over_a_long_note_is_shown_without_a_wait() {
+    let (_dir, conn, notes) = fixture();
+    let diary = format!(
+        "# Diary\n\n{}",
+        "the badger and the ferret\n".repeat(160_000)
+    );
+    indexed(
+        &conn,
+        &notes,
+        &[
+            ("long.md", &diary),
+            ("short.md", "# List\n\nall the badgers\n"),
+        ],
+    );
+
+    let asked = std::time::Instant::now();
+    let found = hits(&conn, "the");
+    // Weighing every match against the others takes more than a minute here.
+    assert!(
+        asked.elapsed() < std::time::Duration::from_secs(15),
+        "{:?}",
+        asked.elapsed()
+    );
+
+    for (name, line) in [("long.md", 3), ("short.md", 3)] {
+        let hit = found.iter().find(|hit| hit.title == name).expect(name);
+        assert_eq!(hit.line, Some(line), "{name}");
+        assert!(
+            matched(hit).iter().all(|word| word == "the"),
+            "{name}: {:?}",
+            hit.snippet
+        );
+        assert!(shown(hit).contains("the badger"), "{name}: {}", shown(hit));
+    }
+}
+
+#[test]
 fn a_hit_opens_on_the_line_of_its_words_not_of_a_single_letter() {
     let (_dir, conn, notes) = fixture();
     indexed(

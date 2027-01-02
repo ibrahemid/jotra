@@ -32,6 +32,11 @@ use crate::errors::StorageResult;
 /// Enough for the line a match sits on, which is all a result shows.
 const SNIPPET_TOKENS: i64 = 32;
 
+/// How many bytes of text the word table cuts a snippet from. `snippet()`
+/// weighs each match in a note against all the others, which takes seconds for
+/// a common word in a megabyte.
+const SNIPPET_MAX_BYTES: i64 = 32 * 1024;
+
 /// One page of a search.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SearchPage {
@@ -231,21 +236,25 @@ fn notes_holding(
 /// The hits of `notes`, by rowid, which all answered the same ask.
 ///
 /// The word table marks each word of a search wherever it stands. That shows a
-/// search of one word, and of several the line with most of them on it is looked
-/// for in the note's text. The table is asked there too when none of them stands
-/// in the text as it was typed, as `1.2.0` does not where a note says `1, 2, 0`.
+/// search of one word in a note that is not long. Else the line with most of the
+/// words on it is looked for in the note's text, and the table is asked there too
+/// when none of them stands in it as it was typed, as `1.2.0` does not where a
+/// note says `1, 2, 0`.
 fn hits_of(
     conn: &Connection,
     notes: &[Found<'_>],
     query: &SearchQuery,
 ) -> StorageResult<HashMap<i64, SearchHit>> {
-    let rowids: Vec<i64> = notes.iter().map(|note| note.rowid).collect();
+    let mut rowids: Vec<i64> = notes.iter().map(|note| note.rowid).collect();
     let words = notes.first().and_then(|note| note.words);
+    let mut hits = HashMap::with_capacity(rowids.len());
     if let Some(expression) = words.filter(|_| query.is_one_word()) {
-        return word_hits(conn, expression, &rowids, &query.terms);
+        let long = long_notes(conn, &rowids)?;
+        rowids.retain(|rowid| !long.contains(rowid));
+        hits = word_hits(conn, expression, &rowids, &query.terms)?;
+        rowids = long;
     }
 
-    let mut hits = HashMap::with_capacity(rowids.len());
     let mut unplaced = Vec::new();
     read_notes(conn, &rowids, |note| {
         let hit = note.hit(&query.terms);
@@ -259,6 +268,19 @@ fn hits_of(
         hits.extend(marked.into_iter().filter(|(_, hit)| hit.shows_a_word()));
     }
     Ok(hits)
+}
+
+/// Those of `rowids` whose text is longer than a snippet is cut from.
+fn long_notes(conn: &Connection, rowids: &[i64]) -> StorageResult<Vec<i64>> {
+    let mut statement = conn.prepare_cached(
+        "SELECT x.rowid FROM files_fts x
+          WHERE x.rowid IN (SELECT value FROM json_each(?1))
+            AND octet_length(x.content) > ?2",
+    )?;
+    let long = statement.query_map(params![rowid_list(rowids), SNIPPET_MAX_BYTES], |row| {
+        row.get(0)
+    })?;
+    Ok(long.collect::<Result<_, _>>()?)
 }
 
 /// The hits of the notes at `rowids`, which the word table found by
