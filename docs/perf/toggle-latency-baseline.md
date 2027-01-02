@@ -80,8 +80,8 @@ what users feel every day.
 
 ### Frontend half in headless Chromium
 
-`scripts/perf-editor.mjs` measures the frontend half on every run of the editor
-perf gate, in Chromium rather than WKWebView: the cold path once per page load,
+`scripts/perf-editor.mjs` measures the frontend half on every run with a
+scenario, in Chromium rather than WKWebView: the cold path once per page load,
 and the warm path from six `jotra://window-shown` events with the first dropped.
 The page is never hidden, so the warm number is the event-to-paint path alone.
 The gate fails when either p95 passes the hard-fail column above, which is more

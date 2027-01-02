@@ -106,14 +106,17 @@ def signal_group(pid: int, sent: signal.Signals) -> None:
 def stop_process_tree(process: subprocess.Popen, grace: float = STOP_GRACE) -> None:
     if sys.platform == "win32":
         if process.poll() is None:
-            subprocess.run(
-                ["taskkill", "/F", "/T", "/PID", str(process.pid)],
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                timeout=TASKKILL_TIMEOUT,
-                check=False,
-            )
+            try:
+                subprocess.run(
+                    ["taskkill", "/F", "/T", "/PID", str(process.pid)],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=TASKKILL_TIMEOUT,
+                    check=False,
+                )
+            except subprocess.TimeoutExpired:
+                process.kill()
     else:
         if process.poll() is None:
             signal_group(process.pid, signal.SIGTERM)

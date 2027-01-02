@@ -2,6 +2,7 @@
 import { fileURLToPath } from "node:url";
 import { defineConfig } from "vite";
 import solidPlugin from "vite-plugin-solid";
+import { katexWoff2Fonts } from "./vite.katex-fonts.ts";
 
 const host = process.env.TAURI_DEV_HOST;
 const devPort = Number(process.env.JOTRA_DEV_PORT) || 1420;
@@ -20,7 +21,7 @@ const MOUNT_TESTS = [
 const MERMAID_RUNTIME = /\/mermaid\/dist\/mermaid\.min\.js$/;
 
 export default defineConfig({
-  plugins: [solidPlugin()],
+  plugins: [solidPlugin(), katexWoff2Fonts()],
   clearScreen: false,
   // Pinned to the webviews Jotra ships against: tauri.conf.json sets
   // minimumSystemVersion 12.0, whose WKWebView predates Vite's default

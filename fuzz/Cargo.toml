@@ -8,6 +8,9 @@
 #
 # Depends only on jotra-core — every target is pure domain logic, so the fuzz
 # build does not compile Tauri.
+#
+# What a target asserts is in checks/, which
+# crates/jotra-core/tests/fuzz_checks.rs runs over the seeds on stable.
 [package]
 name = "jotra-fuzz"
 version = "0.0.0"

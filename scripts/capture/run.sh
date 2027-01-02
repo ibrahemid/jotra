@@ -138,6 +138,7 @@ log() { printf '%s  %s\n' "$(date +%H:%M:%S)" "$*"; }
 # ------------------------------------------------------------- preflight ----
 
 APP_PID=""
+APP_LOG=""
 DEV_PID=""
 STUB_PID=""
 REC_PID=""
@@ -325,7 +326,7 @@ write_config() {
   if [ "$WORKSPACE" -eq 1 ]; then workspace="root = \"$NOTES\""; fi
   cat >"$DATA/config.toml" <<CFG
 [appearance]
-polarity = "system"
+polarity = "$POLARITY"
 accent = "pine"
 $APPEARANCE_EXTRA
 
@@ -443,17 +444,18 @@ begin() {
     date_fixture "$NOTES"
   fi
   if [ "$SEED_CONFIG" -eq 1 ]; then write_config; fi
-  follow_system_polarity
   log "$scene: launching ($SHELL_KIND shell, ${W}x${H})"
   wait_idle
+  # set_polarity reads the log, so RUST_LOG must not quiet it.
+  APP_LOG="$dir/app.log"
   if [ "$SHELL_KIND" = mac ]; then
-    JOTRA_DATA_DIR="$DATA" JOTRA_NOTES_DIR="$NOTES" "$APP_BIN" >"$dir/app.log" 2>&1 &
+    RUST_LOG="" JOTRA_DATA_DIR="$DATA" JOTRA_NOTES_DIR="$NOTES" "$APP_BIN" >"$APP_LOG" 2>&1 &
     APP_PID=$!
   else
     set -m
-    (cd "$ROOT" && JOTRA_DATA_DIR="$DATA" JOTRA_NOTES_DIR="$NOTES" VITE_JOTRA_PLATFORM="$SHELL_KIND" \
+    (cd "$ROOT" && RUST_LOG="" JOTRA_DATA_DIR="$DATA" JOTRA_NOTES_DIR="$NOTES" VITE_JOTRA_PLATFORM="$SHELL_KIND" \
       JOTRA_DEV_PORT="$DEV_PORT" "${TAURI[@]}" dev --no-watch \
-      --config "{\"build\":{\"devUrl\":\"http://localhost:$DEV_PORT\"}}") >"$dir/app.log" 2>&1 &
+      --config "{\"build\":{\"devUrl\":\"http://localhost:$DEV_PORT\"}}") >"$APP_LOG" 2>&1 &
     DEV_PID=$!
     set +m
     for _ in $(seq 1 1200); do
@@ -461,11 +463,11 @@ begin() {
       [ -n "$APP_PID" ] && break
       sleep 1
     done
-    [ -n "$APP_PID" ] || { echo "dev instance did not start, see $dir/app.log" >&2; exit 1; }
+    [ -n "$APP_PID" ] || { echo "dev instance did not start, see $APP_LOG" >&2; exit 1; }
   fi
   for _ in $(seq 1 120); do
     if "$DRIVE" windows "$APP_PID" 2>/dev/null | grep -q .; then break; fi
-    kill -0 "$APP_PID" 2>/dev/null || { echo "the app exited, see $dir/app.log" >&2; exit 1; }
+    kill -0 "$APP_PID" 2>/dev/null || { echo "the app exited, see $APP_LOG" >&2; exit 1; }
     sleep 0.5
   done
   sleep 2
@@ -577,11 +579,28 @@ pointer_away() {
   "$DRIVE" move "$APP_PID" $(( x + w + 40 )) $(( y + h / 2 ))
 }
 
+count_config_reloads() { grep -c 'config file changed' "$APP_LOG" || true; }
+
+# set_polarity <light|dark>: the running app in that theme, through the config
+# it watches.
 set_polarity() {
+  local reloads
   [ "$POLARITY" = "$1" ] && return
   POLARITY=$1
-  follow_system_polarity
-  sleep 2.5
+  reloads=$(count_config_reloads)
+  sed "s/^polarity = .*/polarity = \"$POLARITY\"/" "$DATA/config.toml" >"$DATA/config.toml.next"
+  mv "$DATA/config.toml.next" "$DATA/config.toml"
+  for _ in $(seq 1 60); do
+    if [ "$(count_config_reloads)" -gt "$reloads" ]; then
+      # The app reports the edit before its window repaints.
+      sleep 1
+      "$DRIVE" wait "$APP_PID"
+      return
+    fi
+    sleep 0.5
+  done
+  echo "the app did not report the switch to $POLARITY in 30 s, see $APP_LOG" >&2
+  exit 1
 }
 
 capture_window() {
@@ -610,12 +629,6 @@ system_dark() { osascript -e 'tell application "System Events" to tell appearanc
 set_system_dark() {
   osascript -e "tell application \"System Events\" to tell appearance preferences to set dark mode to $1"
   "$DRIVE" stamp
-}
-# The config follows the system appearance, flipped here for each theme; a
-# running instance does not reload a config.toml written from outside.
-follow_system_polarity() {
-  remember_system_appearance
-  if [ "$POLARITY" = dark ]; then set_system_dark true; else set_system_dark false; fi
 }
 remember_system_appearance() { [ -n "$SYSTEM_DARK_BEFORE" ] || SYSTEM_DARK_BEFORE=$(system_dark); }
 restore_system_appearance() {

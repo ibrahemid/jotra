@@ -1,12 +1,14 @@
 import contextlib
 import importlib.util
 import io
+import os
 import pathlib
 import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 
 SCRIPT_PATH = pathlib.Path(__file__).with_name("check_old_name.py")
@@ -18,6 +20,15 @@ sys.modules[SPEC.name] = MODULE
 SPEC.loader.exec_module(MODULE)
 
 OLD = MODULE.get_name_forms("Writ")
+
+
+def setUpModule() -> None:
+    # A hook or a gate can name another repository in GIT_DIR.
+    environment = mock.patch.dict(os.environ)
+    environment.start()
+    unittest.addModuleCleanup(environment.stop)
+    for name in [name for name in os.environ if name.startswith("GIT_")]:
+        del os.environ[name]
 
 
 def make_scanner(stage="app", allowlist="", files=()):

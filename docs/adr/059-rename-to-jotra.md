@@ -297,7 +297,8 @@ The index inside `~/.writ` is always `writ.db`, and the index inside `~/.jotra` 
 **URL protocols.** Both `jotra` and `writ` are registered.
 
 **PATH.**
-- A new component, `JotraCommandOnPath`, appends `[INSTALLDIR]`. It has a new GUID and the key path `HKCU\Software\Jotra\Command`.
+- A new component, `JotraCommandOnPath`, appends `[INSTALLDIR]`. Its GUID is `AAFE7692-0FA6-4BA4-AB22-335458265095` and its key path is `HKLM\Software\Jotra\Command`. The PATH entry is machine-wide, so its key is there for every account and is removed by whichever one uninstalls.
+- 1.1.0 and 1.2.0 gave the component the GUID `CED06BBB-8BF4-46A7-9C2F-1B72C3806767` and the same key path under `HKCU`. A component may not change its key path under one GUID, so that GUID is not used again. The major upgrade removes that component with the old product before it installs this one.
 - The old component goes with the old product: `WritCommandOnPath`, GUID `E48693D8-AA17-4D27-9EAB-F2A34A39862D`, with `HKCU\Software\Writ\Command` and its PATH part.
 
 **Login item.** A per-user step moves `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\Writ` to `Run\Jotra` and copies its `StartupApproved\Run` state.
@@ -527,7 +528,10 @@ The Windows test runs in a VM from a 1.0.1 MSI, with a default and a custom inst
 - the Run value and `StartupApproved`;
 - both URL protocols;
 - `winget upgrade` correlation;
-- the launcher.
+- the launcher;
+- a file opened as `Jotra.txt` and as `Writ.txt`, with no Windows Installer repair;
+- an uninstall, which leaves no `Writ.<ext>` type, URL protocol, Apps and Features
+  entry or `PATH` entry.
 
 **Linux**
 - `xdg-mime query default text/markdown` on GNOME and KDE after a deb update.
@@ -583,7 +587,7 @@ After the repository rename, a 1.0.1 install on each channel is offered the rele
 | Shortcuts | `Writ.lnk` | `Jotra.lnk` | Start Menu, desktop | `RemoveFile`; pins untouched | WiX test, Windows VM |
 | ProgIds | `Writ.<ext>` | `Jotra.<ext>`; `Writ.<ext>` kept | `UserChoice` | `legacy-progids.wxs` | generator `--check`, Windows VM |
 | Apps and Features entry | `Writ` | `Jotra` | uninstall entry | major upgrade | Windows VM |
-| PATH component | `WritCommandOnPath`, `E48693D8-AA17-4D27-9EAB-F2A34A39862D`, `HKCU\Software\Writ\Command` | `JotraCommandOnPath`, new GUID, `HKCU\Software\Jotra\Command` | PATH entry | old removed with the old product | WiX test, Windows VM |
+| PATH component | `WritCommandOnPath`, `E48693D8-AA17-4D27-9EAB-F2A34A39862D`, `HKCU\Software\Writ\Command` | `JotraCommandOnPath`, `AAFE7692-0FA6-4BA4-AB22-335458265095`, `HKLM\Software\Jotra\Command` | PATH entry | old removed with the old product | WiX test, Windows VM |
 | AUMID | derived from the exe path | `com.writ.editor` explicit | pins | none | Windows VM |
 | deb package | `writ` | `jotra` | dpkg database | `Conflicts`, `Replaces`, `Provides` | CI dpkg job |
 | Desktop entries | `Writ.desktop`; app-written `writ.desktop` | `Jotra.desktop`; hidden `Writ.desktop`; `writ.desktop` kept | `mimeapps.list` | alias entry | Linux `xdg-mime` |

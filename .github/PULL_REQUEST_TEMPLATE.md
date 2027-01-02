@@ -15,7 +15,7 @@
 
 All boxes must be checked before a maintainer will review.
 
-- [ ] `cargo test --workspace` passes locally
+- [ ] `cargo test --workspace --exclude jotra-cli` and `cargo test -p jotra-cli` pass locally
 - [ ] `cargo clippy --workspace -- -D warnings` is clean
 - [ ] `cargo fmt --check` is clean
 - [ ] `npx tsc --noEmit` passes (if frontend changes)

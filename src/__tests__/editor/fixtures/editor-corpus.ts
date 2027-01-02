@@ -3,7 +3,7 @@
 // generator writes exactly `size` UTF-8 bytes from a fixed seed, so two runs
 // produce identical files and a changed number is a changed editor.
 
-export type CorpusKind = "prose" | "single-line-json" | "markdown" | "markdown-blocks" | "log";
+export type CorpusKind = "prose" | "single-line-json" | "markdown" | "markdown-blocks" | "markdown-pictures" | "log";
 
 export interface CorpusSpec {
   name: string;
@@ -24,6 +24,7 @@ export interface Corpus {
   headings: number;
   fences: number;
   links: number;
+  pictures: number;
 }
 
 /** The word every generator plants about once per 100 KB. */
@@ -128,7 +129,7 @@ function prose(size: number, seed: number): Corpus {
     }
     if (!sink.push(`${paragraph}\n`)) break;
   }
-  return { bytes: sink.bytes, lines: sink.lines + 1, headings: 0, fences: 0, links: 0 };
+  return { bytes: sink.bytes, lines: sink.lines + 1, headings: 0, fences: 0, links: 0, pictures: 0 };
 }
 
 function singleLineJson(size: number, seed: number): Corpus {
@@ -146,7 +147,7 @@ function singleLineJson(size: number, seed: number): Corpus {
     const item = `{"id":${i},"name":"item-${i}","tags":["${tagA}","${tagB}"],"value":${rand().toFixed(6)},"ok":${rand() > 0.5}},`;
     if (!sink.push(item)) break;
   }
-  return { bytes: sink.bytes, lines: 1, headings: 0, fences: 0, links: 0 };
+  return { bytes: sink.bytes, lines: 1, headings: 0, fences: 0, links: 0, pictures: 0 };
 }
 
 const FENCE_LANGUAGES = ["js", "python", "rust", "sh", "json", "sql"];
@@ -211,21 +212,22 @@ function markdown(size: number, seed: number, sectionBytes: number): Corpus {
     }
     if (!sink.push(text)) break;
   }
-  return { bytes: sink.bytes, lines: sink.lines + 1, headings, fences, links };
+  return { bytes: sink.bytes, lines: sink.lines + 1, headings, fences, links, pictures: 0 };
 }
 
 const DIAGRAM_SHAPES = ["graph TD", "graph LR", "flowchart TD"];
 
 /**
- * A note of tables, Mermaid diagrams and math between paragraphs: what the
- * Inline block widgets draw. The block count sets the size rather than the
- * size the block count, so a scenario names exactly what it measures.
+ * A note of tables, Mermaid diagrams and math between paragraphs, and a
+ * picture under its first heading: what the Inline widgets draw. The block
+ * count sets the size rather than the size the block count, so a scenario
+ * names exactly what it measures.
  */
 function markdownBlocks(tables: number, diagrams: number, seed: number): Corpus {
   const rand = mulberry32(seed);
   const plan = { next: 50_000 };
   const pick = () => WORDS[Math.floor(rand() * WORDS.length)];
-  const parts: string[] = ["# Blocks\n\nTables, diagrams and math between paragraphs.\n\n"];
+  const parts: string[] = ["# Blocks\n\n![shot](shots/one.png)\n\nTables, diagrams and math between paragraphs.\n\n"];
   let written = parts[0].length;
   const push = (text: string) => {
     parts.push(text);
@@ -266,7 +268,28 @@ function markdownBlocks(tables: number, diagrams: number, seed: number): Corpus 
   const bytes = new TextEncoder().encode(parts.join(""));
   let lines = 1;
   for (const byte of bytes) if (byte === 10) lines++;
-  return { bytes, lines, headings, fences: diagrams, links: 0 };
+  return { bytes, lines, headings, fences: diagrams, links: 0, pictures: 1 };
+}
+
+/**
+ * Pictures in a line of their own and in a line of text, left to right and
+ * then right to left. The lines of their own stay narrower than the harness's
+ * picture and the lines of text wider, so a selection as wide as the text
+ * never fits the picture.
+ */
+const PICTURE_PARAGRAPHS = [
+  "# Pictures",
+  "![Pier](pier.png)",
+  "The last boat ties up at six, ![the harbour](harbour.png) and the crew walk home.",
+  "![رصيف](quay.png)",
+  "يعود آخر قارب عند السادسة، ![الميناء](port.png) ثم يمشي الطاقم إلى البيت.",
+  "The end.",
+];
+
+function markdownPictures(): Corpus {
+  const text = `${PICTURE_PARAGRAPHS.join("\n\n")}\n`;
+  const bytes = new TextEncoder().encode(text);
+  return { bytes, lines: text.split("\n").length, headings: 1, fences: 0, links: 0, pictures: 4 };
 }
 
 const LEVELS = ["INFO ", "INFO ", "INFO ", "DEBUG", "WARN ", "INFO ", "ERROR"];
@@ -291,7 +314,7 @@ function log(lines: number, seed: number): Corpus {
     );
   }
   const bytes = new TextEncoder().encode(parts.join(""));
-  return { bytes, lines: lines + 1, headings: 0, fences: 0, links: 0 };
+  return { bytes, lines: lines + 1, headings: 0, fences: 0, links: 0, pictures: 0 };
 }
 
 export function generateCorpus(spec: CorpusSpec, seed = 1337): Corpus {
@@ -304,6 +327,8 @@ export function generateCorpus(spec: CorpusSpec, seed = 1337): Corpus {
       return markdown(spec.size, seed, spec.sectionBytes ?? 10_000);
     case "markdown-blocks":
       return markdownBlocks(spec.tables ?? 50, spec.diagrams ?? 20, seed);
+    case "markdown-pictures":
+      return markdownPictures();
     case "log":
       return log(spec.lines ?? 200_000, seed);
   }

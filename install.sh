@@ -12,8 +12,9 @@ LEGACY_GUI_VARIABLE="WRIT_GUI_BIN"
 LEGACY_SKIP_SIGNATURE_NAME="WRIT_INSTALL_SKIP_SIGNATURE"
 LEGACY_SKIP_SIGNATURE="${WRIT_INSTALL_SKIP_SIGNATURE:-}"
 
-# Base64-decoded from the updater pubkey at src-tauri/tauri.conf.json ("plugins.updater.pubkey").
-MINISIGN_PUBKEY="RWT2Ic6WHdF65qf9kASdZd1XZWkUJbTZGCCEcnYK5DlCSDbKNEQX/OHk"
+# The Base64-decoded updater pubkeys a release may be signed with, separated by spaces. The
+# one at src-tauri/tauri.conf.json ("plugins.updater.pubkey") is always among them.
+MINISIGN_PUBKEYS="RWT2Ic6WHdF65qf9kASdZd1XZWkUJbTZGCCEcnYK5DlCSDbKNEQX/OHk"
 
 fail() {
   echo "jotra install: $1" >&2
@@ -72,8 +73,9 @@ decode_sig() {
   cp "$ds_raw" "$ds_out"
 }
 
+# verify_minisign <key> <file> <minisign signature>
 verify_minisign() {
-  minisign -V -P "$MINISIGN_PUBKEY" -x "$2" -m "$1" >/dev/null 2>&1
+  minisign -V -P "$1" -x "$3" -m "$2" >/dev/null 2>&1
 }
 
 # OpenSSL before 3.0 has no Ed25519 verify over raw input, and LibreSSL none.
@@ -126,17 +128,19 @@ hex_slice() {
   slice "$1" "$2" "$3" | od -An -tx1 | tr -d ' \n'
 }
 
+# verify_openssl <key> <file> <minisign signature> <work dir>
 # Checks a minisign signature the way `minisign -V` does: the key ids match,
 # Ed25519 verifies the signature over the file's BLAKE2b-512 digest (minisign's
 # prehashed "ED" mode, which the release signs with), and Ed25519 verifies the
 # global signature over the signature and the trusted comment.
 verify_openssl() {
-  vo_file="$1"
-  vo_sig="$2"
-  vo_work="$3"
+  vo_key="$1"
+  vo_file="$2"
+  vo_sig="$3"
+  vo_work="$4"
   mkdir -p "${vo_work}"
 
-  b64_to_file "${MINISIGN_PUBKEY}" "${vo_work}/pk.bin" || return 1
+  b64_to_file "${vo_key}" "${vo_work}/pk.bin" || return 1
   [ "$(byte_count "${vo_work}/pk.bin")" = 42 ] || return 1
   [ "$(hex_slice "${vo_work}/pk.bin" 0 2)" = "4564" ] || return 1
   # SubjectPublicKeyInfo DER prefix for an Ed25519 key, then the 32 key bytes.
@@ -174,12 +178,16 @@ verify_openssl() {
 }
 
 # verify_signature <verifier> <file> <minisign signature> <work dir>
+# Passes on the first listed key that verifies the file.
 verify_signature() {
-  case "$1" in
-    minisign) verify_minisign "$2" "$3" ;;
-    openssl) verify_openssl "$2" "$3" "$4" ;;
-    *) return 1 ;;
-  esac
+  for vf_key in ${MINISIGN_PUBKEYS}; do
+    case "$1" in
+      minisign) verify_minisign "${vf_key}" "$2" "$3" && return 0 ;;
+      openssl) verify_openssl "${vf_key}" "$2" "$3" "$4" && return 0 ;;
+      *) return 1 ;;
+    esac
+  done
+  return 1
 }
 
 # Prints the name of the variable that turns the signature check off, when one is set to 1.

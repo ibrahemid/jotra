@@ -9,6 +9,7 @@ on:
       - 'demo/**'
       - 'scripts/capture/fixtures/**'
       - 'vite.demo.config.ts'
+      - 'vite.katex-fonts.ts'
       - 'package.json'
       - 'pnpm-lock.yaml'
       - '.github/workflows/site.yml'

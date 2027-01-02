@@ -124,28 +124,46 @@ key. `sign-updater` checks every signature against the public key in
 `src-tauri/tauri.conf.json` of the latest published release, which is the key
 installed copies hold, and fails the run on any other key.
 
-Before starting, change `install.sh` to accept the old and the new key. It
-checks the AppImage of the latest published release against the single key it
-embeds (`MINISIGN_PUBKEY`): that release is signed with the old key through N
-(below), and with the new key from the release after N.
+`install.sh` and the AUR PKGBUILD check a release against the keys they list,
+`MINISIGN_PUBKEYS` and `_minisign_pubkeys`, and accept it on the first one that
+verifies it. Release N (below) is signed with the old key and the release after
+it with the new one, so both lists hold both keys from before N until that
+later release is out.
 
-1. Generate the new key offline (1.1) and make its two offline copies.
-2. Release N: put the new public key in `plugins.updater.pubkey`, keep the old
-   key in the `release` environment, and release as usual. N is signed with
-   the old key, which every installed copy accepts, and carries the new one.
-3. Once N is published, replace `TAURI_SIGNING_PRIVATE_KEY` and its password
+1. Generate the new key offline, as in 1.1 but into a file of its own
+   (`cargo tauri signer generate -w ~/.tauri/next.key`), and make its two
+   offline copies. `~/.tauri/writ.key` and `~/.tauri/writ.key.pub` still hold
+   the old key until step 4.
+2. Before release N, add the new public key after the old one in
+   `MINISIGN_PUBKEYS` and in `_minisign_pubkeys`, and merge that. The lists hold
+   the key line alone: `base64 --decode < ~/.tauri/next.key.pub | sed -n 2p`.
+   The release's own `install-sh-upgrade` and `aur-upgrade` jobs run the tag's
+   copies, so N cannot publish without the old key in them, nor the release
+   after it without the new one.
+3. Release N: put the contents of `~/.tauri/next.key.pub` in
+   `plugins.updater.pubkey`, keep the old key in the `release` environment, and
+   release as usual. N is signed with the old key, which every installed copy
+   accepts, and carries the new one.
+4. Once N is published, replace `TAURI_SIGNING_PRIVATE_KEY` and its password
    in the environment with the new key. Every later release is signed with it,
    since the latest published release is now N. Replace the preflight's copy
-   too: `~/.tauri/writ.key`, and its password in the Keychain item
-   `writ-tauri-signing` (2.3). Gate 9 checks the local key against the latest
-   published release and stops with the message in 5.4 until it is the new key.
-4. Leave N as the latest release long enough for most installed copies to take
+   too: move `~/.tauri/next.key` over `~/.tauri/writ.key` and
+   `~/.tauri/next.key.pub` over `~/.tauri/writ.key.pub`, and change the password
+   in the Keychain item `writ-tauri-signing` (2.3). Gate 9 checks the local key
+   against the latest published release and stops with the message in 5.4 until
+   it is the new key.
+5. Leave N as the latest release long enough for most installed copies to take
    it. A copy that skips N keeps trusting the old key and cannot verify any
    later release: its owner has to reinstall from the site.
-5. Nothing signs with the old key after step 3: destroy its copies. Once the
-   first release signed with the new key is published, drop the old key from
-   `install.sh`. The AUR PKGBUILD checks each release's AppImage against
-   `_minisign_pubkey`: set it to the new key in that release's packages bump.
+6. Nothing signs with the old key after step 4: destroy its copies. Once the
+   first release signed with the new key is published and its packages bump has
+   merged, drop the old key from both lists.
+
+`PkgbuildKeyTests` in `scripts/test_packaging_bump_aur.py` fails when the two
+lists differ or hold a key twice, and
+`test_install_sh_embeds_the_shipped_updater_key` in
+`.github/scripts/test_release_signing.py` when they lack the key in
+`tauri.conf.json`.
 
 `KeyTransitionRehearsal` in `.github/scripts/test_release_signing.py` runs
 these steps with throwaway keys: N signed with the old key passes against the
@@ -323,9 +341,10 @@ job restores or saves an Actions cache: every release build starts cold.
 9. Six upgrade jobs install the previous release, then this build over it:
    `deb-upgrade`, `deb-desktop-upgrade` (the desktop integration through a deb
    update), `install-sh-upgrade`, `aur-upgrade` (`writ-bin` built from this
-   repository's PKGBUILD), `msi-upgrade` (default and custom install folder)
-   and `macos-upgrade` (the updater's swap over a user-owned app from the
-   previous `.app.tar.gz` and an admin-owned app from the previous `.pkg`).
+   repository's PKGBUILD), `msi-upgrade` (default and custom install folder,
+   then an uninstall) and `macos-upgrade` (the updater's swap over a user-owned
+   app from the previous `.app.tar.gz` and an admin-owned app from the previous
+   `.pkg`).
    `PREVIOUS_TAG` in each job names the release it installs first, and
    `.github/scripts/test_release_workflow.py` pins it.
    `.github/workflows/upgrade-checks.yml` runs the same six jobs on a manual
@@ -535,7 +554,8 @@ it on a machine that should take the release.
 The workflow detects the suffix and marks the draft release as a pre-release
 automatically. Pre-releases are not served by `releases/latest`, so installed
 clients will not auto-update to them unless you temporarily override the
-updater endpoint.
+updater endpoint. Publishing one changes no package manifest: `packages.yml`
+skips a pre-release, and refuses a tag that is not `v<major>.<minor>.<patch>`.
 
 Cut a candidate before any release that changes signing, notarization, the
 installer, or the release workflow. Signing failures are only visible on a

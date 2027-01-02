@@ -25,12 +25,13 @@ cargo tauri build        # production bundle
 ## Running Tests
 
 ```bash
-cargo test --workspace           # all Rust unit and integration tests
-pnpm exec tsc --noEmit           # TypeScript type-checking
-pnpm build                       # full frontend build (catches bundler errors)
+cargo test --workspace --exclude jotra-cli   # all Rust unit and integration tests but the `jotra` command's
+cargo test -p jotra-cli                      # the command's tests, apart: building the app replaces its binary
+pnpm exec tsc --noEmit                       # TypeScript type-checking
+pnpm build                                   # full frontend build (catches bundler errors)
 ```
 
-Run all three before submitting a pull request. CI runs the same checks.
+Run all four before submitting a pull request. CI runs the same checks.
 
 New public Rust functions ship with tests, and a new IPC command ships with coverage of the command itself. A bug fix ships with a test that fails without it.
 

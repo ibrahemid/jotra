@@ -1,5 +1,5 @@
 ---
-import { keybindingSegments } from '../../../src/lib/keybinding-format';
+import { keybindingSegments, spokenKeybinding } from '../../../src/lib/keybinding-format';
 
 interface Props {
   /** A chord as the app writes it, such as `CmdOrCtrl+Shift+F`. */
@@ -16,7 +16,8 @@ class EmptyChordError extends Error {
 }
 
 const { of: chord, other = false } = Astro.props;
-const keys = keybindingSegments(chord, { isMac: !other });
+const platform = { isMac: !other };
+const keys = keybindingSegments(chord, platform);
 if (keys.length === 0) throw new EmptyChordError();
 ---
-<span class="chord">{keys.map((k) => <kbd class="kc">{k}</kbd>)}</span>
+<span class="chord" role="img" aria-label={spokenKeybinding(chord, platform)}>{keys.map((k) => <kbd class="kc">{k}</kbd>)}</span>

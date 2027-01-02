@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 
 SCRIPT_PATH = pathlib.Path(__file__).with_name("rename_product.py")
@@ -93,6 +94,15 @@ def read_tree(root):
 
 def init_git(root):
     subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+
+
+def setUpModule() -> None:
+    # A hook or a gate can name another repository in GIT_DIR.
+    environment = mock.patch.dict(os.environ)
+    environment.start()
+    unittest.addModuleCleanup(environment.stop)
+    for name in [name for name in os.environ if name.startswith("GIT_")]:
+        del os.environ[name]
 
 
 class TreeTestCase(unittest.TestCase):

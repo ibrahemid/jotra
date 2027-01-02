@@ -1,7 +1,7 @@
 """Tests for install.sh with a stubbed host, a stubbed download and a test key.
 
-The release key at install.sh:9 is replaced with a key generated per run, and
-the fixture release is signed with it the way release_signing.py signs a real
+The release keys install.sh lists are replaced with keys generated per run, and
+the fixture release is signed with one the way release_signing.py signs a real
 one (minisign's prehashed Ed25519, base64-wrapped for the AppImage). Signing
 needs OpenSSL 3.0 or later: JOTRA_TEST_OPENSSL, then `openssl` on PATH, then
 Homebrew's openssl@3. The minisign case also needs minisign: MINISIGN, then
@@ -25,7 +25,7 @@ import unittest
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
 SCRIPT = REPO_ROOT / "install.sh"
-KEY_LINE = re.compile(r'^MINISIGN_PUBKEY="[A-Za-z0-9+/=]+"$', re.MULTILINE)
+KEY_LINE = re.compile(r'^MINISIGN_PUBKEYS="[A-Za-z0-9+/=]+(?: [A-Za-z0-9+/=]+)*"$', re.MULTILINE)
 VERSION = "9.9.9"
 ASSET = f"Jotra_{VERSION}_amd64.AppImage"
 
@@ -173,10 +173,8 @@ class InstallScriptFixture(unittest.TestCase):
         self.signer = TestKey(self.root / "key", b"\x01\x02\x03\x04\x05\x06\x07\x08")
         self.other_signer = TestKey(self.root / "other-key", b"\x01\x02\x03\x04\x05\x06\x07\x08")
 
-        script = KEY_LINE.sub(f'MINISIGN_PUBKEY="{self.signer.public}"', SCRIPT.read_text(), count=1)
-        self.assertIn(self.signer.public, script)
         self.script = self.root / "install.sh"
-        self.script.write_text(script)
+        self.trust(self.signer)
 
         self.tools = self.root / "tools"
         self.tools.mkdir()
@@ -227,6 +225,13 @@ class InstallScriptFixture(unittest.TestCase):
         (self.fixtures / "SHA256SUMS.txt.minisig").write_text(
             (sums_signer or self.signer).minisig(sums, f"timestamp:1\tfile:SHA256SUMS.txt\tversion:{VERSION}")
         )
+
+    def trust(self, *signers: TestKey) -> None:
+        """Writes the script under test with these keys as the ones it lists."""
+        keys = " ".join(signer.public for signer in signers)
+        script, count = KEY_LINE.subn(f'MINISIGN_PUBKEYS="{keys}"', SCRIPT.read_text(), count=1)
+        self.assertEqual(count, 1, "install.sh has no MINISIGN_PUBKEYS line")
+        self.script.write_text(script)
 
     def use(self, tool: str, path: str) -> None:
         (self.tools / tool).symlink_to(path)
@@ -377,6 +382,29 @@ class InstallScriptTests(InstallScriptFixture):
         self.use("minisign", MINISIGN)  # type: ignore[arg-type]
         self.publish(FAKE_APPIMAGE.encode(), sums_signer=self.other_signer)
         self.assert_refused(self.run_install(), "the signature on SHA256SUMS.txt does not match")
+
+    def assert_installs_with_either_listed_key_only(self) -> None:
+        new_signer = TestKey(self.root / "new-key", b"\x11\x12\x13\x14\x15\x16\x17\x18")
+        self.trust(self.signer, new_signer)
+        for label, signer in (("old", self.signer), ("new", new_signer)):
+            with self.subTest(signed_with=label):
+                self.publish(FAKE_APPIMAGE.encode(), sums_signer=signer, asset_signer=signer)
+                self.assert_installed(self.run_install())
+                shutil.rmtree(self.home / ".local")
+        with self.subTest(signed_with="a key that is not listed"):
+            self.publish(FAKE_APPIMAGE.encode(), sums_signer=self.other_signer, asset_signer=self.other_signer)
+            self.assert_refused(self.run_install(), "the signature on SHA256SUMS.txt does not match")
+            self.publish(FAKE_APPIMAGE.encode(), sums_signer=new_signer, asset_signer=self.other_signer)
+            self.assert_refused(self.run_install(), f"signature check failed for {ASSET}")
+
+    def test_openssl_installs_a_release_signed_with_either_listed_key(self) -> None:
+        self.use("openssl", OPENSSL)  # type: ignore[arg-type]
+        self.assert_installs_with_either_listed_key_only()
+
+    @unittest.skipIf(MINISIGN is None, "minisign is not installed")
+    def test_minisign_installs_a_release_signed_with_either_listed_key(self) -> None:
+        self.use("minisign", MINISIGN)  # type: ignore[arg-type]
+        self.assert_installs_with_either_listed_key_only()
 
     def test_refuses_a_download_whose_checksum_does_not_match(self) -> None:
         self.use("openssl", OPENSSL)  # type: ignore[arg-type]

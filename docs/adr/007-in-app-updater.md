@@ -5,7 +5,8 @@ from the build, and the updater key has a custody rule and a transition path
 (Signing; Key custody and transition). Amended 2026-10-14: an install a
 package manager owns is told to update through it, and the silent check runs
 again each day while Writ stays running (Installs a package manager owns;
-Consent and visibility).
+Consent and visibility). Amended 2027-01-02: `install.sh` and the AUR package
+each list the keys they accept (Key custody and transition).
 **Date:** 2026-05-21
 
 ## Context
@@ -132,10 +133,13 @@ key that carries the new public key. Every release after N is signed with the
 new key. The latest-release check above enforces both halves: while N-1 is the
 latest release only the old key passes, and once N is published only the new
 one does. A copy that never installs N keeps trusting the old key and cannot
-verify a later release; its owner has to reinstall. `install.sh` embeds one
-key, so it has to accept both during a transition. The procedure is
-`docs/RELEASING.md` section 1.5, and `test_release_signing.py` rehearses it
-with throwaway keys.
+verify a later release; its owner has to reinstall. `install.sh` and the AUR
+PKGBUILD each list the keys they accept and pass a release on the first one
+that verifies it: one key, and both from before release N until the release
+after it is published. The release workflow runs the tag's own copies against
+the release it is about to publish, so a list without the key that signed it
+stops the release. The procedure is `docs/RELEASING.md` section 1.5, and
+`test_release_signing.py` rehearses it with throwaway keys.
 
 ### Test-only endpoint override (debug builds only)
 

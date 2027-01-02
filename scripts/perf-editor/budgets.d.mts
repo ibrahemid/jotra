@@ -58,16 +58,28 @@ export const AUDIT_FIGURES: Readonly<Record<string, Partial<Record<MetricKey, nu
 export const BUDGETS: Readonly<Record<string, Record<MetricKey, number>>>;
 export const TOGGLE_BUDGETS: Readonly<{ coldP95Ms: number; warmP95Ms: number }>;
 
+/** A box in client pixels. */
+export interface Box {
+  left: number;
+  right: number;
+  top: number;
+  bottom: number;
+}
+
 /** One editor's selection as the page measured it, in client pixels. */
 export interface SelectionMeasure {
   wraps: boolean;
   column: { left: number; right: number };
   /** The shown layers that hold a selection piece. */
   layers: number;
-  pieces: readonly { left: number; right: number; top: number; bottom: number }[];
+  pieces: readonly Box[];
+  /** Each line's box and the extent of its text, the pictures under it left out. */
   lines: readonly { top: number; bottom: number; textLeft: number | null; textRight: number | null; slack: number }[];
+  /** The loaded pictures, and whether the selection takes each one in. */
+  pictures: readonly (Box & { selected: boolean })[];
 }
-export function selectionProblems(editors: readonly SelectionMeasure[]): string[];
+/** `held`: how many drawn pictures the selection has to take in. */
+export function selectionProblems(editors: readonly SelectionMeasure[], held?: number): string[];
 
 export function median(values: readonly number[]): number | null;
 export function percentile(values: readonly number[], p: number): number | null;
@@ -99,6 +111,7 @@ export const FIND_RATE: Readonly<{
   budgetMsPerMiB: number;
 }>;
 export const TAB_SWITCH: Readonly<{ scenarios: readonly string[]; other: CorpusSpec; topDriftPx: number }>;
+export const PICTURES: Readonly<{ id: string; spec: CorpusSpec }>;
 export const PAIRED_TYPING: Readonly<{ scenario: string; rounds: number; characters: number; bandScale: number }>;
 export const WHOLE_DOCUMENT: Readonly<{ kinds: readonly string[]; minChars: number; share: number }>;
 

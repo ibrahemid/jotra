@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 //   JOTRA_PERF_GATE=1 node scripts/perf-editor.mjs [--only <id>]... [--large] [--strict] [--out <file.json>]
 //   node scripts/perf-editor.mjs --write-files <dir> [--only <id>]... [--large]   (Node 22.18+)
+// An id is a scenario's, or `pictures` for the selection over pictures.
 // Chromium: JOTRA_PLAYWRIGHT_CORE (path to playwright-core's index.mjs), an installed
 // playwright-core with its chromium, or JOTRA_PERF_CHROMIUM. Exit 0 within budget,
 // 1 over budget, 2 when the gate could not measure. docs/perf-budgets.md describes the gate.
@@ -15,6 +16,7 @@ import {
   METRICS,
   MiB,
   PAIRED_TYPING,
+  PICTURES,
   SCENARIOS,
   TAB_SWITCH,
   TOGGLE_BUDGETS,
@@ -47,6 +49,7 @@ const MATCH_COUNT_CAP = 10_000;
 // times the document, so only files up to this size are checked by it.
 const WHOLE_TEXT_CHECK_MAX_BYTES = 8 * MiB;
 const SELECTION_ROWS = 40;
+const PICTURES_TIMEOUT_MS = 20_000;
 const PAIRED_TEXT = "The quick brown fox jumps over the lazy dog and ".repeat(3).slice(0, PAIRED_TYPING.characters);
 const PROFILE_INTERVAL_US = 200;
 
@@ -69,7 +72,7 @@ function parseArgs(argv) {
     else throw new GateSetupError(`unknown argument: ${arg}`);
   }
   for (const id of options.only) {
-    if (!SCENARIOS.some((scenario) => scenario.id === id)) throw new GateSetupError(`no scenario named ${id}`);
+    if (id !== PICTURES.id && !SCENARIOS.some((scenario) => scenario.id === id)) throw new GateSetupError(`no scenario named ${id}`);
   }
   return options;
 }
@@ -199,8 +202,8 @@ async function checkCounts(page, file, result, problems) {
   }
 }
 
-// Runs in the page: each editor's selection layers, pieces, text column and
-// line text, for `selectionProblems`.
+// Runs in the page: each editor's selection layers, pieces, text column, line
+// text and pictures, for `selectionProblems`.
 function selectionGeometry() {
   return [...document.querySelectorAll(".cm-editor")].map((editor) => {
     const content = editor.querySelector(".cm-content");
@@ -211,6 +214,10 @@ function selectionGeometry() {
       .map((line) => {
         const range = document.createRange();
         range.selectNodeContents(line);
+        // A loaded picture is measured on its own. Its frame, as wide as the
+        // line, comes after the line's text.
+        const frame = [...line.querySelectorAll(".cm-md-image")].find((shown) => shown.querySelector("img")?.naturalWidth);
+        if (frame) range.setEndBefore(frame);
         const rects = [...range.getClientRects()].filter((rect) => rect.width >= 0.5);
         const lineBox = line.getBoundingClientRect();
         return {
@@ -236,9 +243,13 @@ function selectionGeometry() {
       layers: painting.length,
       pieces,
       lines,
+      pictures: window.__harness.pictures(editor),
     };
   });
 }
+
+const waitPictures = (page, count) =>
+  page.evaluate(([least, timeout]) => window.__harness.waitPictures(least, timeout), [count, PICTURES_TIMEOUT_MS]);
 
 // Select all, then extend a selection a row at a time over a long stretch of
 // the file. Each keystroke is held to the scenario's typing max.
@@ -248,6 +259,7 @@ async function checkSelection(page, scenario, result, problems) {
   await page.evaluate(() => window.__harness.focusEditor());
   await page.keyboard.press("ControlOrMeta+Home");
   await page.waitForTimeout(300);
+  await waitPictures(page, result.file.pictures);
   await page.evaluate(() => window.__harness.startKeys());
   await page.keyboard.press("ControlOrMeta+a");
   await page.waitForTimeout(500);
@@ -278,7 +290,7 @@ async function checkSelection(page, scenario, result, problems) {
   if (selectAllMs === null || selectAllMs > limit) problems.push(`select all took ${formatValue(selectAllMs, "ms")}, over ${limit} ms`);
   if (extendMaxMs === null || extendMaxMs > limit) problems.push(`extending the selection took ${formatValue(extendMaxMs, "ms")}, over ${limit} ms`);
   if (allPieces === 0 || extendedPieces === 0) problems.push("the selection painted nothing");
-  problems.push(...new Set([...selectionProblems(all), ...selectionProblems(extended)]));
+  problems.push(...new Set([...selectionProblems(all, result.file.pictures), ...selectionProblems(extended)]));
 }
 
 // Profiles the last keystroke of each word, typed after the rest of it has
@@ -327,7 +339,7 @@ async function runScenario(browser, base, scenario, options) {
     await cdp.send("HeapProfiler.enable");
     await page.evaluate((on) => window.__harness.setCounts(on), scenario.counts === true);
     const file = await page.evaluate((spec) => window.__harness.addFile(spec), scenario.spec);
-    result.file = { size: file.size, lines: file.lines, rareWordCount: file.rareWordCount };
+    result.file = { size: file.size, lines: file.lines, pictures: file.pictures, rareWordCount: file.rareWordCount };
     const heapBefore = await heapUsed(cdp);
     const opened = await page.evaluate((path) => window.__harness.open(path), file.path);
     const wholeDocument = { open: opened.bigCalls };
@@ -350,10 +362,10 @@ async function runScenario(browser, base, scenario, options) {
     if (scenario.spec.kind === "markdown-blocks") {
       // The numbers count only if the screen shows the drawings, not their source.
       result.blocks = await page.evaluate(() => window.__harness.blocks());
-      const { tables, diagrams, failedDiagrams, math } = result.blocks;
-      if (tables === 0 || diagrams === 0 || math === 0 || failedDiagrams > 0) {
+      const { pictures, tables, diagrams, failedDiagrams, math } = result.blocks;
+      if (pictures === 0 || tables === 0 || diagrams === 0 || math === 0 || failedDiagrams > 0) {
         problems.push(
-          `the blocks on screen were not drawn: ${tables} tables, ${diagrams} diagrams, ${math} formulas, ${failedDiagrams} failed diagrams`,
+          `the blocks on screen were not drawn: ${pictures} pictures, ${tables} tables, ${diagrams} diagrams, ${math} formulas, ${failedDiagrams} failed diagrams`,
         );
       }
     }
@@ -499,6 +511,40 @@ async function runTabSwitch(browser, base, scenario) {
   }
 }
 
+// Selects all of the note of pictures, then each picture's line half by half:
+// up to its middle, and from there across the picture to the next line.
+async function runPictures(browser, base) {
+  const problems = [];
+  const result = { loadAverage: os.loadavg()[0], drawn: 0, selections: 0, problems };
+  const { context, page } = await openPage(browser, base, problems);
+  const check = async (what, held) => {
+    await page.evaluate(() => window.__harness.waitPainted());
+    const painted = selectionProblems(await page.evaluate(selectionGeometry), held);
+    problems.push(...painted.map((problem) => `${what}: ${problem}`));
+    result.selections++;
+  };
+  try {
+    const file = await page.evaluate((spec) => window.__harness.addFile(spec), PICTURES.spec);
+    await page.evaluate((path) => window.__harness.open(path), file.path);
+    result.drawn = await waitPictures(page, file.pictures);
+    await page.evaluate(() => window.__harness.focusEditor());
+    await page.keyboard.press("ControlOrMeta+a");
+    await check("select all", file.pictures);
+    for (let index = 0; index < file.pictures; index++) {
+      await page.evaluate((at) => window.__harness.selectPictureLine(at, false), index);
+      await check(`short of picture ${index + 1}`, 0);
+      await page.evaluate((at) => window.__harness.selectPictureLine(at, true), index);
+      await check(`across picture ${index + 1}`, 1);
+    }
+  } catch (error) {
+    problems.push(`the run stopped: ${String(error?.message ?? error).split("\n")[0]}`);
+    result.stopped = true;
+  } finally {
+    await context.close().catch(() => undefined);
+  }
+  return result;
+}
+
 // One run of paired typing: the counts off, the counts on, or Find open with
 // the counts off, each in a fresh page on the same file.
 async function typePaired(browser, base, scenario, condition) {
@@ -628,6 +674,12 @@ function printScenario(scenario, result) {
   for (const problem of result.problems) console.log(`  problem: ${problem}`);
 }
 
+function printPictures(result) {
+  console.log(`\n${PICTURES.id} (load average ${result.loadAverage.toFixed(1)})`);
+  console.log(`  ${"Selection".padEnd(28)} ${result.drawn} pictures drawn, ${result.selections} selections checked`);
+  for (const problem of result.problems) console.log(`  problem: ${problem}`);
+}
+
 async function writeScenarioFiles(scenarios, dir) {
   const generator = pathToFileURL(join(ROOT, "src/__tests__/editor/fixtures/editor-corpus.ts")).href;
   let generateCorpus;
@@ -651,6 +703,7 @@ async function main() {
     options.only.length ? options.only.includes(scenario.id) : !scenario.large || options.large,
   );
   if (options.writeFiles) {
+    if (!scenarios.length) throw new GateSetupError(`--write-files writes a scenario's file, and ${PICTURES.id} is not one`);
     await writeScenarioFiles(scenarios, options.writeFiles);
     return 0;
   }
@@ -700,6 +753,14 @@ async function main() {
       if (result.stopped) stopped = true;
     }
 
+    let pictures = null;
+    if (!options.only.length || options.only.includes(PICTURES.id)) {
+      pictures = await runPictures(browser, base);
+      printPictures(pictures);
+      if (pictures.problems.length) failed = true;
+      if (pictures.stopped) stopped = true;
+    }
+
     let paired = null;
     if (options.strict && scenarios.some((scenario) => scenario.id === PAIRED_TYPING.scenario)) {
       console.log(`\npaired typing (${PAIRED_TYPING.scenario}, ${PAIRED_TYPING.rounds} rounds of counts off, counts on and Find open)`);
@@ -718,19 +779,22 @@ async function main() {
       if (paired.stopped) stopped = true;
     }
 
-    const toggleLoad = os.loadavg()[0];
-    const toggle = await runToggle(browser, base);
-    const cold = [...toggle.cold, ...results.flatMap((result) => result.coldFirstPaintMs ?? [])];
-    const coldP95 = percentile(cold, 95);
-    const warmP95 = percentile(toggle.warm, 95);
-    console.log(
-      `\ntoggle (load average ${toggleLoad.toFixed(1)}): cold p50 ${formatValue(median(cold), "ms")} p95 ${formatValue(coldP95, "ms")} (budget ${TOGGLE_BUDGETS.coldP95Ms} ms, ${cold.length} samples); warm p50 ${formatValue(median(toggle.warm), "ms")} p95 ${formatValue(warmP95, "ms")} (budget ${TOGGLE_BUDGETS.warmP95Ms} ms, ${toggle.warm.length} samples)`,
-    );
-    const toggleProblems = [...toggle.problems];
-    if (coldP95 === null || coldP95 > TOGGLE_BUDGETS.coldP95Ms) toggleProblems.push("cold first paint is over budget or unmeasured");
-    if (warmP95 === null || warmP95 > TOGGLE_BUDGETS.warmP95Ms) toggleProblems.push("warm first paint is over budget or unmeasured");
-    for (const problem of toggleProblems) console.log(`  problem: ${problem}`);
-    if (toggleProblems.length) failed = true;
+    let toggle = null;
+    if (scenarios.length) {
+      const loadAverage = os.loadavg()[0];
+      const { warm, problems, ...run } = await runToggle(browser, base);
+      const cold = [...run.cold, ...results.flatMap((result) => result.coldFirstPaintMs ?? [])];
+      const coldP95 = percentile(cold, 95);
+      const warmP95 = percentile(warm, 95);
+      console.log(
+        `\ntoggle (load average ${loadAverage.toFixed(1)}): cold p50 ${formatValue(median(cold), "ms")} p95 ${formatValue(coldP95, "ms")} (budget ${TOGGLE_BUDGETS.coldP95Ms} ms, ${cold.length} samples); warm p50 ${formatValue(median(warm), "ms")} p95 ${formatValue(warmP95, "ms")} (budget ${TOGGLE_BUDGETS.warmP95Ms} ms, ${warm.length} samples)`,
+      );
+      if (coldP95 === null || coldP95 > TOGGLE_BUDGETS.coldP95Ms) problems.push("cold first paint is over budget or unmeasured");
+      if (warmP95 === null || warmP95 > TOGGLE_BUDGETS.warmP95Ms) problems.push("warm first paint is over budget or unmeasured");
+      for (const problem of problems) console.log(`  problem: ${problem}`);
+      if (problems.length) failed = true;
+      toggle = { loadAverage, cold, warm, problems };
+    }
 
     const out = options.out ?? join(os.tmpdir(), `jotra-perf-editor-${Date.now()}.json`);
     const record = {
@@ -738,8 +802,9 @@ async function main() {
       machine,
       strict: options.strict,
       results,
+      pictures,
       pairedTyping: paired,
-      toggle: { loadAverage: toggleLoad, cold, warm: toggle.warm, problems: toggleProblems },
+      toggle,
     };
     await writeFile(out, `${JSON.stringify(record, null, 1)}\n`);
     console.log(`\nperf-editor: results in ${out}`);

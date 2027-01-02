@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag to bump against (e.g. v0.1.0)"
+        description: "Final release tag to bump against (e.g. v0.1.0)"
         required: true
         type: string
 
@@ -15,6 +15,7 @@ permissions: {}
 jobs:
   bump:
     name: Bump distribution manifests
+    if: ${{ github.event_name != 'release' || !github.event.release.prerelease }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -42,6 +43,10 @@ jobs:
           fi
           if [ -z "$TAG" ]; then
             echo "No release tag resolved" >&2
+            exit 1
+          fi
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "$TAG is not the tag of a final release such as v1.2.0, so no package manifest is bumped" >&2
             exit 1
           fi
           VERSION="${TAG#v}"
