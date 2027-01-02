@@ -106,6 +106,8 @@ export function installFocusTrap(
   function onKeyDown(e: KeyboardEvent) {
     if (opts.isActive && !opts.isActive()) return;
     if (!ownsEvent(e)) return;
+    // An input method holds this key: Escape drops its candidate, Tab takes one.
+    if (isImeComposing(e)) return;
     if (e.key === "Escape") {
       if (opts.onEscape) {
         e.preventDefault();
@@ -121,8 +123,6 @@ export function installFocusTrap(
       return;
     }
     const active = document.activeElement as HTMLElement | null;
-    // An input method holds this key: Escape drops its candidate, Tab takes one.
-    if (isImeComposing(e)) return;
     const idx = active ? list.indexOf(active) : -1;
     let nextIdx: number;
     if (e.shiftKey) {
